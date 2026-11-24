@@ -887,6 +887,9 @@ def self_check() -> None:
         raise SystemExit("self-check sample_empty dropped a smoke-clean file")
     if len(sampled) != 5:
         raise SystemExit("self-check sample_empty drew the wrong count")
+    missing_code = main(["--root", str(Path(__file__).resolve())])
+    if missing_code != 2:
+        raise SystemExit("self-check treated a missing scan root as success")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -910,6 +913,14 @@ def main(argv: list[str] | None = None) -> int:
     missing: list[str] = []
     present = [root for root in roots if root.is_dir()]
     missing.extend(str(root) for root in roots if not root.is_dir())
+    if not present:
+        print(
+            f"rows=0 bug_rows=0 empty_rows=0 repos_with_rows=0 missing={len(missing)}",
+            file=sys.stderr,
+        )
+        for path in missing:
+            print(f"  missing {path}", file=sys.stderr)
+        return 2
     if args.out is not None:
         destination = args.out.resolve()
         for root in present:

@@ -3750,6 +3750,15 @@ def test_portable_spec_packages_sandbox_detector() -> None:
     assert '"hive_planner.bug_hunt_continue"' in text
 
 
+def test_sandbox_detect_main_refuses_when_no_scan_root_exists(tmp_path: Path) -> None:
+    from hive_planner.sandbox_rank_detect import main
+
+    missing = tmp_path / "no-such-detect-repo"
+    out = tmp_path / "rows.jsonl"
+    assert main(["--root", str(missing), "--out", str(out)]) == 2
+    assert not out.exists()
+
+
 def test_sample_empty_keeps_all_smoke_clean_files_before_filling() -> None:
     from hive_planner.sandbox_rank_detect import sample_empty
 
