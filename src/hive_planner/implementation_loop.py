@@ -2009,7 +2009,8 @@ def _plan_file_targets(root: Path, feature: str) -> list[str]:
         if line.startswith("## "):
             if in_section:
                 break
-            in_section = line[3:].strip() == "File targets"
+            heading = line[3:].strip()
+            in_section = heading == "File targets" or heading.startswith("File targets ")
             continue
         if not in_section or not line.startswith("|"):
             continue

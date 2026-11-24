@@ -196,6 +196,41 @@ def test_plan_file_targets_splits_multiple_backtick_paths(loop_root: Path) -> No
     ]
 
 
+def test_plan_file_targets_accepts_annotated_heading(loop_root: Path) -> None:
+    plan = loop_root / "docs" / "specs" / "feature-x" / "plan.md"
+    plan.write_text(
+        "# plan\n\n## File targets (working copy unless noted)\n\n"
+        "| File | Change |\n|------|--------|\n"
+        "| `code-improvements/personaplex-migrate/moshi/moshi/server.py` | serve |\n",
+        encoding="utf-8",
+    )
+
+    assert _plan_file_targets(loop_root, "feature-x") == [
+        "code-improvements/personaplex-migrate/moshi/moshi/server.py",
+    ]
+
+
+def test_start_blocks_overlap_when_plan_heading_is_annotated(loop_root: Path) -> None:
+    _install_ready(loop_root)
+    (loop_root / "docs/specs/feature-x/plan.md").write_text(
+        "# plan\n\n## File targets (working copy unless noted)\n\n"
+        "| File | Change |\n|------|--------|\n| `src/shared.py` | both |\n",
+        encoding="utf-8",
+    )
+    coordinator_start(loop_root, "feature-x", allow_dirty=True)
+    before = (loop_root / ".hive/implementation-loop/state.json").read_text(encoding="utf-8")
+    _ready_feature(
+        loop_root,
+        "feature-y",
+        "# plan\n\n## File targets (working copy unless noted)\n\n"
+        "| File | Change |\n|------|--------|\n| src/shared.py | same |\n",
+    )
+    with pytest.raises(CoordinatorError, match="declared file overlap") as exc:
+        coordinator_start(loop_root, "feature-y", allow_dirty=True, force_feature=True)
+    assert exc.value.fields.get("overlap") == ["src/shared.py"]
+    assert (loop_root / ".hive/implementation-loop/state.json").read_text(encoding="utf-8") == before
+
+
 def test_start_auto_allows_unrelated_agent_configuration_after_preflight(loop_root: Path) -> None:
     _install_ready(loop_root)
     (loop_root / ".cursor" / "commands").mkdir(parents=True, exist_ok=True)
