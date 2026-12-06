@@ -279,6 +279,17 @@ def append_record(root: Path, slot: str, fields: dict) -> dict:
         return _append_unlocked(root, slot, fields)
 
 
+UNREAD_STATES = frozenset({"pending", "overdue", "escalated"})  # never waited on: still unread, even after re-page or escalation
+
+
+def _created(records: list[dict]) -> dict[str, int]:
+    """A page's position in its slot: the seq of its first record (its state changes keep this)."""
+    created: dict[str, int] = {}
+    for rec in records:
+        created[rec["id"]] = min(created.get(rec["id"], rec["seq"]), rec["seq"])
+    return created
+
+
 def latest_states(records: list[dict]) -> dict[str, dict]:
     """Latest record per page id. The mailbox is the only source of state (R2)."""
     latest: dict[str, dict] = {}
@@ -306,10 +317,19 @@ def _global_latest(root: Path) -> dict[str, tuple[str, dict]]:
 
 
 def _write_small(path: Path, text: str) -> None:
+    """Replace a small flag file. Windows refuses a replace while a reader holds the file open,
+    so retry briefly, then fall back to an in-place write rather than failing the caller."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    for _ in range(5):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            time.sleep(0.05)
+    tmp.unlink(missing_ok=True)
+    path.write_text(text, encoding="utf-8")
 
 
 def read_cursor(root: Path, slot: str) -> int:
@@ -506,10 +526,11 @@ def wait(root: Path, name: str, timeout: float) -> list[dict]:
         with _slot_lock(root, slot):
             records, _ = read_slot(slot_mailbox(root, slot))
             cursor = read_cursor(root, slot)
-            fresh = sorted((r for r in latest_states(records).values() if r["seq"] > cursor and r["status"] == "pending"),
-                           key=lambda r: r["seq"])
+            created = _created(records)
+            fresh = sorted((r for r in latest_states(records).values()
+                            if created[r["id"]] > cursor and r["status"] in UNREAD_STATES), key=lambda r: r["seq"])
             if fresh:
-                _write_small(_state_file(root, slot, "cursor"), str(fresh[-1]["seq"]))
+                _write_small(_state_file(root, slot, "cursor"), str(max(created[r["id"]] for r in fresh)))
                 return _unique(fresh)
         if time.monotonic() >= deadline:
             return []
@@ -606,16 +627,17 @@ def status(root: Path, name: str | None = None) -> dict:
         records, _ = read_slot(slot_mailbox(root, slot))
         latest = latest_states(records).values()
         cursor = read_cursor(root, slot)
+        created = _created(records)
         overdue = sum(1 for r in latest if r["status"] in ("pending", "overdue", "delivered")
                       and r.get("ack_by") and _parse(r["ack_by"]) < now)
         beat = _read_beat(root, slot, "heartbeat")
         rows.append({
             "slot": slot, "cursor": cursor,
-            "unread": sum(1 for r in latest if r["seq"] > cursor and r["status"] == "pending"),
+            "unread": sum(1 for r in latest if created[r["id"]] > cursor and r["status"] in UNREAD_STATES),
             "open": sum(1 for r in latest if r["status"] in OPEN_STATES),
             "queued": sum(1 for r in latest if r["status"] == "queued"),
             "overdue": overdue,
-            "offline": slot != OPERATOR_SLOT and not _fresh(beat, now),
+            "offline": slot not in RESERVED and not _fresh(beat, now),
         })
     return {"slots": rows, "daemon": {"heartbeat": _read_beat(root, "daemon", "heartbeat") and "present",
                                       "alive": _fresh(_read_beat(root, "daemon", "heartbeat"), now)}}
@@ -634,13 +656,16 @@ def _fresh(beat: str | None, now: dt.datetime) -> bool:
 
 
 def _beat(root: Path, slot: str, suffix: str) -> None:
-    _write_small(_state_file(root, slot, suffix), _iso(_now()))
+    try:
+        _write_small(_state_file(root, slot, suffix), _iso(_now()))
+    except OSError:
+        pass  # a missed heartbeat is reported as offline by status; it must not kill the watcher
 
 
 # --- daemon and watcher (T6, T19, T21m, T21g) ------------------------------------
 
 
-def watch(root: Path, name: str, timeout: float, emit=print) -> int:
+def watch(root: Path, name: str, timeout: float, emit=None) -> int:
     """Print one PAGE line per new page (or re-page) for the slot until timeout (T19, R37, R38).
 
     Starts from the newest existing record, so pages sent before the watch began are not announced.
@@ -648,6 +673,9 @@ def watch(root: Path, name: str, timeout: float, emit=print) -> int:
     Each loop writes the slot's heartbeat so status can show the watcher is alive (R64).
     """
     _, slot = _resolve(root, name)
+    if emit is None:  # flush each line: a runtime reads the watcher as a live stream
+        def emit(line: str) -> None:
+            print(line, flush=True)
     records, _ = read_slot(slot_mailbox(root, slot))
     seen = max((r["seq"] for r in records), default=0)
     deadline = time.monotonic() + timeout
@@ -706,7 +734,9 @@ def serve_once(root: Path, now: dt.datetime | None = None, procs: dict | None = 
                 report["repaged"] += 1
                 _log(root, "repage", id=rec["id"], slot=slot, count=repaged["repage_count"])
     if procs is not None:
-        for slot in sorted(known - set(RESERVED)):
+        has_open = {slot for slot in known - set(RESERVED)
+                    if any(r["status"] in OPEN_STATES for r in latest_states(read_slot(slot_mailbox(root, slot))[0]).values())}
+        for slot in sorted(has_open):  # supervise only slots that have pages waiting (R55)
             proc = procs.get(slot)
             if proc is not None and proc.poll() is None:
                 continue

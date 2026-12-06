@@ -637,3 +637,63 @@ def test_cli_and_python_return_the_same_status(tmp_path, capsys):
     assert pager.main(["--root", str(root), "--json", "status", "w5"]) == 0
     cli = json.loads(capsys.readouterr().out)
     assert cli["ok"] is True and cli["slots"] == pager.status(root, "w5")["slots"]
+
+
+def test_stop_hook_script_blocks_turn_only_when_pages_wait(tmp_path):
+    # R42 / T21: the runtime adapter is a real process; it blocks the turn only when this slot has unread pages
+    import subprocess
+    import sys as _sys
+
+    root = _cfg(tmp_path)
+    script = Path(__file__).resolve().parents[1] / "scripts" / "pager_stop_hook.py"
+    env = {**os.environ, "HIVE_PAGER_ROOT": str(root), "HIVE_PAGER_SLOT": "w5"}
+    empty = subprocess.run([_sys.executable, str(script)], env=env, capture_output=True, text=True, check=True)
+    assert json.loads(empty.stdout) == {}
+    pager.page(root, "w5", "b9", "wake up")
+    blocked = subprocess.run([_sys.executable, str(script)], env=env, capture_output=True, text=True, check=True)
+    decision = json.loads(blocked.stdout)
+    assert decision["decision"] == "block" and "wait w5" in decision["reason"]
+    unset = subprocess.run([_sys.executable, str(script)], env={**env, "HIVE_PAGER_SLOT": ""},
+                           capture_output=True, text=True, check=True)
+    assert json.loads(unset.stdout) == {}
+
+
+def test_repaged_and_escalated_unread_pages_still_wake_the_agent(tmp_path):
+    # Regression: a page re-paged or escalated before the agent ever waited is still unread
+    root = _cfg(tmp_path, timing={"ack_within_s": 1, "repage_every_s": 1, "escalate_after": 1})
+    rec = pager.page(root, "w5", "b9", "never read")
+    pager.serve_once(root, now=pager._now() + dt.timedelta(seconds=10))   # repage
+    pager.serve_once(root, now=pager._now() + dt.timedelta(seconds=30))   # escalate
+    assert _states(root, "w5")[rec["id"]]["status"] == "escalated"
+    assert pager.status(root, "w5")["slots"][0]["unread"] == 1
+    got = pager.wait(root, "w5", timeout=0)
+    assert [r["id"] for r in got] == [rec["id"]]
+
+
+def test_stop_hook_does_not_loop_when_agent_ignores_pages(tmp_path):
+    import subprocess
+    import sys as _sys
+
+    root = _cfg(tmp_path)
+    pager.page(root, "w5", "b9", "ignored")
+    script = Path(__file__).resolve().parents[1] / "scripts" / "pager_stop_hook.py"
+    env = {**os.environ, "HIVE_PAGER_ROOT": str(root), "HIVE_PAGER_SLOT": "w5"}
+    once = subprocess.run([_sys.executable, str(script)], input='{"stop_hook_active": false}', env=env,
+                          capture_output=True, text=True, check=True)
+    assert json.loads(once.stdout)["decision"] == "block"
+    again = subprocess.run([_sys.executable, str(script)], input='{"stop_hook_active": true}', env=env,
+                           capture_output=True, text=True, check=True)
+    assert json.loads(again.stdout) == {}
+
+
+def test_stop_hook_reply_shapes_per_runtime(tmp_path):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("pager_stop_hook", Path(__file__).resolve().parents[1] / "scripts" / "pager_stop_hook.py")
+    hook = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hook)
+    assert json.loads(hook._reply("claude", "wait")) == {"decision": "block", "reason": "wait"}
+    assert json.loads(hook._reply("codex", "wait")) == {"decision": "block", "reason": "wait"}
+    assert json.loads(hook._reply("cursor", "wait")) == {"followup_message": "wait"}
+    assert json.loads(hook._reply("gemini", "wait")) == {"decision": "deny", "reason": "wait"}
+    assert json.loads(hook._reply("gemini", None)) == {}

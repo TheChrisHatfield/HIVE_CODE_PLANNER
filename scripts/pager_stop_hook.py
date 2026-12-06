@@ -1,9 +1,17 @@
 """W2 stop-hook adapter for hive-pager (spec agents-cm-pager, R42, T21).
 
 A runtime that supports a Stop hook runs this when an agent turn ends. If the agent's
-slot (HIVE_PAGER_SLOT) has unread pages, it returns a block decision so the turn continues
-and the agent calls `hive-pager wait`. Otherwise it returns an empty object. Outside the
-core program on purpose: pager.py knows nothing about any runtime.
+slot (HIVE_PAGER_SLOT) has unread pages, it asks the runtime to continue the turn so the
+agent calls `hive-pager wait`. Otherwise it returns an empty object.
+
+Runtime-agnostic: the core logic is the same for every runtime. Only the reply shape differs:
+  claude  -> {"decision": "block", "reason": ...}     (Claude Code Stop hook; verified)
+  codex   -> {"decision": "block", "reason": ...}     (Codex Stop hook; partial, not run live)
+  cursor  -> {"followup_message": ...}                 (Cursor stop hook; verified)
+  gemini  -> {"decision": "deny", "reason": ...}      (Gemini CLI AfterAgent; partial)
+  none    -> {}                                        (no continuation, when no unread pages)
+Pick the runtime with the first argument or HIVE_PAGER_RUNTIME (default: claude).
+Outside the core program on purpose: pager.py knows nothing about any runtime.
 """
 
 from __future__ import annotations
@@ -16,24 +24,58 @@ from pathlib import Path
 ROOT = Path(os.environ.get("HIVE_PAGER_ROOT") or Path.cwd())
 
 
+def _already_continued() -> bool:
+    """Claude Code sets stop_hook_active on the stdin JSON when this hook already continued the turn.
+
+    Blocking again would loop forever if the agent never reads its pages, so skip the block then.
+    """
+    try:
+        payload = json.loads(sys.stdin.read() or "{}")
+    except (ValueError, OSError):
+        return False
+    return bool(payload.get("stop_hook_active"))
+
+
+# Reply shape per runtime. "verified" means the official docs were read; "partial" means a
+# third-party copy of the schema was used and the live runtime has not been run yet.
+RUNTIMES = {
+    "claude": ("decision_block", "verified"),   # Claude Code Stop hook
+    "codex": ("decision_block", "partial"),     # Codex Stop hook: block continues the run
+    "cursor": ("followup", "verified"),         # Cursor stop hook: followup_message on stdout
+    "gemini": ("deny", "partial"),              # Gemini CLI AfterAgent: deny forces a retry turn
+}
+
+
+def _reply(runtime: str, reason: str | None) -> str:
+    if reason is None:
+        return json.dumps({})
+    shape = RUNTIMES.get(runtime, RUNTIMES["claude"])[0]
+    if shape == "followup":
+        return json.dumps({"followup_message": reason})
+    if shape == "deny":
+        return json.dumps({"decision": "deny", "reason": reason})
+    return json.dumps({"decision": "block", "reason": reason})
+
+
 def main() -> int:
     sys.path.insert(0, str(ROOT / "src"))
     from hive_planner import pager
 
+    runtime = (sys.argv[1] if len(sys.argv) > 1 else os.environ.get("HIVE_PAGER_RUNTIME", "claude")).strip().lower()
     slot = os.environ.get("HIVE_PAGER_SLOT", "").strip()
-    if not slot:
-        print(json.dumps({}))
+    if not slot or _already_continued():
+        print(_reply(runtime, None))
         return 0
     try:
         row = pager.status(ROOT, slot)["slots"][0]
     except pager.PagerError:
-        print(json.dumps({}))
+        print(_reply(runtime, None))
         return 0
     if row["unread"] > 0:
         reason = f"{row['unread']} unread page(s) on slot {slot}; run `hive-pager wait {slot}` and handle them"
-        print(json.dumps({"decision": "block", "reason": reason}))
+        print(_reply(runtime, reason))
     else:
-        print(json.dumps({}))
+        print(_reply(runtime, None))
     return 0
 
 

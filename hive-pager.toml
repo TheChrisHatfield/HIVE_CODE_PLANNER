@@ -1,0 +1,13 @@
+# hive-pager project config (operator-edited). Store: .hive/pager/ (gitignored).
+[timing]
+ack_within_s = 300
+repage_every_s = 120
+escalate_after = 3
+
+[slots.agent06]
+aliases = ["06"]
+display = "Instance 06"
+
+[slots.main]
+aliases = ["cc-main"]
+display = "Main chat"
