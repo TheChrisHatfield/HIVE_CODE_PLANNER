@@ -21,7 +21,8 @@ import os
 import sys
 from pathlib import Path
 
-ROOT = Path(os.environ.get("HIVE_PAGER_ROOT") or Path.cwd())
+REPO = Path(__file__).resolve().parent.parent  # imports come from this hook's own checkout, not from cwd
+ROOT = Path(os.environ.get("HIVE_PAGER_ROOT") or Path.cwd())  # refined in main(): nearest hive-pager.toml
 
 
 def _stop_input() -> dict:
@@ -63,8 +64,12 @@ def _reply(runtime: str, reason: str | None) -> str:
 
 
 def main() -> int:
-    sys.path.insert(0, str(ROOT / "src"))
+    global ROOT
+    sys.path.insert(0, str(REPO / "src"))
     from hive_planner import pager, pager_claims
+
+    if not os.environ.get("HIVE_PAGER_ROOT"):
+        ROOT = pager.discover_root(Path.cwd())  # a chat started in a subfolder reaches the same store as the CLI
 
     runtime = (sys.argv[1] if len(sys.argv) > 1 else os.environ.get("HIVE_PAGER_RUNTIME", "claude")).strip().lower()
     slot = os.environ.get("HIVE_PAGER_SLOT", "").strip()

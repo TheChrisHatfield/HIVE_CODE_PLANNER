@@ -545,3 +545,107 @@ def test_status_counts_a_live_listener_as_a_reader(tmp_path):
     row = pager.status(root, "w5")["slots"][0]
     assert row["offline"] is False and row["listener"] is True
     assert "idle listener (W4) is live" in row["diagnosis"]
+
+
+def test_page_trace_line_carries_from_seq_and_thread(tmp_path):
+    """R87: the `page` line names from, to, seq and thread."""
+    root = _root(tmp_path)
+    rec = pager.page(root, "w5", "b9", "hello")
+    (line,) = _events(root, "page")
+    assert (line["id"], line["from"], line["to"], line["seq"], line["thread"]) == (
+        rec["id"], "b9", "w5", rec["seq"], rec["thread"])
+
+
+def test_bound_session_cannot_watch_or_claim_another_slot(tmp_path, monkeypatch, capsys):
+    """R56, R97: a W1 claim taken by another chat's watch would leave this slot's chat unwoken."""
+    root = _root(tmp_path)
+    rec = pager.page(root, "w5", "b9", "hello")
+    monkeypatch.setenv("HIVE_PAGER_SLOT", "b9")
+    assert pager.main(["--root", str(root), "watch", "w5", "--timeout", "0.1"]) == 1
+    assert pager.main(["--root", str(root), "claim-wake", "w5", rec["id"], "--path", "W1"]) == 1
+    assert "may not use slot 'w5'" in capsys.readouterr().err
+    assert not pager_claims.claims_dir(root).exists() or not any(pager_claims.claims_dir(root).iterdir())
+    monkeypatch.setenv("HIVE_PAGER_SLOT", "w5")
+    assert pager.main(["--root", str(root), "claim-wake", "w5", rec["id"], "--path", "W1"]) == 0
+
+
+def test_cli_refuses_a_missing_import_file_without_a_traceback(tmp_path, capsys):
+    root = _root(tmp_path)
+    assert pager.main(["--root", str(root), "--json", "import", str(tmp_path / "nope.md")]) == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is False and "nope.md" in out["error"]
+
+
+def test_analyze_reads_a_retargeted_page_from_its_new_slot(tmp_path):
+    """The old slot's `cancelled` record of a retargeted page must not make its dependents look dead."""
+    from hive_planner import pager_diag
+    root = _root(tmp_path)
+    parent = pager.page(root, "b9", "w5", "parent")
+    child = pager.page(root, "w5", "b9", "child", after=parent["id"])
+    pager.page(root, "b9", "w5", "grandchild", after=child["id"])
+    pager.retarget(root, child["id"], "b9")  # old record in w5 (sorts after b9) is now cancelled
+    checks = [f["check"] for f in pager_diag.analyze(root)["findings"]]
+    assert "queued_behind_dead_dependency" not in checks
+
+
+def test_wait_reply_returns_a_re_paged_reply(tmp_path):
+    """A reply the daemon re-paged (overdue) is still the answer the sender waits for."""
+    root = _root(tmp_path)
+    ask = pager.page(root, "b9", "w5", "question")
+    reply = pager.page(root, "w5", "b9", "answer", reply_to=ask["id"], ack_within=1)
+    later = pager._parse(reply["ts_utc"]) + __import__("datetime").timedelta(seconds=5)
+    assert pager.serve_once(root, now=later)["repaged"] >= 1
+    assert _open_rec(root, reply["id"])["status"] == "overdue"
+    (got,) = pager.wait_reply(root, "w5", ask["id"], 0.1)
+    assert got["id"] == reply["id"]
+
+
+def test_stop_hook_from_a_subfolder_finds_the_project_store(tmp_path):
+    """The hook imports from its own checkout and walks up to hive-pager.toml, like the CLI."""
+    root = _root(tmp_path)
+    pager.page(root, "w5", "b9", "hello")
+    sub = root / "deep" / "er"
+    sub.mkdir(parents=True)
+    env = {k: v for k, v in __import__("os").environ.items() if k != "HIVE_PAGER_ROOT"}
+    env["HIVE_PAGER_SLOT"] = "w5"
+    done = subprocess.run([sys.executable, str(_STOP_HOOK)], input="{}", env=env, cwd=str(sub),
+                          capture_output=True, text=True, check=True, timeout=60)
+    assert json.loads(done.stdout)["decision"] == "block"
+
+
+def test_a_garbled_heartbeat_reads_as_stale(tmp_path):
+    root = _root(tmp_path)
+    pager._state_file(root, "w5", "heartbeat").parent.mkdir(parents=True, exist_ok=True)
+    pager._state_file(root, "w5", "heartbeat").write_text("2026-12-0", encoding="utf-8")
+    assert pager.status(root, "w5")["slots"][0]["offline"] is True
+    assert pager.serve_once(root)["repaged"] == 0
+
+
+def test_daemon_survives_an_unexpected_error_in_a_cycle(tmp_path, monkeypatch):
+    root = _root(tmp_path)
+    monkeypatch.setattr(pager, "serve_once", lambda r: (_ for _ in ()).throw(ValueError("bad ack_by")))
+    assert pager.serve(root, interval=0, max_cycles=2) == 2
+    errors = _events(root, "daemon_error")
+    assert len(errors) == 2 and errors[0]["error"] == "ValueError: bad ack_by"
+
+
+def test_one_bad_record_skips_its_slot_only(tmp_path):
+    root = _root(tmp_path)
+    bad = pager.page(root, "b9", "w5", "bad")
+    fields = {k: bad.get(k) for k in pager.PAGE_FIELDS}
+    pager.append_record(root, "b9", {**fields, "id": bad["id"], "status": "pending", "ack_by": "not-a-time"})
+    good = pager.page(root, "w5", "b9", "good", ack_within=1)
+    report = pager.serve_once(root, now=pager._parse(good["ts_utc"]) + __import__("datetime").timedelta(seconds=5))
+    assert report["repaged"] == 1  # w5 served although b9 holds a broken record
+    assert [e["slot"] for e in _events(root, "daemon_error")] == ["b9"]
+    assert pager.status(root, "b9")["slots"][0]["open"] >= 1  # the view still renders
+
+
+def test_listener_tolerates_garbled_state_files(tmp_path):
+    root = _root(tmp_path)
+    store = pager.store_paths(root)["store"]
+    store.mkdir(parents=True, exist_ok=True)
+    (store / "listen-w5.beat").write_text('{"pid": 1, "at": "x"}', encoding="utf-8")
+    (store / "listen-w5.json").write_text('{"woke_seq": "y"}', encoding="utf-8")
+    pager.page(root, "w5", "b9", "hello")
+    assert listen(root, "w5", "s1", seconds=2, out=io.StringIO(), poll=0.05) == 2

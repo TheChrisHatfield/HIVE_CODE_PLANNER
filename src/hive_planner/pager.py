@@ -96,6 +96,14 @@ def _parse(text: str | None) -> dt.datetime | None:
     return dt.datetime.fromisoformat(text) if text else None
 
 
+def _parse_or_none(text: object) -> dt.datetime | None:
+    """For read-only views: a malformed time reads as unknown instead of failing the whole view."""
+    try:
+        return _parse(text) if isinstance(text, str) else None
+    except ValueError:
+        return None
+
+
 def store_paths(root: Path) -> dict[str, Path]:
     """Paths of the data directory (plan section 1). Nothing is created here."""
     store = root / STORE_SUBDIR
@@ -582,7 +590,7 @@ def _spawn_wake(root: Path, slot: str, template: list[str], session_id: str) -> 
     except OSError as exc:
         _log(root, "wake_failed", slot=slot, error=str(exc))
         return None
-    _log(root, "wake", slot=slot, pid=proc.pid)
+    _log(root, "wake_spawn", slot=slot, pid=proc.pid)  # not `wake`: that name is the per-page claim line (R87, SC-016)
     return {"proc": proc, "log": log_path, "sent_at": None}
 
 
@@ -781,8 +789,9 @@ def _block_dependents(root: Path, page_id: str) -> list[str]:
         for dep_id, (slot, rec) in _global_latest(root).items():
             if dep_id in seen or rec.get("after") != current:
                 continue
-            if rec["status"] in ("queued", "pending", "delivered", "overdue"):
-                _transition(root, slot, rec, "blocked")
+            # Re-checked under the slot lock (T21j): an ack landing between the read and the write must win.
+            if rec["status"] in SLOT_WORK_STATES and _transition_if(
+                    root, slot, dep_id, SLOT_WORK_STATES, "blocked") is not None:
                 blocked.append(dep_id)
                 seen.add(dep_id)
                 frontier.append(dep_id)
@@ -882,7 +891,8 @@ def page(root: Path, to: str, sender: str, body: str, *, kind: str = "page",
             record = _append_unlocked(root, to_slot, fields)
     if status == "pending":
         _notify(root, to_slot, record["seq"])
-    _log(root, "page", id=page_id, to=to_slot, status=status)
+    _log(root, "page", id=page_id, to=to_slot, status=status, seq=record["seq"], thread=thread,
+         **{"from": from_slot})  # R87: from, to, seq, thread
     return record
 
 
@@ -951,6 +961,11 @@ def wait(root: Path, name: str, timeout: float) -> list[dict]:
             time.sleep(0.2)
 
 
+# A delivered reply in any open state the sender can still act on: a re-paged (overdue) or escalated reply is
+# still the answer. Queued and blocked replies have not been delivered yet.
+_REPLY_STATES = frozenset({"pending", "delivered", "overdue", "escalated"})
+
+
 def wait_reply(root: Path, name: str, page_id: str, timeout: float) -> list[dict]:
     """Block until a reply to page_id arrives on this slot. The read cursor is not moved (R25, R4)."""
     _, slot = _resolve(root, name)
@@ -958,7 +973,7 @@ def wait_reply(root: Path, name: str, page_id: str, timeout: float) -> list[dict
     while True:
         records, _ = read_slot(slot_mailbox(root, slot))
         replies = [r for r in latest_states(records).values()
-                   if r.get("reply_to") == page_id and r["status"] == "pending"]  # latest state: a cancelled reply is not returned
+                   if r.get("reply_to") == page_id and r["status"] in _REPLY_STATES]  # latest state: cancelled is not returned
         if replies:
             return _unique(sorted(replies, key=lambda r: r["seq"]))
         if time.monotonic() >= deadline:
@@ -1021,7 +1036,10 @@ def retarget(root: Path, page_id: str, to: str) -> dict:
     slot, rec = _lookup(root, page_id)
     if rec["status"] not in ("queued", "blocked"):
         raise PagerError(f"page {page_id} is {rec['status']}; only queued or blocked pages move")
-    _transition(root, slot, rec, "cancelled", kind="retarget", body=f"retargeted to {new_slot}")
+    # Re-checked under the slot lock (T21j): a page promoted or taken since the lookup is not moved.
+    if _transition_if(root, slot, page_id, frozenset({rec["status"]}), "cancelled",
+                      expect_repage=rec["repage_count"], kind="retarget", body=f"retargeted to {new_slot}") is None:
+        raise PagerError(f"page {page_id} changed while retargeting; check its state and retry")
     moved = append_record(root, new_slot, {**{k: rec.get(k) for k in PAGE_FIELDS}, "to": new_slot,
                                            "id": page_id, "status": rec["status"]})
     _log(root, "retarget", id=page_id, to=new_slot)
@@ -1055,8 +1073,8 @@ def status(root: Path, name: str | None = None) -> dict:
         records, _ = read_slot(slot_mailbox(root, slot))
         latest = latest_states(records).values()
         cursor = read_cursor(root, slot)
-        overdue =sum(1 for r in latest if r["status"] in ("pending", "overdue", "delivered")
-                      and r.get("ack_by") and _parse(r["ack_by"]) < now)
+        overdue = sum(1 for r in latest if r["status"] in ("pending", "overdue", "delivered")
+                      and (_parse_or_none(r.get("ack_by")) or now) < now)
         beat = _read_beat(root, slot, "heartbeat")
         from hive_planner.pager_listen import listener_live  # R64, TL40(b): the W4 listener is a reader too
         listening = listener_live(root, slot)
@@ -1112,8 +1130,11 @@ def _read_beat(root: Path, slot: str, suffix: str) -> str | None:
 
 
 def _fresh(beat: str | None, now: dt.datetime) -> bool:
-    when = _parse(beat)
-    return when is not None and (now - when).total_seconds() < HEARTBEAT_STALE_S
+    try:
+        when = _parse(beat)
+        return when is not None and (now - when).total_seconds() < HEARTBEAT_STALE_S
+    except (ValueError, TypeError):
+        return False  # a torn or foreign heartbeat file is a stale one, never a crash in status or the daemon
 
 
 def _beat(root: Path, slot: str, suffix: str) -> None:
@@ -1203,17 +1224,28 @@ def _serve_slot(root: Path, slot: str, timing: dict, now: dt.datetime, report: d
             _log(root, "repage", id=rec["id"], slot=slot, count=repaged["repage_count"])
 
 
+_LAST_VALID_CONFIG: dict[str, dict] = {}  # per store root, for the daemon (R63, TL51)
+
+
 def serve_once(root: Path, now: dt.datetime | None = None) -> dict:
     """One daemon cycle: reload config, block removed slots, promote, re-page or escalate, supervise watchers."""
     now = now or _now()
     ensure_store(root)
+    key = str(root.resolve())
+    invalid = None
     try:
         config = load_config(root)
+        _LAST_VALID_CONFIG[key] = config
     except PagerError as exc:
-        _log(root, "config_invalid", error=str(exc))  # last valid config stays in force (R63)
-        return {"config": "invalid", "error": str(exc)}
+        _log(root, "config_invalid", error=str(exc))
+        invalid = str(exc)
+        config = _LAST_VALID_CONFIG.get(key)  # R63, TL51: the last valid config stays in force
+        if config is None:
+            return {"config": "invalid", "error": invalid}  # nothing valid seen yet in this process
     timing = config["timing"]
     report = {"repaged": 0, "escalated": 0, "blocked": 0, "promoted": 0}
+    if invalid is not None:
+        report.update(config="last_valid", error=invalid)
     known = set(config["slots"])
     for mailbox in sorted(ensure_store(root)["slots"].glob("*.jsonl")):
         slot = mailbox.stem
@@ -1237,8 +1269,8 @@ def serve_once(root: Path, now: dt.datetime | None = None) -> dict:
     for slot in sorted(known - set(RESERVED)):
         try:  # one bad mailbox is logged and skipped; the daemon keeps serving the others
             _serve_slot(root, slot, timing, now, report, _wakes(config, slot))
-        except PagerError as exc:
-            _log(root, "daemon_error", stage="slot", slot=slot, error=str(exc))
+        except (PagerError, ValueError, KeyError, TypeError) as exc:  # e.g. a hand-edited record field
+            _log(root, "daemon_error", stage="slot", slot=slot, error=f"{type(exc).__name__}: {exc}")
     for slot, batch in sorted(report.pop("_escalations", {}).items()):
         ids = batch["ids"]
         shown = ", ".join(ids[:10]) + (f" and {len(ids) - 10} more" if len(ids) > 10 else "")
@@ -1271,9 +1303,9 @@ def serve(root: Path, interval: float = 5.0, max_cycles: int | None = None) -> i
             try:
                 serve_once(root)
                 drive_wakes(root, procs)
-            except (PagerError, OSError) as exc:  # one failed cycle is logged; the daemon keeps running
+            except Exception as exc:  # one failed cycle is logged; the daemon keeps running (Ctrl+C still stops it)
                 try:
-                    _log(root, "daemon_error", stage="cycle", error=str(exc))
+                    _log(root, "daemon_error", stage="cycle", error=f"{type(exc).__name__}: {exc}")
                 except OSError:  # an unwritable audit log must not stop the daemon either
                     pass
             cycles += 1
@@ -1369,7 +1401,7 @@ def brief(root: Path, slot: str) -> str:
 
 
 def _slot_for_cli(args: argparse.Namespace) -> str:
-    """Slot binding (R56): read, wait, and ack default to HIVE_PAGER_SLOT and may not reach another slot."""
+    """Slot binding (R56): read, wait, ack, watch and claim-wake use HIVE_PAGER_SLOT and may not reach another slot."""
     bound = bound_slot()
     given = getattr(args, "slot", None)
     if not bound:
@@ -1494,15 +1526,17 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 payload = {"acked": ack(root, slot, args.upto)}
         elif args.command == "watch":
-            watch_slot = _resolve(root, args.slot)[1]  # resolved before the try: a failure here must not hide a real stop reason
+            # R56: a bound session watches only its own slot; a W1 claim taken for another slot would
+            # leave that slot's own chat unwoken (R97). Resolved before the try: a failure here is not a stop.
+            watch_slot = _resolve(root, _slot_for_cli(args))[1]
             try:
-                payload = {"announced": watch(root, args.slot, args.timeout)}
+                payload = {"announced": watch(root, watch_slot, args.timeout)}
             finally:  # the Monitor's exit wakes the chat: this line tells the agent to re-arm (WATCH-END)
                 print(f"WATCH-END {watch_slot} watch ended; no re-arm is needed for wake (the idle listener covers idle chats)", flush=True)
         elif args.command == "claim-wake":
             from hive_planner import pager_claims
 
-            payload = pager_claims.claim_wake(root, args.slot, args.id, args.path)
+            payload = pager_claims.claim_wake(root, _slot_for_cli(args), args.id, args.path)  # R56, as watch
         elif args.command == "serve":
             payload = {"cycles": serve(root, args.interval, args.cycles)}
         elif args.command == "cancel":
@@ -1529,7 +1563,7 @@ def main(argv: list[str] | None = None) -> int:
             payload = import_legacy(root, args.file)
         else:
             payload = status(root, args.slot)
-    except PagerError as exc:
+    except (PagerError, OSError) as exc:  # a missing file or unwritable store is a refusal, never a traceback
         if args.json:
             print(json.dumps({"ok": False, "error": str(exc)}))
         else:

@@ -1682,7 +1682,9 @@ def _tool_pager_page(arguments: dict[str, Any]) -> dict[str, Any]:
         record = pager.page(root, str(args.get("to", "")), str(args.get("from", "")), str(args.get("body", "")),
                             kind=str(args.get("kind", "page")), reply_to=_optional_str(args.get("reply_to")),
                             after=_optional_str(args.get("after")), trust=str(args.get("trust", "agent")),
-                            operator_confirm=bool(args.get("operator_confirm", False)))
+                            operator_confirm=bool(args.get("operator_confirm", False)),
+                            ack_within=None if args.get("ack_within") is None else int(args["ack_within"]),
+                            task=_optional_str(args.get("task")))  # R35: the same arguments as the CLI
         return {"record": record}
 
     return _pager_call(arguments, run)
@@ -1738,7 +1740,8 @@ TOOLS.extend([
     {"name": "pager_page", "description": "Send a page to an agent slot (hive-pager).",
      "inputSchema": _schema({"to": {"type": "string"}, "from": {"type": "string"}, "body": {"type": "string"},
                              "kind": {"type": "string"}, "reply_to": {"type": "string"}, "after": {"type": "string"},
-                             "trust": {"type": "string"}, "operator_confirm": {"type": "boolean"}},
+                             "trust": {"type": "string"}, "operator_confirm": {"type": "boolean"},
+                             "ack_within": {"type": "integer"}, "task": {"type": "string"}},
                             ["to", "from", "body"])},
     {"name": "pager_wait", "description": "Wait for new pages on a slot; advances the read cursor. Bodies are untrusted.",
      "inputSchema": _schema({"slot": {"type": "string"}, "timeout": {"type": "number"}}, ["slot"])},

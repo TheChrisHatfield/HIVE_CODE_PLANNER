@@ -219,7 +219,9 @@ def analyze(root: Path) -> dict:
         counts: dict[str, int] = {}
         for rec in latest.values():
             counts[rec["status"]] = counts.get(rec["status"], 0) + 1
-            all_latest[rec["id"]] = (name, rec)
+            prior = all_latest.get(rec["id"])  # a retargeted page has records in two slots: the newer one counts
+            if prior is None or (prior[1]["ts_utc"], prior[1]["seq"]) < (rec["ts_utc"], rec["seq"]):
+                all_latest[rec["id"]] = (name, rec)
         cursor = pager.read_cursor(root, name)
         depth = sum(counts.get(s, 0) for s in pager.SLOT_WORK_STATES)
         per_slot[name] = {"records": len(records), "latest": counts, "cursor": cursor, "slot_work": depth}
@@ -230,7 +232,7 @@ def analyze(root: Path) -> dict:
         if dup:
             add("error", "duplicate_escalation", name, f"{len(dup)} escalation message(s) written more than once")
         for rec in latest.values():
-            if rec["status"] == "overdue" and rec.get("ack_by") and pager._parse(rec["ack_by"]) < now:
+            if rec["status"] == "overdue" and (pager._parse_or_none(rec.get("ack_by")) or now) < now:
                 add("warn", "overdue_page", name, f"{rec['id']} overdue since {rec['ack_by']} (repages={rec['repage_count']})")
 
     # dependency health across slots
@@ -252,7 +254,8 @@ def analyze(root: Path) -> dict:
     exits = [e for e in lifecycle if e.get("event") == "daemon_exit"]
     console = [e for e in lifecycle if e.get("event") == "console_event"]
     errors = _tail_events(root, ("daemon_error", "notify_failed", "wake_failed", "config_invalid"), 500)
-    beat = pager.status(root)["daemon"]
+    daemon_beat = pager._read_beat(root, "daemon", "heartbeat")  # not status(): no session listing needed here
+    beat = {"alive": pager._fresh(daemon_beat, now)}
     if not beat.get("alive"):
         add("warn", "daemon_not_alive", None, "no fresh daemon heartbeat; repages and escalations are not happening")
     if errors:

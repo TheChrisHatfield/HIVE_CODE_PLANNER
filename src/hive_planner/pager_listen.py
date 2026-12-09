@@ -36,6 +36,14 @@ def _json_read(path: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def _number(data: dict, key: str) -> float:
+    """A number from a listener state file; a garbled value reads as 0 (stale beat, nothing woken yet)."""
+    try:
+        return float(data.get(key, 0) or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def listener_live(root: Path, slot: str) -> bool:
     """True when a listener for this slot wrote its heartbeat recently (a Stop-hook listener is waiting).
 
@@ -43,7 +51,7 @@ def listener_live(root: Path, slot: str) -> bool:
     so this is the signal that the wake chain is broken (Rosetta execution.listener_rearming)."""
     beat = pager.store_paths(root)["store"] / f"listen-{slot}.beat"
     prior = _json_read(beat)
-    return time.time() - float(prior.get("at", 0) or 0) < BEAT_STALE_S
+    return time.time() - _number(prior, "at") < BEAT_STALE_S
 
 
 def reader_live(root: Path, slot: str) -> bool:
@@ -93,10 +101,10 @@ def listen(root: Path, slot_name: str, session_id: str, *, seconds: float, out: 
     me = os.getpid()
 
     prior = _json_read(beat)
-    if time.time() - float(prior.get("at", 0) or 0) < BEAT_STALE_S and prior.get("pid") != me:
+    if time.time() - _number(prior, "at") < BEAT_STALE_S and prior.get("pid") != me:
         return end("other_listener", 0)  # a live listener already covers this slot
 
-    woke = int(_json_read(state).get("woke_seq", 0) or 0)
+    woke = int(_number(_json_read(state), "woke_seq"))
     pager._log(root, "listen_start", slot=slot, session=session_id, pid=me, keys=sorted(input_keys), **trace)
     deadline = clock() + seconds
     try:

@@ -620,6 +620,18 @@ def test_invalid_config_keeps_daemon_idle(tmp_path):
     assert report["config"] == "invalid"
 
 
+def test_invalid_config_mid_run_keeps_the_last_valid_one(tmp_path):
+    """R63, TL51: a file edited into an invalid state mid-run leaves the daemon on the last valid config."""
+    root = _cfg(tmp_path, timing={"ack_within_s": 1})
+    rec = pager.page(root, "w5", "b9", "x")
+    assert pager.serve_once(root)["repaged"] == 0  # valid cycle: the config is remembered
+    (root / pager.CONFIG_NAME).write_text("[timing]\nack_within_s = \"soon\"\n", encoding="utf-8")
+    report = pager.serve_once(root, now=pager._now() + dt.timedelta(seconds=30))
+    assert report["config"] == "last_valid" and "ack_within_s" in report["error"]
+    assert report["repaged"] == 1  # re-paging goes on
+    assert _states(root, "w5")[rec["id"]]["repage_count"] == 1
+
+
 def test_second_daemon_refused_while_lock_held(tmp_path, monkeypatch):
     root = _cfg(tmp_path)
     monkeypatch.setattr(pager, "LOCK_WAIT_S", 0.1)
@@ -1087,6 +1099,48 @@ def test_reoffer_keeps_the_page_id_and_an_ack_ends_it(tmp_path):
     assert pager.wait(root, "w5", 0.1) == []
 
 
+def test_blocking_dependents_does_not_overwrite_a_late_ack(tmp_path, monkeypatch):
+    """T21j: _block_dependents re-checks under the lock, so an ack written after its read is not replaced."""
+    root = _cfg(tmp_path)
+    parent = pager.page(root, "b9", "w5", "parent")
+    child = pager.page(root, "w5", "b9", "child", after=parent["id"])
+    stale = pager._global_latest(root)  # what the daemon read before the child moved on
+    fields = {k: child.get(k) for k in pager.PAGE_FIELDS}
+    pager.append_record(root, "w5", {**fields, "id": child["id"], "status": "acked"})
+    monkeypatch.setattr(pager, "_global_latest", lambda r: stale)
+    assert pager._block_dependents(root, parent["id"]) == []
+    latest = pager.latest_states(pager.read_slot(pager.slot_mailbox(root, "w5"))[0])[child["id"]]
+    assert latest["status"] == "acked"
+
+
+def test_retarget_refuses_a_page_promoted_since_its_lookup(tmp_path, monkeypatch):
+    """T21j: retarget re-checks under the lock; a queued page that became pending is not cancelled or copied."""
+    root = _cfg(tmp_path)
+    parent = pager.page(root, "b9", "w5", "parent")
+    child = pager.page(root, "w5", "b9", "child", after=parent["id"])
+    stale = pager._lookup(root, child["id"])
+    fields = {k: child.get(k) for k in pager.PAGE_FIELDS}
+    pager.append_record(root, "w5", {**fields, "id": child["id"], "status": "pending"})  # promoted meanwhile
+    monkeypatch.setattr(pager, "_lookup", lambda r, pid: stale)
+    with pytest.raises(pager.PagerError, match="changed while retargeting"):
+        pager.retarget(root, child["id"], "b9")
+    assert child["id"] not in {r["id"] for r in pager.read_open(root, "b9")}  # nothing copied
+    latest = pager.latest_states(pager.read_slot(pager.slot_mailbox(root, "w5"))[0])[child["id"]]
+    assert latest["status"] == "pending"
+
+
+def test_mcp_page_takes_ack_within_and_task_like_the_cli(tmp_path):
+    """R35: pager_page passes ack_within and task through, the same arguments as `page`."""
+    from hive_planner import mcp_server
+    root = _cfg(tmp_path)
+    (root / "pyproject.toml").write_text('[project]\nname = "scratch"\n', encoding="utf-8")
+    out = mcp_server._tool_pager_page({"root": str(root), "to": "w5", "from": "b9", "body": "x",
+                                       "ack_within": 30, "task": "T1"})
+    rec = out["record"]
+    assert out["ok"] is True and rec["task"] == "T1"
+    assert (pager._parse(rec["ack_by"]) - pager._parse(rec["ts_utc"])).total_seconds() <= 31
+
+
 def test_status_says_why_a_slot_cannot_be_reached(tmp_path):
     root = _root(tmp_path)
     pager.page(root, "w5", "b9", "waiting for a reader")
@@ -1105,7 +1159,7 @@ def test_daemon_never_starts_a_watcher_that_nobody_reads(tmp_path):
 
 def test_escalation_records_that_no_reader_was_running(tmp_path):
     root = _cfg(tmp_path, timing={"ack_within_s": 1, "repage_every_s": 1, "escalate_after": 1})
-    rec = pager.page(root, "w5", "b9", "nobody watching")
+    pager.page(root, "w5", "b9", "nobody watching")
     base = pager._now()
     for step in range(1, 4):
         pager.serve_once(root, now=base + dt.timedelta(seconds=10 * step))
@@ -1205,7 +1259,7 @@ def test_daemon_sends_pages_over_one_open_stdin_and_reuses_the_process(tmp_path)
     assert procs["w5"]["proc"].poll() is None               # stdin still open while pages are pending
     pager.close_wakes(procs)
     events = pager.store_paths(root)["pager_log"].read_text(encoding="utf-8")
-    assert events.count('"event": "wake"') == 1 and events.count('"event": "wake_sent"') == 2
+    assert events.count('"event": "wake_spawn"') == 1 and events.count('"event": "wake_sent"') == 2
 
 
 def test_process_closes_once_nothing_is_unread(tmp_path):
