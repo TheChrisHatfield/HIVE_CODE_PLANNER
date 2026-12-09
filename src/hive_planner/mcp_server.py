@@ -1741,7 +1741,71 @@ def _tool_pager_close(arguments: dict[str, Any]) -> dict[str, Any]:
     return _pager_call(arguments, lambda root: pager.close_thread(root, str((arguments or {}).get("thread", ""))))
 
 
+def _session_arg(arguments: dict[str, Any]) -> str:
+    """R103: the calling chat's session id: the `session` argument, else the server's CLAUDE_CODE_SESSION_ID.
+    An MCP server may serve more than one chat, so a chat that knows its id should pass it."""
+    from hive_planner import pager_onboard
+
+    return pager_onboard.current_session(_optional_str((arguments or {}).get("session")))
+
+
+def _tool_pager_join(arguments: dict[str, Any]) -> dict[str, Any]:
+    from hive_planner import pager, pager_onboard
+
+    def run(root: Path) -> dict[str, Any]:
+        args = arguments or {}
+        result = pager_onboard.join(root, _optional_str(args.get("slot")), _session_arg(args),
+                                    force=bool(args.get("force")))
+        return {**result, "hooks": pager_onboard.hooks_installed(root), "brief": pager.brief(root, result["slot"])}
+
+    return _pager_call(arguments, run)
+
+
+def _tool_pager_leave(arguments: dict[str, Any]) -> dict[str, Any]:
+    from hive_planner import pager_onboard
+
+    return _pager_call(arguments, lambda root: {"left": pager_onboard.leave(root, _session_arg(arguments))})
+
+
+def _tool_pager_whoami(arguments: dict[str, Any]) -> dict[str, Any]:
+    from hive_planner import pager_onboard
+
+    return _pager_call(arguments, lambda root: pager_onboard.whoami(root, _session_arg(arguments)))
+
+
+def _tool_pager_roster(arguments: dict[str, Any]) -> dict[str, Any]:
+    from hive_planner import pager_onboard
+
+    return _pager_call(arguments, lambda root: {"slots": pager_onboard.roster(root)})
+
+
+def _tool_pager_prune(arguments: dict[str, Any]) -> dict[str, Any]:
+    from hive_planner import pager_prune
+
+    def run(root: Path) -> dict[str, Any]:
+        days = (arguments or {}).get("idle_days")
+        days = int(days) if days is not None else None
+        if (arguments or {}).get("apply"):
+            return pager_prune.apply(root, idle_days=days)
+        return pager_prune.plan(root, idle_days=days)
+
+    return _pager_call(arguments, run)
+
+
 TOOLS.extend([
+    {"name": "pager_join", "description": "Join the pager: bind a slot (default: this chat's agent id) to this chat "
+                                          "so pages wake it. Use only when asked to join or onboard.",
+     "inputSchema": _schema({"slot": {"type": "string"}, "session": {"type": "string"},
+                             "force": {"type": "boolean"}})},
+    {"name": "pager_leave", "description": "Leave the pager: remove this chat's slot binding (mail stays).",
+     "inputSchema": _schema({"session": {"type": "string"}})},
+    {"name": "pager_whoami", "description": "This chat's pager agent id, slot and listener state.",
+     "inputSchema": _schema({"session": {"type": "string"}})},
+    {"name": "pager_roster", "description": "Every pager slot with its agent id, running chat, listener and unread.",
+     "inputSchema": _schema({})},
+    {"name": "pager_prune", "description": "Pager cleanup plan (stale bindings, retired slots, orphan files); "
+                                           "apply=true carries it out.",
+     "inputSchema": _schema({"apply": {"type": "boolean"}, "idle_days": {"type": "integer"}})},
     {"name": "pager_page", "description": "Send a page to an agent slot (hive-pager).",
      "inputSchema": _schema({"to": {"type": "string"}, "from": {"type": "string"}, "body": {"type": "string"},
                              "kind": {"type": "string"}, "reply_to": {"type": "string"}, "after": {"type": "string"},
@@ -1763,6 +1827,11 @@ TOOLS.extend([
      "inputSchema": _schema({"thread": {"type": "string"}}, ["thread"])},
 ])
 _HANDLERS.update({
+    "pager_join": _tool_pager_join,
+    "pager_leave": _tool_pager_leave,
+    "pager_whoami": _tool_pager_whoami,
+    "pager_roster": _tool_pager_roster,
+    "pager_prune": _tool_pager_prune,
     "pager_page": _tool_pager_page,
     "pager_wait": _tool_pager_wait,
     "pager_read": _tool_pager_read,

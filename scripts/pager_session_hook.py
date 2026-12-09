@@ -5,6 +5,8 @@ Two modes, each with the slot name as its argument:
     py -3.11 scripts/pager_session_hook.py turn agent06            (UserPromptSubmit hook, log only)
 
 Both act only for the chat whose session id the slot is bound to; every other chat gets exit 0 and nothing.
+Exception (R103): with onboard.self_join = "auto", session-start first joins a new, unbound chat under its
+agent id, so it is bound by the time the rest runs.
 - session-start appends `export HIVE_PAGER_SLOT=<slot>` and `export HIVE_PAGER_SESSION=<session_id>` to
   CLAUDE_ENV_FILE (S17), so `wait` in that chat's Bash commands can name its session on the `take` line.
 - turn writes one `turn_start` line (slot, session, prompt_id) to pager.log, so a wake joins to the turn it
@@ -41,6 +43,13 @@ def main(argv: list[str]) -> int:
 
     payload = _payload()
     session_id = str(payload.get("session_id") or "")
+    if argv[1] == "session-start" and session_id and not payload.get("agent_id"):
+        try:  # R103: with onboard.self_join = auto a new chat joins under its agent id; other modes do nothing
+            from hive_planner.pager_onboard import auto_join
+
+            auto_join(ROOT, session_id, str(payload.get("source") or ""))
+        except Exception:  # noqa: BLE001 - a hook never blocks the session
+            pass
     try:
         from hive_planner.pager_listen import slot_for_session
 

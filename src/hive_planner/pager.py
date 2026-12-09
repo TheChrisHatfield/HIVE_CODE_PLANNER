@@ -9,6 +9,7 @@ from hive_planner.pid_check import pid_alive as _pid_alive
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -63,6 +64,9 @@ SLOT_KEYS = ("aliases", "display", "wake", "session", "wake_path")  # R99: any o
 WAKE_PATHS = ("listen", "mod")  # R96: the slot's idle path, W4 (Stop-hook listener) or W5 (mod)
 MONITOR_MAX_MS = 1800000  # S23: the Monitor tool's effective timeout_ms ceiling
 DEFAULT_WAKE_PATH = "listen"  # W4 stays the v1 idle path (D42)
+SELF_JOIN_MODES = ("off", "request", "auto")  # R103: how chats join; `request` = only when asked
+ONBOARD_DEFAULTS = {"self_join": "request", "prune_idle_days": 14}
+AGENT_ID_PREFIX = "ag-"  # R102: agent ids are ag-<8 hex>, derived from the session id
 SCHEMA_VERSION = 1
 LOCK_WAIT_S = 5.0  # bounded retry for the per-slot lock (R3)
 LOG_LOCK_WAIT_S = 2.0  # pager.log append lock; held only for one write
@@ -130,6 +134,31 @@ def _check_slot_name(name: str) -> str:
     return name
 
 
+def agent_id(session: str) -> str:
+    """R102: a chat's stable agent id. Derived from its session id, so it is never stored and never drifts:
+    the same chat always has the same id, and the id does not reveal the session id."""
+    return AGENT_ID_PREFIX + hashlib.sha256(session.encode("utf-8")).hexdigest()[:8]
+
+
+def _parse_onboard(raw: object) -> dict:
+    """R103: the [onboard] table: self_join mode and the prune age. Unknown keys are refused."""
+    onboard = dict(ONBOARD_DEFAULTS)
+    if raw is None:
+        return onboard
+    if not isinstance(raw, dict):
+        raise PagerError("onboard must be a table")
+    for key, value in raw.items():
+        if key not in ONBOARD_DEFAULTS:
+            raise PagerError(f"unknown onboard key {key!r}; allowed: {', '.join(ONBOARD_DEFAULTS)}")
+        if key == "self_join":
+            if value not in SELF_JOIN_MODES:
+                raise PagerError(f"onboard.self_join must be one of {', '.join(SELF_JOIN_MODES)}, got {value!r}")
+            onboard[key] = value
+        else:
+            onboard[key] = _check_int(key, value)
+    return onboard
+
+
 def parse_config(data: dict) -> dict:
     """Validate a parsed TOML document. Returns timing (merged with defaults) and slots."""
     timing = dict(DEFAULTS)
@@ -137,6 +166,7 @@ def parse_config(data: dict) -> dict:
         if key not in DEFAULTS:
             raise PagerError(f"unknown timing key {key!r}")
         timing[key] = _check_int(key, value)
+    onboard = _parse_onboard(data.get("onboard"))
     slots: dict[str, dict] = {r: {"aliases": [], "display": r.title(), "wake": None, "session": None,
                                   "wake_path": DEFAULT_WAKE_PATH} for r in RESERVED}
     seen_names: dict[str, str] = {r: r for r in RESERVED}  # alias or name -> canonical slot
@@ -175,8 +205,19 @@ def parse_config(data: dict) -> dict:
         if session is not None and not isinstance(session, str):
             raise PagerError(f"slots.{name}.session must be a string")
         slots[name] = {"aliases": list(aliases), "display": display, "wake": wake, "session": session,
-                       "wake_path": wake_path}
-    return {"timing": timing, "slots": slots, "_names": seen_names,
+                       "wake_path": wake_path, "id": agent_id(session) if session else None}
+    # R102: a bound slot can be addressed by its agent id too. A session bound to two slots (a hand edit) gives
+    # the id to the sorted-first slot, the one the hooks serve (R75); `prune` reports the duplicate.
+    for name in sorted(slots):
+        ident = slots[name].get("id")  # reserved slots carry no session and no id
+        if not ident:
+            continue
+        owner = seen_names.get(ident)
+        if owner is None:
+            seen_names[ident] = name
+        elif owner != name and slots[owner].get("id") != ident:  # the id is another slot's name or alias
+            raise PagerError(f"{ident!r} is already used by slot {owner!r}")
+    return {"timing": timing, "slots": slots, "_names": seen_names, "onboard": onboard,
             "_timing_set": frozenset((data.get("timing") or {}).keys())}
 
 
@@ -1547,19 +1588,49 @@ def main(argv: list[str] | None = None) -> int:
     import_p = sub.add_parser("import", help="one-time import of an AGENTS_CM.md file")
     import_p.add_argument("file", type=Path)
     join_p = sub.add_parser("join", help="bind a slot to this chat, creating it if needed (R101)")
-    join_p.add_argument("slot")
+    join_p.add_argument("slot", nargs="?", help="default: this chat's agent id (R102)")
     join_p.add_argument("--session", default=None, help="default: CLAUDE_CODE_SESSION_ID")
     join_p.add_argument("--force", action="store_true", help="take over a bound slot, or move from this chat's slot")
     leave_p = sub.add_parser("leave", help="remove this chat's slot binding (mail stays)")
     leave_p.add_argument("--session", default=None, help="default: CLAUDE_CODE_SESSION_ID")
+    who_p = sub.add_parser("whoami", help="this chat's agent id, slot and listener (R102)")
+    who_p.add_argument("--session", default=None, help="default: CLAUDE_CODE_SESSION_ID")
+    sub.add_parser("roster", help="every slot with its agent id, running chat, listener and unread (R102)")
+    prune_p = sub.add_parser("prune", help="show (or --apply) the cleanup of stale bindings and files (R104)")
+    prune_p.add_argument("--apply", action="store_true", help="carry out the plan")
+    prune_p.add_argument("--idle-days", type=int, default=None, help="default: onboard.prune_idle_days")
     hooks_p = sub.add_parser("install-hooks", help="register the chat hooks once per project (R101)")
     hooks_p.add_argument("--shared", action="store_true", help=".claude/settings.json instead of settings.local.json")
     args = parser.parse_args(argv)
     root = args.root if args.root is not None else discover_root(Path.cwd())
     try:
-        if args.command in ("join", "leave", "install-hooks"):  # R101: onboarding lives in pager_onboard
+        if args.command == "prune":  # R104
+            from hive_planner import pager_prune
+            if args.idle_days is not None and args.idle_days <= 0:
+                raise PagerError("--idle-days must be a positive integer")
+            if args.apply:
+                payload = pager_prune.apply(root, idle_days=args.idle_days)
+            else:
+                payload = pager_prune.plan(root, idle_days=args.idle_days)
+                if not args.json:
+                    print(pager_prune.plan_text(payload))
+                    return EXIT_OK
+            _emit(args, True, payload)
+            return EXIT_OK
+        if args.command in ("join", "leave", "install-hooks", "whoami", "roster"):  # R101-R103: pager_onboard
             from hive_planner import pager_onboard as onboard
-            if args.command == "install-hooks":
+            if args.command == "roster":
+                rows = onboard.roster(root)
+                if not args.json:
+                    for r in rows:
+                        state = "running" if r["running"] else "bound" if r["bound"] else "unbound"
+                        print(f"{r['slot']:<16} {r['id'] or '-':<12} {state:<8} "
+                              f"listener={'yes' if r['listener'] else 'no':<3} unread={r['unread']}")
+                    return EXIT_OK
+                payload = {"slots": rows}
+            elif args.command == "whoami":
+                payload = onboard.whoami(root, onboard.current_session(args.session))
+            elif args.command == "install-hooks":
                 payload = onboard.install_hooks(root, shared=args.shared)
                 if not args.json:
                     print(f"hooks in {payload['settings']}: added {', '.join(payload['added']) or 'none'}; "

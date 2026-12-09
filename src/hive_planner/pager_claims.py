@@ -103,8 +103,9 @@ def _open_ids(root: Path) -> set[str] | None:
     return found
 
 
-def prune(root: Path, grace_s: float = PRUNE_GRACE_S) -> int:
-    """Remove the claims of pages that are closed (acked, cancelled) or gone. Returns how many were removed.
+def prune(root: Path, grace_s: float = PRUNE_GRACE_S, dry_run: bool = False) -> int:
+    """Remove the claims of pages that are closed (acked, cancelled) or gone. Returns how many were removed
+    (with `dry_run`, how many would be; nothing is removed).
 
     Only claims older than `grace_s` go: the open ids are read first, so a page sent and claimed after that
     read is not in them yet, and removing its claim would let a second path wake the chat again."""
@@ -123,6 +124,9 @@ def prune(root: Path, grace_s: float = PRUNE_GRACE_S) -> int:
         except OSError:
             continue
         if entry.is_file() and page_id not in open_ids and not young:
+            if dry_run:
+                removed += 1
+                continue
             try:
                 entry.unlink()
                 removed += 1

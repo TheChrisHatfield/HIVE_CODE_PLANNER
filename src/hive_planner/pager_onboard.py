@@ -108,23 +108,49 @@ def _read_text(root: Path) -> str:
         raise pager.PagerError(f"cannot read {pager.CONFIG_NAME}: {exc}") from exc
 
 
-def join(root: Path, name: str, session: str, *, force: bool = False) -> dict:
-    """Bind slot `name` to `session`, creating the slot when needed (R101).
+def remove_table_text(text: str, name: str) -> str:
+    """The config text without the slot's table (R104 retire). Blank lines left at the seam are collapsed."""
+    nl = "\r\n" if "\r\n" in text else "\n"
+    lines = text.splitlines()
+    span = _table_span(lines, name)
+    if span is None:
+        return text
+    start, end = span
+    lines = lines[:start] + lines[end:]
+    while start < len(lines) and start > 0 and not lines[start].strip() and not lines[start - 1].strip():
+        del lines[start]
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return nl.join(lines) + nl if lines else ""
+
+
+def join(root: Path, name: str | None, session: str, *, force: bool = False, auto: bool = False) -> dict:
+    """Bind slot `name` to `session`, creating the slot when needed (R101). With no name the slot is named
+    after the chat's agent id (R102).
 
     Refused, unless `force`, when the slot is bound to another chat or this chat is bound to another slot;
-    with `force` the slot is taken over and this chat's old binding is removed (one slot per chat)."""
+    with `force` the slot is taken over and this chat's old binding is removed (one slot per chat).
+    Refused when onboard.self_join is `off` (R103): then an operator binds slots by hand. `auto` marks a
+    join made by the session hook (self_join = auto), for the log."""
+    name = name or pager.agent_id(session)
     pager._check_slot_name(name)
     if name in pager.RESERVED:
         raise pager.PagerError(f"the {name} slot is reserved and cannot be joined")
     with pager._slot_lock(root, _CONFIG_LOCK):
         config = pager.load_config(root)
+        if config["onboard"]["self_join"] == "off":
+            raise pager.PagerError(f"self-join is off (onboard.self_join in {pager.CONFIG_NAME}); "
+                                   "an operator binds slots by hand")
         canonical = config["_names"].get(name)
         if canonical is not None and canonical != name:
             raise pager.PagerError(f"{name!r} is an alias of slot {canonical!r}; join {canonical!r} instead")
         holder = config["slots"].get(name, {}).get("session")
         others = sorted(s for s, body in config["slots"].items() if body.get("session") == session and s != name)
+        ident = pager.agent_id(session)
         if holder == session and not others:
-            return {"slot": name, "session": session, "created": False, "moved_from": [], "unchanged": True}
+            _touch_activity(root, name)
+            return {"slot": name, "id": ident, "session": session, "created": False, "moved_from": [],
+                    "unchanged": True}
         if holder and holder != session and not force:
             live = " (that chat is running)" if pager.session_live(holder) else ""
             raise pager.PagerError(f"slot {name!r} is bound to another chat {holder[:8]}...{live}; "
@@ -139,10 +165,74 @@ def join(root: Path, name: str, session: str, *, force: bool = False) -> dict:
         new = _write_config(root, text)
         if new["slots"].get(name, {}).get("session") != session:
             raise pager.PagerError(f"the binding for {name!r} did not take; check {pager.CONFIG_NAME}")
+    _touch_activity(root, name)
+    pager._log(root, "join", slot=name, id=ident, session=session, created=canonical is None, moved_from=others,
+               auto=auto, **({"took_over": holder} if holder and holder != session else {}))
+    return {"slot": name, "id": ident, "session": session, "created": canonical is None, "moved_from": others,
+            "unchanged": False}
+
+
+def _touch_activity(root: Path, slot: str) -> None:
+    """R104: a join is activity. The cursor file's mtime marks it (written as 0, the default, when missing), so a
+    chat that joined but has no traffic yet is not mistaken for an idle one by `prune`."""
     pager.ensure_store(root)
-    pager._log(root, "join", slot=name, session=session, created=canonical is None, moved_from=others,
-               **({"took_over": holder} if holder and holder != session else {}))
-    return {"slot": name, "session": session, "created": canonical is None, "moved_from": others, "unchanged": False}
+    cursor = pager._state_file(root, slot, "cursor")
+    try:
+        if cursor.exists():
+            os.utime(cursor)
+        else:
+            pager._write_small(cursor, "0")
+    except OSError:
+        pass  # activity is a hint for prune; a join never fails on it
+
+
+def bound_slot_for(config: dict, session: str) -> str | None:
+    """The slot this chat is bound to: the sorted-first one, as the hooks choose (R75)."""
+    held = sorted(s for s, body in config["slots"].items() if body.get("session") == session)
+    return held[0] if held else None
+
+
+def whoami(root: Path, session: str) -> dict:
+    """R102: this chat's agent id, its slot (or None), and whether its idle listener is waiting."""
+    from hive_planner.pager_listen import listener_live
+
+    config = pager.load_config(root)
+    slot = bound_slot_for(config, session)
+    return {"id": pager.agent_id(session), "slot": slot, "session": session[:8] + "...",
+            "listener": bool(slot) and listener_live(root, slot), "self_join": config["onboard"]["self_join"],
+            "hooks": hooks_installed(root)}
+
+
+def roster(root: Path) -> list[dict]:
+    """R102: every configured slot with its agent id, whether its chat is running, listener and unread mail.
+    Session ids are not shown: the agent id names the chat."""
+    from hive_planner.pager_listen import listener_live
+
+    config = pager.load_config(root)
+    rows = []
+    for slot in sorted(config["slots"]):
+        if slot in pager.RESERVED:
+            continue
+        body = config["slots"][slot]
+        session = body.get("session")
+        rows.append({"slot": slot, "id": body.get("id"), "display": body.get("display"),
+                     "bound": bool(session), "running": bool(session) and pager.session_live(session),
+                     "listener": listener_live(root, slot), "unread": pager.unread_count(root, slot)})
+    return rows
+
+
+def auto_join(root: Path, session: str, source: str = "startup") -> dict | None:
+    """R103: the session hook's join when onboard.self_join is `auto`. Only a new chat (source `startup`) that
+    holds no slot joins, under its agent id; any refusal is swallowed (a hook never blocks a chat)."""
+    if source not in ("", "startup") or not SESSION_RE.match(session or ""):
+        return None
+    try:
+        config = pager.load_config(root)
+        if config["onboard"]["self_join"] != "auto" or bound_slot_for(config, session):
+            return None
+        return join(root, None, session, auto=True)
+    except (pager.PagerError, OSError):
+        return None
 
 
 def leave(root: Path, session: str) -> list[str]:
@@ -235,7 +325,7 @@ def install_hooks(root: Path, *, shared: bool = False) -> dict:
 def join_text(root: Path, result: dict, hooks: bool) -> str:
     """What `join` prints: the binding, whether the listener will arm, and the slot's brief."""
     slot = result["slot"]
-    lines = [f"joined: slot {slot} is this chat (session {result['session'][:8]}...)"
+    lines = [f"joined: slot {slot} is this chat, agent id {result['id']} (pages may name either)"
              + (" - already bound, nothing changed" if result.get("unchanged") else "")]
     if result.get("moved_from"):
         lines.append(f"moved from: {', '.join(result['moved_from'])}")
