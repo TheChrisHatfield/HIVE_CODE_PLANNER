@@ -24,15 +24,20 @@ from pathlib import Path
 ROOT = Path(os.environ.get("HIVE_PAGER_ROOT") or Path.cwd())
 
 
-def _already_continued() -> bool:
+def _stop_input() -> dict:
+    """The Stop hook's stdin JSON, or {} when it is missing or not an object."""
+    try:
+        payload = json.loads(sys.stdin.read() or "{}")
+    except (ValueError, OSError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _already_continued(payload: dict) -> bool:
     """Claude Code sets stop_hook_active on the stdin JSON when this hook already continued the turn.
 
     Blocking again would loop forever if the agent never reads its pages, so skip the block then.
     """
-    try:
-        payload = json.loads(sys.stdin.read() or "{}")
-    except (ValueError, OSError):
-        return False
     return bool(payload.get("stop_hook_active"))
 
 
@@ -63,13 +68,15 @@ def main() -> int:
 
     runtime = (sys.argv[1] if len(sys.argv) > 1 else os.environ.get("HIVE_PAGER_RUNTIME", "claude")).strip().lower()
     slot = os.environ.get("HIVE_PAGER_SLOT", "").strip()
-    if not slot or _already_continued():
+    payload = _stop_input()
+    # R93: agent_id marks a Stop inside a subagent or in-process teammate; the slot is the main agent's.
+    if not slot or _already_continued(payload) or payload.get("agent_id"):
         print(_reply(runtime, None))
         return 0
     try:
         # R72, D46: continue only for pages this path wins; a page the idle listener (W4) or a watch (W1)
         # already woke the chat for is not continued for again.
-        won = pager_claims.claim_unread(ROOT, slot, "W2")
+        won = pager_claims.claim_unread(ROOT, slot, "W2", prompt_id=str(payload.get("prompt_id") or ""))
     except pager.PagerError:
         print(_reply(runtime, None))
         return 0

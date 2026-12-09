@@ -43,10 +43,14 @@ def main(argv: list[str]) -> int:
         payload = json.loads(sys.stdin.read() or "{}")
     except ValueError:
         payload = {}
-    session_id = str(payload.get("session_id") or "") if isinstance(payload, dict) else ""
+    if not isinstance(payload, dict):
+        payload = {}
+    session_id = str(payload.get("session_id") or "")
 
     try:
-        return listen(ROOT, argv[1], session_id, seconds=seconds, out=sys.stderr)
+        return listen(ROOT, argv[1], session_id, seconds=seconds, out=sys.stderr,
+                      agent_id=str(payload.get("agent_id") or ""), prompt_id=str(payload.get("prompt_id") or ""),
+                      input_keys=tuple(str(k) for k in payload))
     except pager.PagerError:
         return 0  # unknown slot or unreadable config: the hook must not block the session
 

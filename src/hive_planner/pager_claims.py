@@ -37,8 +37,10 @@ def _winner(path: Path) -> str:
         return "?"  # the winner is still writing its file, or the file is unreadable
 
 
-def claim(root: Path, slot: str, rec: dict, path: str) -> dict:
-    """Take the wake claim for one page record. `won` is False when another path already holds it."""
+def claim(root: Path, slot: str, rec: dict, path: str, **trace: str) -> dict:
+    """Take the wake claim for one page record. `won` is False when another path already holds it.
+    `trace` adds non-empty fields (such as `prompt_id`, R93) to the `wake` or `wake_skipped` line."""
+    trace = {k: v for k, v in trace.items() if v}
     if path not in WAKE_PATHS:
         raise pager.PagerError(f"unknown wake path {path!r}; one of {', '.join(WAKE_PATHS)}")
     page_id = str(rec["id"])
@@ -52,13 +54,13 @@ def claim(root: Path, slot: str, rec: dict, path: str) -> dict:
         fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     except FileExistsError:
         winner = _winner(target)
-        pager._log(root, "wake_skipped", slot=slot, id=page_id, repage=repage, path=path, winner=winner)
+        pager._log(root, "wake_skipped", slot=slot, id=page_id, repage=repage, path=path, winner=winner, **trace)
         return {"won": False, "winner": winner, "id": page_id, "repage": repage}
     try:
         os.write(fd, json.dumps({"path": path, "pid": os.getpid(), "at": pager._iso(pager._now())}).encode("utf-8"))
     finally:
         os.close(fd)
-    pager._log(root, "wake", slot=slot, id=page_id, repage=repage, path=path)
+    pager._log(root, "wake", slot=slot, id=page_id, repage=repage, path=path, **trace)
     return {"won": True, "id": page_id, "repage": repage}
 
 
@@ -74,7 +76,7 @@ def claim_wake(root: Path, name: str, page_id: str, path: str) -> dict:
     return claim(root, slot, rec, path)
 
 
-def claim_unread(root: Path, name: str, path: str) -> list[dict]:
+def claim_unread(root: Path, name: str, path: str, **trace: str) -> list[dict]:
     """Claim every unread open page of a slot for one path; returns the claims it won (R72, D46: W2 uses
     this before it continues a turn, so the idle listener stays quiet for those pages)."""
     _, slot = pager._resolve(root, name)
@@ -82,7 +84,7 @@ def claim_unread(root: Path, name: str, path: str) -> list[dict]:
     cursor = pager.read_cursor(root, slot)
     unread = sorted((r for r in pager.latest_states(records).values()
                      if r["status"] in pager.OPEN_STATES and pager._unread(r, cursor)), key=lambda r: r["seq"])
-    return [c for c in (claim(root, slot, r, path) for r in unread) if c["won"]]
+    return [c for c in (claim(root, slot, r, path, **trace) for r in unread) if c["won"]]
 
 
 def _open_ids(root: Path) -> set[str] | None:

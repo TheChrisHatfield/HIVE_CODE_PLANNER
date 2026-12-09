@@ -62,12 +62,19 @@ def _fresh_unread(root: Path, slot: str, woke_seq: int) -> list[dict]:
 
 
 def listen(root: Path, slot_name: str, session_id: str, *, seconds: float, out: TextIO,
-           poll: float = POLL_S, clock=time.monotonic) -> int:
-    """Block until a page for the bound slot arrives (return 2) or `seconds` pass (return 0)."""
+           poll: float = POLL_S, clock=time.monotonic, agent_id: str = "", prompt_id: str = "",
+           input_keys: tuple[str, ...] = ()) -> int:
+    """Block until a page for the bound slot arrives (return 2) or `seconds` pass (return 0).
+
+    `agent_id` (S17 common input) is set when the Stop fired inside a subagent or an in-process teammate; the
+    bound chat is the main agent, so such a Stop never starts a listener (R93). `prompt_id` is the prompt
+    whose turn just ended; it goes on `listen_start` and on this listener's `wake` lines (R93, R87)."""
     config, slot = pager._resolve(root, slot_name)
     bound = config["slots"][slot].get("session")
     if not bound or not session_id or bound != session_id:
         return 0  # not this slot's session: stay silent
+    if agent_id:
+        return 0  # a subagent's or teammate's Stop: the main agent's own Stop starts the listener
 
     store = pager.store_paths(root)["store"]
     store.mkdir(parents=True, exist_ok=True)
@@ -80,6 +87,8 @@ def listen(root: Path, slot_name: str, session_id: str, *, seconds: float, out: 
         return 0  # a live listener already covers this slot
 
     woke = int(_json_read(state).get("woke_seq", 0) or 0)
+    trace = {"prompt_id": prompt_id} if prompt_id else {}
+    pager._log(root, "listen_start", slot=slot, session=session_id, pid=me, keys=sorted(input_keys), **trace)
     deadline = clock() + seconds
     try:
         noted = False
@@ -98,7 +107,7 @@ def listen(root: Path, slot_name: str, session_id: str, *, seconds: float, out: 
                 pager._write_small(state, json.dumps({"woke_seq": fresh[-1]["seq"]}))
                 woke = fresh[-1]["seq"]
                 # R97: wake only for pages whose claim this listener wins; another path already woke the rest
-                fresh = [rec for rec in fresh if pager_claims.claim(root, slot, rec, "W4")["won"]]
+                fresh = [rec for rec in fresh if pager_claims.claim(root, slot, rec, "W4", **trace)["won"]]
             if fresh:
                 for rec in fresh:
                     out.write(f"PAGE {slot} seq={rec['seq']} id={rec['id']} from={rec['from']}\n")

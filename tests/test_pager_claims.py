@@ -209,6 +209,32 @@ def test_continuation_claims_only_new_pages(tmp_path):
     assert blocked["decision"] == "block" and blocked["reason"].startswith("1 unread page(s)")
 
 
+def test_subagent_or_teammate_stop_starts_no_wake(tmp_path):
+    """R93: a Stop with agent_id fired inside a subagent or teammate; neither W4 nor W2 acts on it."""
+    root = _root(tmp_path)
+    pager.page(root, "w5", "b9", "for the main agent")
+    start = time.monotonic()
+    assert listen(root, "w5", "s1", seconds=5, out=io.StringIO(), poll=0.05, agent_id="a-123") == 0
+    assert time.monotonic() - start < 2  # returned at once, did not listen
+    assert _stop_hook(root, '{"agent_id": "a-123", "session_id": "s1"}') == {}
+    assert not _events(root, "wake") and not _events(root, "listen_start")
+    assert not pager_claims.claims_dir(root).exists()
+
+
+def test_prompt_id_joins_listener_and_continuation_to_the_turn(tmp_path):
+    """R93, R87: prompt_id from the Stop input goes on listen_start and on each path's wake line."""
+    root = _root(tmp_path)
+    first = pager.page(root, "w5", "b9", "one")
+    assert listen(root, "w5", "s1", seconds=2, out=io.StringIO(), poll=0.05, prompt_id="p-1",
+                  input_keys=("session_id", "prompt_id", "stop_hook_active")) == 2
+    start = _events(root, "listen_start")
+    assert [(e["prompt_id"], e["keys"]) for e in start] == [("p-1", ["prompt_id", "session_id", "stop_hook_active"])]
+    second = pager.page(root, "w5", "b9", "two")
+    assert _stop_hook(root, '{"prompt_id": "p-2"}')["decision"] == "block"
+    assert [(e["path"], e["id"], e["prompt_id"]) for e in _events(root, "wake")] == [
+        ("W4", first["id"], "p-1"), ("W2", second["id"], "p-2")]
+
+
 def test_daemon_prunes_claims_of_closed_pages_only(tmp_path):
     root = _root(tmp_path)
     done = pager.page(root, "w5", "b9", "done")
