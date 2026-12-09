@@ -1,4 +1,4 @@
-"""hive-pager T1: config loader, store layout, and slot resolution (spec agents-cm-pager)."""
+"""hive-pager T1: config loader, store layout, and slot resolution (spec pager_system)."""
 
 from __future__ import annotations
 
@@ -86,11 +86,30 @@ def test_unknown_slot_is_refused(tmp_path):
         ("[timing]\nnot_a_key = 1\n", "unknown timing key"),
         ('[slots."Bad Name"]\n', "must match"),
         ("[slots.a]\naliases = 5\n", "list of strings"),
+        ("[slots.a]\nwake_pth = \"mod\"\n", "unknown key 'wake_pth' in slots.a"),
+        ("[slots.a]\nwake_path = \"monitor\"\n", "wake_path must be one of listen, mod"),
     ],
 )
 def test_invalid_config_is_refused(tmp_path, text, message):
     with pytest.raises(pager.PagerError, match=message):
         pager.load_config(_write(tmp_path, text))
+
+
+def test_wake_path_defaults_to_listen_and_accepts_mod():
+    """R99, R96: the idle path is W4 unless the slot names the mod (W5)."""
+    config = pager.parse_config({"slots": {"a": {}, "b": {"wake_path": "mod"}}})
+    assert config["slots"]["a"]["wake_path"] == "listen"
+    assert config["slots"]["b"]["wake_path"] == "mod"
+    assert config["slots"]["operator"]["wake_path"] == "listen"
+
+
+def test_repo_config_still_parses():
+    """R99: refusing unknown slot keys must not break the project's own hive-pager.toml."""
+    repo_root = Path(__file__).resolve().parents[1]
+    if not (repo_root / pager.CONFIG_NAME).is_file():
+        pytest.skip("no hive-pager.toml in this checkout")
+    slots = pager.load_config(repo_root)["slots"]
+    assert set(slots) - set(pager.RESERVED), "the repo config should define slots beyond the reserved ones"
 
 
 def test_broken_toml_is_refused(tmp_path):
@@ -647,7 +666,7 @@ def test_wait_latency_for_a_new_page_is_under_one_second(tmp_path):
     assert got and elapsed < 1.0
 
 
-# --- T15: port of agents-cm-pager-roundtrip.ps1 (ping-pong, no false wake, concurrent N=3) ---
+# --- T15: port of the legacy external roundtrip script (ping-pong, no false wake, concurrent N=3) ---
 
 ROUNDTRIP_CONFIG = {"timing": {"ack_within_s": 120}}
 

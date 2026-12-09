@@ -1,13 +1,13 @@
-"""W2 stop-hook adapter for hive-pager (spec agents-cm-pager, R42, T21).
+"""W2 stop-hook adapter for hive-pager (spec pager_system, R42, T21).
 
 A runtime that supports a Stop hook runs this when an agent turn ends. If the agent's
 slot (HIVE_PAGER_SLOT) has unread pages, it asks the runtime to continue the turn so the
 agent calls `hive-pager wait`. Otherwise it returns an empty object.
 
 Runtime-agnostic: the core logic is the same for every runtime. Only the reply shape differs:
-  claude  -> {"decision": "block", "reason": ...}     (Claude Code Stop hook; verified)
+  claude  -> {"decision": "block", "reason": ...}     (Claude Code Stop hook; source-checked, not run live)
   codex   -> {"decision": "block", "reason": ...}     (Codex Stop hook; partial, not run live)
-  cursor  -> {"followup_message": ...}                 (Cursor stop hook; verified)
+  cursor  -> {"followup_message": ...}                 (Cursor stop hook; source-checked, not run live)
   gemini  -> {"decision": "deny", "reason": ...}      (Gemini CLI AfterAgent; partial)
   none    -> {}                                        (no continuation, when no unread pages)
 Pick the runtime with the first argument or HIVE_PAGER_RUNTIME (default: claude).
@@ -36,12 +36,12 @@ def _already_continued() -> bool:
     return bool(payload.get("stop_hook_active"))
 
 
-# Reply shape per runtime. "verified" means the official docs were read; "partial" means a
-# third-party copy of the schema was used and the live runtime has not been run yet.
+# Reply shape per runtime. "source-checked" means the official docs were read, not that the runtime
+# was run; "partial" means a third-party copy of the schema was used and the live runtime has not been run yet.
 RUNTIMES = {
-    "claude": ("decision_block", "verified"),   # Claude Code Stop hook
+    "claude": ("decision_block", "source-checked"),   # Claude Code Stop hook
     "codex": ("decision_block", "partial"),     # Codex Stop hook: block continues the run
-    "cursor": ("followup", "verified"),         # Cursor stop hook: followup_message on stdout
+    "cursor": ("followup", "source-checked"),         # Cursor stop hook: followup_message on stdout
     "gemini": ("deny", "partial"),              # Gemini CLI AfterAgent: deny forces a retry turn
 }
 
