@@ -1,0 +1,143 @@
+"""Wake claims (spec pager_system R97, SC-016, TL81): one wake per page across every path."""
+
+from __future__ import annotations
+
+import io
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from hive_planner import pager, pager_claims
+from hive_planner.pager_listen import listen
+
+
+def _root(tmp_path: Path) -> Path:
+    (tmp_path / pager.CONFIG_NAME).write_text(
+        '[slots.w5]\nsession = "s1"\n[slots.b9]\n', encoding="utf-8")
+    return tmp_path
+
+
+def _events(root: Path, name: str) -> list[dict]:
+    log = pager.store_paths(root)["pager_log"]
+    lines = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+    return [e for e in map(json.loads, lines) if e["event"] == name]
+
+
+def _open_rec(root: Path, page_id: str) -> dict:
+    return pager.latest_states(pager.read_slot(pager.slot_mailbox(root, "w5"))[0])[page_id]
+
+
+def test_first_claim_wins_and_the_next_path_is_skipped(tmp_path):
+    root = _root(tmp_path)
+    rec = pager.page(root, "w5", "b9", "hello")
+    assert pager_claims.claim(root, "w5", rec, "W4")["won"] is True
+    lost = pager_claims.claim(root, "w5", rec, "W1")
+    assert lost["won"] is False and lost["winner"] == "W4"
+    assert [(e["id"], e["path"]) for e in _events(root, "wake")] == [(rec["id"], "W4")]
+    assert [(e["path"], e["winner"]) for e in _events(root, "wake_skipped")] == [("W1", "W4")]
+
+
+def test_a_repage_gets_a_new_claim(tmp_path):
+    root = _root(tmp_path)
+    rec = pager.page(root, "w5", "b9", "hello")
+    assert pager_claims.claim(root, "w5", rec, "W4")["won"] is True
+    assert pager_claims.claim(root, "w5", {**rec, "repage_count": 1}, "W4")["won"] is True
+    assert sorted(p.name for p in pager_claims.claims_dir(root).iterdir()) == [f"{rec['id']}.0", f"{rec['id']}.1"]
+
+
+def test_unknown_path_and_unsafe_id_are_refused(tmp_path):
+    root = _root(tmp_path)
+    rec = pager.page(root, "w5", "b9", "hello")
+    with pytest.raises(pager.PagerError, match="unknown wake path"):
+        pager_claims.claim(root, "w5", rec, "W9")
+    with pytest.raises(pager.PagerError, match="cannot be claimed"):
+        pager_claims.claim(root, "w5", {**rec, "id": "../x"}, "W4")
+    assert not (pager.store_paths(root)["store"] / "x").exists()
+
+
+def test_cli_claim_exits_zero_won_or_lost_and_refuses_unknown_pages(tmp_path, capsys):
+    root = _root(tmp_path)
+    rec = pager.page(root, "w5", "b9", "hello")
+    base = ["--root", str(root), "--json", "claim-wake", "w5"]
+    assert pager.main([*base, rec["id"], "--path", "W5"]) == pager.EXIT_OK
+    assert pager.main([*base, rec["id"], "--path", "W4"]) == pager.EXIT_OK
+    assert pager.main([*base, "000000000000", "--path", "W4"]) == pager.EXIT_REFUSED
+    out = capsys.readouterr().out
+    assert '"won": true' in out and '"winner": "W5"' in out
+
+
+def test_closed_page_is_nothing_to_do(tmp_path):
+    root = _root(tmp_path)
+    rec = pager.page(root, "w5", "b9", "hello")
+    pager.wait(root, "w5", timeout=0)  # a page is taken before it can be acked (R53)
+    pager.ack(root, "w5", rec["seq"])
+    result = pager_claims.claim_wake(root, "w5", rec["id"], "W4")
+    assert result["won"] is False and result["reason"] == "closed"
+    assert not pager_claims.claims_dir(root).exists()
+
+
+def test_racing_processes_get_exactly_one_win(tmp_path):
+    root = _root(tmp_path)
+    rec = pager.page(root, "w5", "b9", "hello")
+    argv = [sys.executable, "-m", "hive_planner.pager", "--root", str(root), "--json", "claim-wake", "w5", rec["id"]]
+    procs = [subprocess.Popen([*argv, "--path", path], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+             for path in ("W1", "W4", "W5", "W6")]
+    results = [(*p.communicate(timeout=60), p.returncode) for p in procs]
+    assert all(code == 0 for _out, _err, code in results), results
+    assert sum('"won": true' in out for out, _err, _code in results) == 1, results
+    assert len(_events(root, "wake")) == 1 and len(_events(root, "wake_skipped")) == 3
+
+
+def test_log_lines_survive_concurrent_writers(tmp_path):
+    """R87, R97: wake and wake_skipped lines come from racing processes, so no line may be lost or torn.
+    Unlocked appends lost about 12% of lines and tore about 2% with 8 writers on Windows."""
+    child = ("import sys; from pathlib import Path; from hive_planner import pager\n"
+             "for i in range(100): pager._log(Path(sys.argv[1]), 'stress', tag=sys.argv[2], i=i)\n")
+    procs = [subprocess.Popen([sys.executable, "-c", child, str(tmp_path), str(k)]) for k in range(6)]
+    assert all(p.wait(timeout=120) == 0 for p in procs)
+    lines = pager.store_paths(tmp_path)["pager_log"].read_text(encoding="utf-8").splitlines()
+    events = [json.loads(line) for line in lines]  # a torn line fails here
+    assert len(events) == 600
+    assert {(e["tag"], e["i"]) for e in events} == {(str(k), i) for k in range(6) for i in range(100)}
+
+
+def test_watch_then_listener_wakes_once(tmp_path):
+    """SC-016 offline: W1 announces the page, so the W4 listener does not wake the chat again."""
+    root = _root(tmp_path)
+    rec = pager.page(root, "w5", "b9", "hello")
+    lines: list[str] = []
+    pager.watch(root, "w5", 0, emit=lines.append)
+    assert lines == [f"PAGE w5 seq={rec['seq']} id={rec['id']} from=b9"]
+    out = io.StringIO()
+    assert listen(root, "w5", "s1", seconds=0.3, out=out, poll=0.05) == 0
+    assert out.getvalue() == ""
+    assert [e["path"] for e in _events(root, "wake")] == ["W1"]
+
+
+def test_listener_then_watch_wakes_once(tmp_path):
+    root = _root(tmp_path)
+    rec = pager.page(root, "w5", "b9", "hello")
+    out = io.StringIO()
+    assert listen(root, "w5", "s1", seconds=2, out=out, poll=0.05) == 2
+    assert rec["id"] in out.getvalue()
+    lines: list[str] = []
+    pager.watch(root, "w5", 0, emit=lines.append)
+    assert lines == []
+    assert [e["path"] for e in _events(root, "wake")] == ["W4"]
+
+
+def test_daemon_prunes_claims_of_closed_pages_only(tmp_path):
+    root = _root(tmp_path)
+    done = pager.page(root, "w5", "b9", "done")
+    still = pager.page(root, "w5", "b9", "still open")
+    for rec in (done, still):
+        assert pager_claims.claim(root, "w5", rec, "W4")["won"] is True
+    pager.wait(root, "w5", timeout=0)
+    pager.ack(root, "w5", done["seq"])
+    assert _open_rec(root, still["id"])["status"] in pager.OPEN_STATES
+    pager.serve_once(root)
+    assert sorted(p.name for p in pager_claims.claims_dir(root).iterdir()) == [f"{still['id']}.0"]
+    assert [e["count"] for e in _events(root, "claims_pruned")] == [1]

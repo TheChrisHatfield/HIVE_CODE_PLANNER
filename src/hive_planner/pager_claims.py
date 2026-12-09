@@ -1,0 +1,106 @@
+"""Wake claims: one wake per page across every wake path (spec pager_system R97, SC-016, TL81).
+
+Before a path wakes a chat for a page it creates `wakes/<page id>.<repage_count>` in the store
+with an exclusive create. The first path to create the file fires and logs `wake` with its path;
+every other path logs `wake_skipped` and stays quiet. A re-page raises `repage_count`, so it gets
+a new claim. The daemon removes the claims of pages that are no longer open (`prune`).
+
+Kept out of `pager.py` (D34: the core stays there; this is a small store helper that the listener,
+the watcher, the CLI and the daemon share, loaded lazily like `pager_diag`).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from pathlib import Path
+
+from hive_planner import pager
+
+WAKE_PATHS = ("W1", "W2", "W4", "W5", "W6")  # R96: armed watch, continuation, listener, mod, peer notice
+_SAFE_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")  # page ids are hex; anything else never reaches a file name
+
+
+def claims_dir(root: Path) -> Path:
+    return pager.store_paths(root)["store"] / "wakes"
+
+
+def _repage(rec: dict) -> int:
+    return int(rec.get("repage_count") or 0)
+
+
+def _winner(path: Path) -> str:
+    try:
+        return str(json.loads(path.read_text(encoding="utf-8")).get("path") or "?")
+    except (OSError, ValueError, AttributeError):
+        return "?"  # the winner is still writing its file, or the file is unreadable
+
+
+def claim(root: Path, slot: str, rec: dict, path: str) -> dict:
+    """Take the wake claim for one page record. `won` is False when another path already holds it."""
+    if path not in WAKE_PATHS:
+        raise pager.PagerError(f"unknown wake path {path!r}; one of {', '.join(WAKE_PATHS)}")
+    page_id = str(rec["id"])
+    if not _SAFE_ID.match(page_id):
+        raise pager.PagerError(f"page id {page_id!r} cannot be claimed (unexpected characters)")
+    repage = _repage(rec)
+    folder = claims_dir(root)
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / f"{page_id}.{repage}"
+    try:
+        fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        winner = _winner(target)
+        pager._log(root, "wake_skipped", slot=slot, id=page_id, repage=repage, path=path, winner=winner)
+        return {"won": False, "winner": winner, "id": page_id, "repage": repage}
+    try:
+        os.write(fd, json.dumps({"path": path, "pid": os.getpid(), "at": pager._iso(pager._now())}).encode("utf-8"))
+    finally:
+        os.close(fd)
+    pager._log(root, "wake", slot=slot, id=page_id, repage=repage, path=path)
+    return {"won": True, "id": page_id, "repage": repage}
+
+
+def claim_wake(root: Path, name: str, page_id: str, path: str) -> dict:
+    """The `claim-wake` command: claim by page id for a slot. A closed page is nothing to do (won False)."""
+    _, slot = pager._resolve(root, name)
+    records, _ = pager.read_slot(pager.slot_mailbox(root, slot))
+    rec = pager.latest_states(records).get(page_id)
+    if rec is None:
+        raise pager.PagerError(f"page {page_id!r} is not in slot {slot!r}")
+    if rec["status"] not in pager.OPEN_STATES:
+        return {"won": False, "winner": None, "reason": "closed", "id": page_id, "repage": _repage(rec)}
+    return claim(root, slot, rec, path)
+
+
+def _open_ids(root: Path) -> set[str] | None:
+    """Ids of every open page in every mailbox, or None when a mailbox cannot be read (prune nothing then)."""
+    found: set[str] = set()
+    for mailbox in pager.ensure_store(root)["slots"].glob("*.jsonl"):
+        try:
+            states = pager.latest_states(pager.read_slot(mailbox)[0]).values()
+        except pager.PagerError:
+            return None
+        found.update(str(r["id"]) for r in states if r["status"] in pager.OPEN_STATES)
+    return found
+
+
+def prune(root: Path) -> int:
+    """Remove the claims of pages that are closed (acked, cancelled) or gone. Returns how many were removed."""
+    folder = claims_dir(root)
+    if not folder.is_dir():
+        return 0
+    open_ids = _open_ids(root)
+    if open_ids is None:
+        return 0
+    removed = 0
+    for entry in folder.iterdir():
+        page_id = entry.name.rsplit(".", 1)[0]
+        if entry.is_file() and page_id not in open_ids:
+            try:
+                entry.unlink()
+                removed += 1
+            except OSError:
+                pass  # held open by a writer this instant; the next cycle removes it
+    return removed

@@ -21,7 +21,7 @@ import time
 from pathlib import Path
 from typing import TextIO
 
-from . import pager
+from . import pager, pager_claims
 
 BEAT_STALE_S = 15.0  # a heartbeat older than this belongs to a dead listener
 POLL_S = 1.0
@@ -82,6 +82,10 @@ def listen(root: Path, slot_name: str, session_id: str, *, seconds: float, out: 
                 fresh = []  # a corrupt mailbox is reported by status; keep listening
             if fresh:
                 pager._write_small(state, json.dumps({"woke_seq": fresh[-1]["seq"]}))
+                woke = fresh[-1]["seq"]
+                # R97: wake only for pages whose claim this listener wins; another path already woke the rest
+                fresh = [rec for rec in fresh if pager_claims.claim(root, slot, rec, "W4")["won"]]
+            if fresh:
                 for rec in fresh:
                     out.write(f"PAGE {slot} seq={rec['seq']} id={rec['id']} from={rec['from']}\n")
                 out.write(f'Take them with: py -3.11 -m hive_planner.pager --root "{root}" wait {slot}\n')

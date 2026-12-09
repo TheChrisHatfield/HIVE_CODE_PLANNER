@@ -64,6 +64,7 @@ WAKE_PATHS = ("listen", "mod")  # R96: the slot's idle path, W4 (Stop-hook liste
 DEFAULT_WAKE_PATH = "listen"  # W4 stays the v1 idle path (D42)
 SCHEMA_VERSION = 1
 LOCK_WAIT_S = 5.0  # bounded retry for the per-slot lock (R3)
+LOG_LOCK_WAIT_S = 2.0  # pager.log append lock; held only for one write
 RECORD_KINDS = frozenset({"page", "reply", "ping", "repage", "escalation", "cancel", "release",
                           "retarget", "close", "legacy"})
 RECORD_STATUSES = frozenset({"queued", "pending", "delivered", "acked", "overdue", "escalated", "blocked", "cancelled"})
@@ -211,9 +212,25 @@ def _state_file(root: Path, slot: str, suffix: str) -> Path:
 
 def _log(root: Path, event: str, **fields) -> None:
     """Append one audit line to pager.log (R2: every page, ack, re-page, escalation)."""
-    line = json.dumps({"ts": _iso(_now()), "event": event, **fields}, ensure_ascii=False)
-    with open(ensure_store(root)["pager_log"], "a", encoding="utf-8") as fh:
-        fh.write(line + "\n")
+    line = (json.dumps({"ts": _iso(_now()), "event": event, **fields}, ensure_ascii=False) + "\n").encode("utf-8")
+    log_path = ensure_store(root)["pager_log"]
+    # Appends from several processes lose and tear lines on Windows (append is seek-then-write there),
+    # so each write holds pager.log.lock. It is taken last and held only for the write: no lock order issue.
+    lock_fd = os.open(log_path.with_name("pager.log.lock"), os.O_RDWR | os.O_CREAT)
+    try:
+        try:
+            _acquire(lock_fd, "pager.log", LOG_LOCK_WAIT_S)
+            locked = True
+        except PagerError:
+            locked = False  # a stuck holder must not stop paging; write unlocked rather than drop the line
+        try:
+            with open(log_path, "ab") as fh:
+                fh.write(line)
+        finally:
+            if locked:
+                _unlock(lock_fd)
+    finally:
+        os.close(lock_fd)
 
 
 # --- locking ---------------------------------------------------------------------
@@ -1084,6 +1101,9 @@ def watch(root: Path, name: str, timeout: float, emit=None) -> int:
     records, _ = read_slot(slot_mailbox(root, slot))
     cursor = read_cursor(root, slot)
     catch_up = sorted((r for r in latest_states(records).values() if _unread(r, cursor)), key=lambda r: r["seq"])
+    from hive_planner import pager_claims  # R97: a line is a wake (W1), so it is printed only with the claim
+
+    catch_up = [r for r in catch_up if pager_claims.claim(root, slot, r, "W1")["won"]]
     for rec in catch_up:
         emit(f"PAGE {slot} seq={rec['seq']} id={rec['id']} from={rec['from']}")
     seen = max((r["seq"] for r in records), default=0)
@@ -1097,7 +1117,8 @@ def watch(root: Path, name: str, timeout: float, emit=None) -> int:
             records = []  # a corrupt mailbox is reported by status and serve; the watcher keeps its heartbeat
 
         for rec in sorted((r for r in records if r["seq"] > seen), key=lambda r: r["seq"]):
-            if rec["status"] in ("pending", "overdue"):  # overdue is only ever written by a re-page (R55)
+            if rec["status"] in ("pending", "overdue") and pager_claims.claim(root, slot, rec, "W1")["won"]:
+                # overdue is only ever written by a re-page (R55); a re-page has a new claim key (R97)
                 emit(f"PAGE {slot} seq={rec['seq']} id={rec['id']} from={rec['from']}")
                 announced += 1
             seen = rec["seq"]
@@ -1180,6 +1201,11 @@ def serve_once(root: Path, now: dt.datetime | None = None) -> dict:
         ids = batch["ids"]
         shown = ", ".join(ids[:10]) + (f" and {len(ids) - 10} more" if len(ids) > 10 else "")
         _escalate(root, f"{len(ids)} page(s) to {slot} unacked after {batch['repeats']} re-pages: {shown}{batch['note']}")
+    from hive_planner import pager_claims
+
+    pruned = pager_claims.prune(root)  # R97: claims of closed pages go; open pages keep theirs
+    if pruned:
+        _log(root, "claims_pruned", count=pruned)
     _beat(root, "daemon", "heartbeat")
     return report
 
@@ -1355,6 +1381,10 @@ def main(argv: list[str] | None = None) -> int:
     watch_p = sub.add_parser("watch", help="print a PAGE line for each new page (notify path)")
     watch_p.add_argument("slot")
     watch_p.add_argument("--timeout", type=float, default=None, help="default: timing.watch_timeout_s")
+    claim_p = sub.add_parser("claim-wake", help="take the one wake claim for a page (R97); exit 0 won or lost")
+    claim_p.add_argument("slot")
+    claim_p.add_argument("id")
+    claim_p.add_argument("--path", required=True, help="the wake path asking: W1, W2, W4, W5 or W6")
     serve_p = sub.add_parser("serve", help="daemon: re-page, escalate, supervise watchers")
     serve_p.add_argument("--interval", type=float, default=None, help="default: timing.serve_interval_s")
     serve_p.add_argument("--cycles", type=int, default=None)
@@ -1419,6 +1449,10 @@ def main(argv: list[str] | None = None) -> int:
                 payload = {"announced": watch(root, args.slot, args.timeout)}
             finally:  # the Monitor's exit wakes the chat: this line tells the agent to re-arm (WATCH-END)
                 print(f"WATCH-END {watch_slot} watch ended; no re-arm is needed for wake (the idle listener covers idle chats)", flush=True)
+        elif args.command == "claim-wake":
+            from hive_planner import pager_claims
+
+            payload = pager_claims.claim_wake(root, args.slot, args.id, args.path)
         elif args.command == "serve":
             payload = {"cycles": serve(root, args.interval, args.cycles)}
         elif args.command == "cancel":
