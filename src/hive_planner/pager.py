@@ -1438,6 +1438,11 @@ def main(argv: list[str] | None = None) -> int:
             payload = {"record": page(root, args.to, args.sender, args.body, kind=args.kind,
                                       ack_within=args.ack_within, reply_to=args.reply_to, after=args.after,
                                       trust=args.trust, operator_confirm=args.operator_confirm, task=args.task)}
+            if args.json:  # R95, TL85: W6 target name, looked up now and never stored in the record
+                from hive_planner import pager_sessions
+                name = pager_sessions.notify_name(root, payload["record"]["to"])
+                if name:
+                    payload["notify_name"] = name
         elif args.command in ("wait", "read", "wait-reply", "ack"):
             slot = _slot_for_cli(args)
             if args.command == "wait":

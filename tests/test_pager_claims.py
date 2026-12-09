@@ -458,3 +458,27 @@ def test_status_shows_the_bound_session_state(tmp_path, monkeypatch):
     rows = {r["slot"]: r for r in pager.status(root)["slots"]}
     assert rows["w5"]["session"] == {"status": "idle", "source": "agents"}
     assert "session" not in rows["b9"] and calls == [1]  # one listing per call
+
+
+# --- TL85: W6 send helper (R95) ---
+
+def test_page_json_returns_notify_name_for_a_bound_listed_target(tmp_path, monkeypatch, capsys):
+    from hive_planner import pager_sessions
+    monkeypatch.delenv("HIVE_PAGER_SLOT", raising=False)
+    root = _root(tmp_path)
+    monkeypatch.setattr(pager_sessions, "_run_agents", lambda: _AGENTS_FIXTURE)
+    assert pager.main(["--root", str(root), "--json", "page", "w5", "--from", "b9", "--body", "hi"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["notify_name"] == "agent06"
+    assert "notify_name" not in _open_rec(root, out["record"]["id"])  # never stored
+    assert pager.main(["--root", str(root), "--json", "page", "b9", "--from", "w5", "--body", "hi"]) == 0
+    assert "notify_name" not in json.loads(capsys.readouterr().out)  # b9 is not bound
+
+
+def test_notify_name_needs_the_agents_listing(tmp_path):
+    from hive_planner import pager_sessions
+    root = _root(tmp_path)
+    reg = pager_sessions.list_sessions(run=lambda: None, sessions_dir=tmp_path / "none")
+    assert pager_sessions.notify_name(root, "w5", reg) is None
+    unlisted = pager_sessions.list_sessions(run=lambda: "[]")
+    assert pager_sessions.notify_name(root, "w5", unlisted) is None

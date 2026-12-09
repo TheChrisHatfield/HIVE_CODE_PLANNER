@@ -75,3 +75,17 @@ def session_status(session_id: str, listing: dict) -> dict:
     """The bound session's row status: `{"status": <busy|idle|...> or "not_listed", "source": ...}`."""
     row = next((r for r in listing["rows"] if r.get("sessionId") == session_id), None)
     return {"status": str(row.get("status") or "unknown") if row else "not_listed", "source": listing["source"]}
+
+
+def notify_name(root: Path, slot: str, listing: dict | None = None) -> str | None:
+    """R95, TL85: the W6 target name for a slot, looked up at send time and never stored. Only `claude agents
+    --json` rows count (the registry has no address name); None when the slot is unbound or not listed."""
+    session = pager.load_config(root)["slots"].get(slot, {}).get("session")
+    if not session:
+        return None
+    listing = listing or list_sessions()
+    if listing["source"] != "agents":
+        return None
+    row = next((r for r in listing["rows"] if r.get("sessionId") == session), None)
+    name = row.get("name") if row else None
+    return name if isinstance(name, str) and name else None
