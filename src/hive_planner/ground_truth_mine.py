@@ -10,6 +10,9 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from hive_planner.config import resolve_project_dir
+from hive_planner.text_files import read_overlay_block
+
 COMMAND_REL = Path(".cursor") / "commands" / "ground-truth-on-mine.md"
 RULE_REL = Path(".cursor") / "rules" / "ground-truth-on-mine.mdc"
 PACKET_REL = Path(".hive") / "ground-truth-on-mine" / "AGENT_PROMPT.md"
@@ -80,48 +83,11 @@ def is_ground_truth_mine_request(text: str) -> bool:
 
 def resolve_ground_truth_root(root: Path) -> Path:
     """Directory that receives mine files. Workspace files resolve to their folder."""
-    target = Path(root).resolve()
-    if target.is_file() and target.suffix.lower() == ".code-workspace":
-        from hive_planner.launcher.service import resolve_linked_project_root
-
-        folder = resolve_linked_project_root(target)
-        if folder is None:
-            raise GroundTruthMineError(f"workspace has no folder on disk: {target}")
-        target = folder
-    if not target.is_dir():
-        raise GroundTruthMineError(f"repo root is not a directory: {target}")
-    return target
-
-
-def _read_text(path: Path) -> str:
-    """Read an overlay saved as UTF-8 (with or without BOM) or UTF-16.
-
-    UTF-16 LE without a byte-order mark is still the overlay. Those bytes
-    are valid UTF-8 because the extra bytes are NULs, so the installed mine
-    prompt used to contain a null between every character.
-    """
-    raw = path.read_bytes()
-    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-        text = raw.decode("utf-16")
-    elif b"\x00" not in raw:
-        return path.read_text(encoding="utf-8-sig")
-    else:
-        try:
-            text = raw.decode("utf-16-le")
-        except UnicodeDecodeError:
-            return path.read_text(encoding="utf-8-sig")
-    return text.replace("\r\n", "\n").replace("\r", "\n")
+    return resolve_project_dir(root, GroundTruthMineError)
 
 
 def _read_repo_overlay(root: Path) -> str:
-    path = Path(root) / OVERLAY_REL
-    if not path.is_file():
-        return ""
-    try:
-        text = _read_text(path).strip()
-    except (OSError, UnicodeError):
-        return ""
-    return f"\n{text}\n" if text else ""
+    return read_overlay_block(Path(root) / OVERLAY_REL)
 
 
 def render_agent_prompt(*, overlay: str = "") -> str:

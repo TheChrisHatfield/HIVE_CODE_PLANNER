@@ -1,9 +1,10 @@
-"""Remember where Hive Planner popup windows were last placed.
+"""Tether Hive Planner popup windows to the main window.
 
-Each dialog title keeps its own screen position, including monitors to the
-left of the primary display (negative coordinates). Hover tooltips and other
-override-redirect windows are left alone. A saved spot that is no longer on
-any monitor is ignored until that dialog is moved again.
+Each dialog title keeps its place as an offset from the main window's top-left
+corner, so a dialog opens where the main window is now, on whatever monitor that
+is. With no saved offset a dialog opens centred on the main window. A dialog is
+kept on the monitor that holds the main window. Hover tooltips and other
+override-redirect windows are left alone.
 """
 
 from __future__ import annotations
@@ -12,6 +13,8 @@ import json
 import sys
 import tkinter as tk
 from pathlib import Path
+
+from hive_planner.text_files import read_text
 
 _COORD_LIMIT = 32000
 _SAVE_DELAY_MS = 250
@@ -147,15 +150,33 @@ class PlacementStore:
         tmp.replace(self.path)
 
 
-_default_store: PlacementStore | None = None
+class SessionPlacementStore:
+    """Places kept for this run only. Nothing is written, so a new run starts tethered to the main window."""
+
+    def __init__(self) -> None:
+        self._points: dict[str, tuple[int, int]] = {}
+
+    def get(self, title: str) -> tuple[int, int] | None:
+        key = title.strip()
+        return self._points.get(key) if key else None
+
+    def set(self, title: str, x: int, y: int) -> None:
+        key = title.strip()
+        if not key:
+            return
+        if not (-_COORD_LIMIT <= int(x) <= _COORD_LIMIT and -_COORD_LIMIT <= int(y) <= _COORD_LIMIT):
+            return
+        self._points[key] = (int(x), int(y))
 
 
-def default_store() -> PlacementStore:
+_default_store: SessionPlacementStore | None = None
+
+
+def default_store() -> SessionPlacementStore:
+    """The store the launcher uses: this run only (R7). The file PlacementStore is not written by default."""
     global _default_store
     if _default_store is None:
-        from hive_planner.launcher.config import default_config_dir
-
-        _default_store = PlacementStore(default_config_dir() / "popup-placements.json")
+        _default_store = SessionPlacementStore()
     return _default_store
 
 
@@ -172,43 +193,36 @@ def remember_popup(
     """
     placement = store if store is not None else default_store()
     screens = monitors if monitors is not None else list_monitors
+    anchor = _main_window(window)
     window._hive_popup_tracked = True  # type: ignore[attr-defined]
     try:
         window.attributes("-alpha", 0.0)
     except tk.TclError:
         pass
 
-    def place() -> None:
+    def finish() -> None:
+        # One callback after the window is made, Tk knows its size. Placing it earlier clamps it with a stale size.
         title = "popup"
-        applied = False
         try:
             if not window.winfo_exists():
                 return
             title = window.title().strip() or "popup"
-            saved = placement.get(title)
-            # Position only. Putting a size in this geometry call runs before the
-            # caller's "600x440" is applied and would shrink the dialog to 200x200.
-            if saved is not None and titlebar_on_a_monitor(saved[0], saved[1], _window_width(window), screens()):
-                _move_window(window, saved[0], saved[1])
-                applied = True
+            grow_to_content(window)
+            target = _tethered_target(window, anchor, placement.get(title), screens())
+            if target is not None:
+                # Position only. Putting a size in this geometry call runs before the
+                # caller's "600x440" is applied and would shrink the dialog to 200x200.
+                _move_window(window, target[0], target[1])
         except tk.TclError:
             _reveal(window)
             return
+        _reveal(window)
+        _track_moves(window, title, placement, save_delay_ms=save_delay_ms, anchor=anchor)
 
-        def finish() -> None:
-            try:
-                if not window.winfo_exists():
-                    return
-            except tk.TclError:
-                return
-            # transient() parks a new dialog at 0,0, which is the corner of the
-            # primary monitor. Center it on Hive Planner until the user moves it.
-            if not applied and _is_at_screen_origin(window):
-                _center_on_parent(window)
-            _reveal(window)
-            _track_moves(window, title, placement, save_delay_ms=save_delay_ms)
-
+    def place() -> None:
         try:
+            if not window.winfo_exists():
+                return
             window.after(0, finish)
         except tk.TclError:
             _reveal(window)
@@ -229,6 +243,7 @@ def install_popup_memory(
     root._hive_popup_memory = True  # type: ignore[attr-defined]
     placement = store if store is not None else default_store()
     screens = monitors if monitors is not None else list_monitors
+    anchor = root
 
     def on_map(event) -> None:
         try:
@@ -250,13 +265,23 @@ def install_popup_memory(
         if not title:
             return
         window._hive_popup_tracked = True  # type: ignore[attr-defined]
-        saved = placement.get(title)
-        if saved is not None and titlebar_on_a_monitor(saved[0], saved[1], _window_width(window), screens()):
-            _move_window(window, saved[0], saved[1])
-        elif _is_at_screen_origin(window):
-            # Same rule as remember_popup: transient() leaves a new dialog at 0,0.
-            _center_on_parent(window)
-        _track_moves(window, title, placement, save_delay_ms=save_delay_ms)
+        def settle() -> None:
+            # One callback later the size is known (see remember_popup).
+            try:
+                if not window.winfo_exists():
+                    return
+            except tk.TclError:
+                return
+            grow_to_content(window)
+            target = _tethered_target(window, anchor, placement.get(title), screens())
+            if target is not None:
+                _move_window(window, target[0], target[1])
+            _track_moves(window, title, placement, save_delay_ms=save_delay_ms, anchor=anchor)
+
+        try:
+            window.after(0, settle)
+        except tk.TclError:
+            return
 
     root.bind_class("Toplevel", "<Map>", on_map, add="+")
 
@@ -265,11 +290,7 @@ def _read_points(path: Path) -> dict[str, tuple[int, int]]:
     if not path.is_file():
         return {}
     try:
-        try:
-            text = path.read_text(encoding="utf-8-sig")
-        except UnicodeDecodeError:
-            text = path.read_text(encoding="utf-16")
-        raw = json.loads(text)
+        raw = json.loads(read_text(path))
     except (OSError, UnicodeError, json.JSONDecodeError):
         return {}
     if not isinstance(raw, dict):
@@ -299,15 +320,78 @@ def _point_from_json(key: object, value: object) -> tuple[int, int] | None:
     return x, y
 
 
-def _window_width(window: tk.Toplevel) -> int:
+def _main_window(window: tk.Misc) -> tk.Misc:
+    """The Tk root the dialog belongs to: the main window, also for a dialog opened from another dialog."""
+    node = window.master
+    while node is not None and not isinstance(node, tk.Tk):
+        node = node.master
+    return node if node is not None else window.master
+
+
+def _anchor_box(anchor: tk.Misc | None) -> tuple[int, int, int, int] | None:
+    """Screen x, y, width, height of the main window. None when it is not on screen."""
+    try:
+        if anchor is None or not anchor.winfo_viewable():
+            return None
+        anchor.update_idletasks()
+        return int(anchor.winfo_rootx()), int(anchor.winfo_rooty()), int(anchor.winfo_width()), int(anchor.winfo_height())
+    except tk.TclError:
+        return None
+
+
+def _size_of(window: tk.Toplevel) -> tuple[int, int] | None:
     try:
         window.update_idletasks()
-        size = parse_window_size(window.geometry())
-        if size is not None:
-            return size[0]
-        return max(window.winfo_width(), window.winfo_reqwidth(), 1)
+        width, height = int(window.winfo_width()), int(window.winfo_height())
+        if width <= 1 or height <= 1:
+            width, height = int(window.winfo_reqwidth()), int(window.winfo_reqheight())
     except tk.TclError:
-        return 1
+        return None
+    if width <= 1 or height <= 1:
+        return None
+    return width, height
+
+
+def _clamp_to_monitor(
+    x: int,
+    y: int,
+    width: int,
+    height: int,
+    cx: int,
+    cy: int,
+    monitors: list[tuple[int, int, int, int]],
+) -> tuple[int, int]:
+    """Pull a window onto the monitor that holds (cx, cy). No monitor list: no change."""
+    if not monitors:
+        return x, y
+    left, top, right, bottom = next(
+        (m for m in monitors if m[0] <= cx < m[2] and m[1] <= cy < m[3]),
+        monitors[0],
+    )
+    x = min(max(x, left), max(left, right - width))
+    y = min(max(y, top), max(top, bottom - height))
+    return x, y
+
+
+def _tethered_target(
+    window: tk.Toplevel,
+    anchor: tk.Misc | None,
+    offset: tuple[int, int] | None,
+    monitors: list[tuple[int, int, int, int]],
+) -> tuple[int, int] | None:
+    """Where a dialog goes: its saved offset from the main window, or centred on it. None when unknown."""
+    box = _anchor_box(anchor)
+    size = _size_of(window)
+    if box is None or size is None:
+        return None
+    ax, ay, aw, ah = box
+    width, height = size
+    if offset is None:
+        x = ax + max(0, (aw - width) // 2)
+        y = ay + max(0, (ah - height) // 2)
+    else:
+        x, y = ax + offset[0], ay + offset[1]
+    return _clamp_to_monitor(x, y, width, height, ax + aw // 2, ay + ah // 2, monitors)
 
 
 def _move_window(window: tk.Toplevel, x: int, y: int) -> None:
@@ -318,31 +402,32 @@ def _move_window(window: tk.Toplevel, x: int, y: int) -> None:
         return
 
 
-def _is_at_screen_origin(window: tk.Toplevel) -> bool:
-    try:
-        return int(window.winfo_x()) == 0 and int(window.winfo_y()) == 0
-    except tk.TclError:
-        return False
+def grow_to_content(window: tk.Misc) -> None:
+    """Grow a dialog until its contents fit. A dialog is set to a fixed size, and the touch sizes
+    can make its row of buttons wider than that size, which hides the buttons on the right.
 
-
-def _center_on_parent(window: tk.Toplevel) -> None:
-    parent = window.master
+    Only grows, never shrinks, and only as far as the screen allows. Changes the size only, so the
+    dialog keeps its position.
+    """
     try:
-        if parent is None or not parent.winfo_viewable():
-            return
+        if not window.winfo_children():
+            return  # an empty window requests a default 200x200 that says nothing about its contents
         window.update_idletasks()
-        width = int(window.winfo_width())
-        height = int(window.winfo_height())
-        if width <= 1 or height <= 1:
-            width = int(window.winfo_reqwidth())
-            height = int(window.winfo_reqheight())
-        if width <= 1 or height <= 1:
-            return
-        x = int(parent.winfo_rootx()) + max(0, (int(parent.winfo_width()) - width) // 2)
-        y = int(parent.winfo_rooty()) + max(0, (int(parent.winfo_height()) - height) // 2)
+        width, height = int(window.winfo_width()), int(window.winfo_height())
+        need_w, need_h = int(window.winfo_reqwidth()), int(window.winfo_reqheight())
+        screen_w, screen_h = int(window.winfo_screenwidth()), int(window.winfo_screenheight())
     except tk.TclError:
         return
-    _move_window(window, x, y)
+    if width <= 1 or height <= 1:
+        return  # not mapped yet: the next callback handles it
+    new_w = min(max(width, need_w), max(width, screen_w - 40))
+    new_h = min(max(height, need_h), max(height, screen_h - 80))
+    if (new_w, new_h) == (width, height):
+        return
+    try:
+        window.geometry(f"{new_w}x{new_h}")
+    except tk.TclError:
+        return
 
 
 def _reveal(window: tk.Toplevel) -> None:
@@ -359,24 +444,30 @@ def _reveal(window: tk.Toplevel) -> None:
 def _track_moves(
     window: tk.Toplevel,
     title: str,
-    store: PlacementStore,
+    store: PlacementStore | SessionPlacementStore,
     *,
     save_delay_ms: int,
+    anchor: tk.Misc | None = None,
 ) -> None:
     try:
         window.update_idletasks()
         origin = (int(window.winfo_x()), int(window.winfo_y()))
     except tk.TclError:
         return
-    state: dict[str, object] = {"origin": origin, "job": None}
+    # "moved" is set only when the user moves the dialog. A dialog that was never moved saves nothing,
+    # so it stays tethered to the main window the next time it opens.
+    state: dict[str, object] = {"origin": origin, "job": None, "moved": False}
 
     def save_now() -> None:
         state["job"] = None
         point = state.get("origin")
         if not isinstance(point, tuple):
             return
-        # Keep the last Configure position. winfo during Destroy is often 0, 0.
-        store.set(title, int(point[0]), int(point[1]))
+        box = _anchor_box(anchor)
+        if box is None:
+            return  # the main window is not on screen: there is no offset to keep
+        # Keep the last Configure position, as an offset from the main window. winfo during Destroy is often 0, 0.
+        store.set(title, int(point[0]) - box[0], int(point[1]) - box[1])
 
     def on_configure(event) -> None:
         if event.widget is not window:
@@ -388,28 +479,31 @@ def _track_moves(
         if point == state.get("origin"):
             return
         state["origin"] = point
-        job = state.get("job")
-        if isinstance(job, str):
-            try:
-                window.after_cancel(job)
-            except tk.TclError:
-                pass
+        state["moved"] = True
+        _cancel_pending()
         try:
             state["job"] = window.after(save_delay_ms, save_now)
         except tk.TclError:
             save_now()
 
+    def _cancel_pending() -> None:
+        job = state.get("job")
+        state["job"] = None
+        if job is None:
+            return
+        # Tk `after` ids are strings on some builds and ints on others. Either
+        # is a live timer; skipping non-strings left the last move unsaved.
+        try:
+            window.after_cancel(job)
+        except (tk.TclError, ValueError, TypeError):
+            pass
+
     def on_destroy(event) -> None:
         if event.widget is not window:
             return
-        job = state.get("job")
-        if not isinstance(job, str):
-            return
-        try:
-            window.after_cancel(job)
-        except tk.TclError:
-            pass
-        save_now()
+        _cancel_pending()
+        if state.get("moved"):
+            save_now()
 
     window.bind("<Configure>", on_configure, add="+")
     window.bind("<Destroy>", on_destroy, add="+")

@@ -75,6 +75,24 @@ def test_approved_provider_write_lands_on_disk(runner: VoiceTaskRunner, repo, la
     assert target.read_text(encoding="utf-8") == "u11 client write"
 
 
+def test_ask_mode_reusing_write_child_refuses_provider_write_without_prompt(
+    runner: VoiceTaskRunner, repo, latch_on,
+):
+    """D4: an agent-mode child (writeTextFile on) is reused for ask. The provider's write request
+    must be refused with no edit prompt and no file on disk."""
+    target = repo.root / PROBE_REL
+    agent_task = runner.submit("hello agent", mode="agent", client_request_id="d4-agent")["task_id"]
+    assert wait_task_terminal(runner, agent_task) in ("completed", "failed")
+    assert runner._client_write_cap is True
+
+    ask_task = runner.submit(
+        f"FS_WRITE_REQUEST:{PROBE_REL} create the probe file", mode="ask", client_request_id="d4-ask",
+    )["task_id"]
+    assert wait_task_terminal(runner, ask_task) in ("completed", "failed")
+    assert runner._pending_approval is None, "ask mode must not open an edit approval"
+    assert not target.exists(), "ask mode must not write the probe file"
+
+
 def test_provider_write_into_hive_is_refused_without_approval(runner: VoiceTaskRunner, repo, latch_on):
     rel = ".hive/voice-bot/u11-refused.txt"
     out = runner.submit(f"FS_WRITE_REQUEST:{rel} try the config", mode="agent", client_request_id="u11-3")

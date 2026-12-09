@@ -167,3 +167,21 @@ def test_show_diff_queues_truncated_text_for_the_editor(runner):
     assert pending["kind"] == "show_diff"
     acked = runner.ack_editor_action(shown["action_id"])
     assert acked["shown"] is True
+
+
+def test_show_diff_does_not_fall_back_to_written_prose_without_latch(runner):
+    # D5: with the R33 latch off there is no write evidence, so the editor payload must not
+    # carry the provider's written_result prose as if it were a diff.
+    out = runner.submit("hello", file_path="src/app.py", client_request_id="diff-d5")
+    wait_task_terminal(runner, out["task_id"])
+    task = runner.state.coding_tasks[out["task_id"]]
+    assert task.evidence.written_result.strip(), "precondition: provider wrote prose"
+    runner.invoke_controller_tool(
+        "show_diff",
+        workspace=str(runner.paths.root),
+        context_snapshot_id=out["context_snapshot_id"],
+        task_id=out["task_id"],
+    )
+    pending = runner.pending_editor_action()
+    assert pending["kind"] == "show_diff"
+    assert pending["text"] == ""

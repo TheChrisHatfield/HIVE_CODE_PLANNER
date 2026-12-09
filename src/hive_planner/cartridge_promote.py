@@ -32,25 +32,13 @@ from hive_planner.rosetta_nav import (
     spec_navigation_block,
     tasks_navigation_block,
 )
+from hive_planner.text_files import read_text_lf as _read_text
 from hive_planner.translator import DRAFT_BANNER
 
 PROMOTED_PREFIX = "<!-- PROMOTED: from cartridge — review before handoff"
 PROMOTED_BANNER = f"{PROMOTED_PREFIX} -->"
 
 
-def _read_text(path: Path) -> str:
-    """Read a cartridge or spec file saved as UTF-8 (with or without BOM) or UTF-16.
-
-    UTF-16 is used only when the file has a byte-order mark. Any other
-    undecodable file raises so promotion cannot write a damaged copy.
-    """
-    try:
-        return path.read_text(encoding="utf-8-sig")
-    except UnicodeDecodeError:
-        raw = path.read_bytes()
-        if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-            return raw.decode("utf-16")
-        raise
 HANDOFF_INCOMPLETE_MSG = (
     "Handoff incomplete — files saved but promotion/spec-drift needs review (see promote output above)."
 )

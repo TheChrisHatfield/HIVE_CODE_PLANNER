@@ -6,9 +6,9 @@ import tkinter as tk
 
 import pytest
 
-from hive_planner.launcher import voice_panel
+from hive_planner.launcher import voice_art, voice_panel
 from hive_planner.launcher.theme import COLORS
-from hive_planner.launcher.voice_panel import GREETING, LISTENING_GREETING, VoicePanel
+from hive_planner.launcher.voice_panel import CONNECTING_GREETING, GREETING, LISTENING_GREETING, VoicePanel
 
 
 @pytest.fixture()
@@ -54,6 +54,65 @@ def test_panel_shows_reference_text(root) -> None:
     assert int(panel.cget("height")) >= voice_panel.PANEL_HEIGHT
 
 
+def test_apply_mic_matches_the_button(root) -> None:
+    panel = VoicePanel(root)
+    assert panel.apply_mic(True) is None
+    assert panel.listening is True
+    assert LISTENING_GREETING in _labels(panel)
+    assert panel.apply_mic(True) is None
+    assert panel.apply_mic(False) is None
+    assert panel.listening is False
+
+
+def test_connecting_greeting_includes_percent(root) -> None:
+    connecting = {"on": True, "pct": 37}
+    panel = VoicePanel(
+        root,
+        mic_connecting=lambda: connecting["on"],
+        connecting_percent=lambda: connecting["pct"],
+    )
+    panel.apply_mic(True)
+    labels = _labels(panel)
+    assert "Connecting... 37%" in labels
+    assert any(CONNECTING_GREETING in t for t in labels)
+    connecting["on"] = False
+    panel._refresh_visible_state()
+    assert LISTENING_GREETING in _labels(panel)
+    panel.destroy()
+    root.update()
+
+
+def test_connecting_percent_overwrites_stale_launch_timeout(root) -> None:
+    connecting = {"on": True, "pct": 12}
+    panel = VoicePanel(
+        root,
+        mic_connecting=lambda: connecting["on"],
+        connecting_percent=lambda: connecting["pct"],
+    )
+    panel.apply_mic(True)
+    panel.show_message("Moshi server did not start at launch (moshi_server_timeout). The mic will try again when you press it.")
+    panel._sync_connecting()
+    assert "Connecting... 12%" in _labels(panel)
+    panel.destroy()
+    root.update()
+
+
+def test_connecting_percent_does_not_overwrite_a_notice(root) -> None:
+    connecting = {"on": True, "pct": 12}
+    panel = VoicePanel(
+        root,
+        mic_connecting=lambda: connecting["on"],
+        connecting_percent=lambda: connecting["pct"],
+    )
+    panel.apply_mic(True)
+    panel.show_message("Bridge did not start (bridge_start_failed).")
+    panel._sync_connecting()
+    assert "Bridge did not start (bridge_start_failed)." in _labels(panel)
+    assert "Connecting... 12%" not in _labels(panel)
+    panel.destroy()
+    root.update()
+
+
 def test_mic_toggles_listening_state(root) -> None:
     panel = VoicePanel(root)
     assert panel.listening is False
@@ -63,6 +122,220 @@ def test_mic_toggles_listening_state(root) -> None:
     panel._toggle_listening()
     assert panel.listening is False
     assert GREETING in _labels(panel)
+
+
+def test_mute_toggles_without_ending_listen(root) -> None:
+    muted: list[bool] = []
+    panel = VoicePanel(root, on_mute=lambda m: muted.append(bool(m)))
+    panel.apply_mic(True)
+    assert panel.listening is True
+    panel.apply_mute(True)
+    assert panel.muted is True
+    assert muted == [True]
+    assert panel.listening is True
+    panel.apply_mute(False)
+    assert panel.muted is False
+    assert muted == [True, False]
+    panel.destroy()
+    root.update()
+
+
+def test_refused_mic_off_does_not_unmute(root) -> None:
+    muted: list[bool] = []
+
+    def on_mic(start: bool) -> str | None:
+        if not start:
+            return "The call is still shutting down. Try the mic again in a moment."
+        return None
+
+    panel = VoicePanel(root, on_mic=on_mic, on_mute=lambda m: muted.append(bool(m)))
+    panel.apply_mic(True)
+    panel.apply_mute(True)
+    refusal = panel.apply_mic(False)
+    assert refusal is not None
+    assert panel.muted is True
+    assert muted[-1] is True
+    panel.destroy()
+    root.update()
+
+
+def test_dropped_call_notice_clears_mute(root) -> None:
+    feed = {"seq": 0, "text": None, "live": True}
+    muted: list[bool] = []
+    panel = VoicePanel(
+        root,
+        on_mute=lambda m: muted.append(bool(m)),
+        notice_feed=lambda: (feed["seq"], feed["text"], feed["live"]),
+    )
+    panel.apply_mic(True)
+    panel.apply_mute(True)
+    feed["seq"] = 1
+    feed["text"] = "Call ended with an error (x)."
+    feed["live"] = False
+    panel._sync_notices()
+    assert panel.listening is False
+    assert panel.muted is False
+    assert muted[-1] is False
+    panel.destroy()
+    root.update()
+
+
+def test_hangup_and_mic_off_clear_mute(root) -> None:
+    muted: list[bool] = []
+    panel = VoicePanel(root, on_mute=lambda m: muted.append(bool(m)))
+    panel.apply_mic(True)
+    panel.apply_mute(True)
+    panel.apply_mic(False)
+    assert panel.muted is False
+    assert muted[-1] is False
+    panel.destroy()
+    root.update()
+    muted.clear()
+    holder: dict = {}
+
+    def on_end() -> None:
+        holder["p"].apply_mute(False)
+
+    panel = VoicePanel(root, on_mute=lambda m: muted.append(bool(m)), on_end=on_end)
+    holder["p"] = panel
+    panel.apply_mic(True)
+    panel.apply_mute(True)
+    panel._end_call()
+    assert panel.muted is False
+    panel.destroy()
+    root.update()
+
+
+def test_mic_live_drop_after_hangup_clears_mute(root) -> None:
+    feed = {"seq": 0, "text": None, "live": True}
+    muted: list[bool] = []
+    panel = VoicePanel(
+        root,
+        on_mute=lambda m: muted.append(bool(m)),
+        notice_feed=lambda: (feed["seq"], feed["text"], feed["live"]),
+    )
+    panel.apply_mic(True)
+    panel.apply_mute(True)
+    panel._end_call()
+    panel._sync_notices()
+    assert panel.muted is True
+    feed["live"] = True
+    panel._sync_notices()
+    assert panel.muted is True
+    feed["live"] = False
+    panel._sync_notices()
+    assert panel.muted is False
+    assert muted[-1] is False
+    panel.destroy()
+    root.update()
+
+
+def test_idle_mute_survives_notice_poll(root) -> None:
+    feed = {"seq": 0, "text": None, "live": False}
+    panel = VoicePanel(root, notice_feed=lambda: (feed["seq"], feed["text"], feed["live"]))
+    panel.apply_mute(True)
+    panel._sync_notices()
+    feed["seq"] = 1
+    feed["text"] = "Heard you. Sent to the bridge."
+    panel._sync_notices()
+    assert panel.muted is True
+    panel.destroy()
+    root.update()
+
+
+def test_muted_mic_start_pushes_mute_before_on_mic(root) -> None:
+    order: list[tuple[str, bool]] = []
+    panel = VoicePanel(
+        root,
+        on_mute=lambda m: order.append(("mute", bool(m))),
+        on_mic=lambda start: order.append(("mic", bool(start))) or None,
+    )
+    panel.apply_mute(True)
+    panel.apply_mic(True)
+    mic_at = order.index(("mic", True))
+    assert mic_at >= 1 and order[mic_at - 1] == ("mute", True)
+    assert order[-1] == ("mute", True)
+    panel.destroy()
+    root.update()
+
+
+def test_mic_start_reapplies_icon_mute_after_controller_cleared(root) -> None:
+    muted: list[bool] = []
+    panel = VoicePanel(root, on_mute=lambda m: muted.append(bool(m)))
+    panel.apply_mic(True)
+    panel.apply_mute(True)
+    panel._end_call()
+    assert panel.muted is True
+    panel._on_mute(False)
+    muted.clear()
+    panel.apply_mic(True)
+    assert panel.muted is True
+    assert muted[-1] is True
+    assert True in muted
+    panel.destroy()
+    root.update()
+
+
+def test_mic_toggle_retries_stop_when_worker_still_live_after_hangup(root) -> None:
+    mic: list[bool] = []
+
+    def on_mic(start: bool) -> str | None:
+        mic.append(bool(start))
+        if not start:
+            return "The call is still shutting down. Try the mic again in a moment."
+        return None
+
+    panel = VoicePanel(
+        root,
+        on_mic=on_mic,
+        on_mute=lambda _m: None,
+        notice_feed=lambda: (0, None, True),
+    )
+    panel.apply_mic(True)
+    panel.apply_mute(True)
+    panel._end_call()
+    assert panel.listening is False
+    assert panel.muted is True
+    panel._toggle_listening()
+    assert mic[-1] is False
+    assert panel.listening is False
+    assert panel.muted is True
+    panel.destroy()
+    root.update()
+
+
+def test_mic_toggle_does_not_start_when_notice_feed_faults(root) -> None:
+    mic: list[bool] = []
+    state = {"boom": False}
+
+    def feed() -> tuple[int, str | None, bool]:
+        if state["boom"]:
+            raise RuntimeError("feed")
+        return (0, None, False)
+
+    panel = VoicePanel(
+        root,
+        on_mic=lambda start: mic.append(bool(start)) or None,
+        notice_feed=feed,
+    )
+    state["boom"] = True
+    panel._toggle_listening()
+    assert mic == []
+    assert panel.listening is False
+    panel.destroy()
+    root.update()
+
+
+def test_hangup_keeps_mute_until_on_end_clears_it(root) -> None:
+    muted: list[bool] = []
+    panel = VoicePanel(root, on_mute=lambda m: muted.append(bool(m)))
+    panel.apply_mic(True)
+    panel.apply_mute(True)
+    panel._end_call()
+    assert panel.listening is False
+    assert panel.muted is True
+    panel.destroy()
+    root.update()
 
 
 def test_end_call_resets_and_fires_callback(root) -> None:
@@ -330,45 +603,77 @@ def test_body_expands_between_header_and_footer(root) -> None:
 def test_hangup_is_packed_before_expanding_mic(root) -> None:
     panel = VoicePanel(root)
     footer = _footer(panel)
-    side, end, mic = footer.winfo_children()
+    side, end, mute, mic = footer.winfo_children()
     assert mic is panel._mic
     assert end is panel._hangup
+    assert mute is panel._mute
     assert side.pack_info()["side"] == "left"
     assert end.pack_info()["side"] == "right"
+    assert mute.pack_info()["side"] == "right"
     assert mic.pack_info()["side"] == "left"
     assert int(mic.pack_info()["expand"]) == 1
     panel.destroy()
     root.update()
 
 
-def test_mic_glyph_is_narrow_capsule_with_u_cradle(root) -> None:
+def _rgb(hex_color: str) -> tuple[int, int, int]:
+    h = hex_color.lstrip("#")
+    return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+
+
+def test_mic_art_is_white_capsule_on_green_disc(root) -> None:
     panel = VoicePanel(root)
-    capsule = panel._mic.bbox("capsule")
-    assert capsule is not None
-    width = capsule[2] - capsule[0]
-    height = capsule[3] - capsule[1]
-    assert width < height
-    assert width <= 10
-    cradle = panel._mic.find_withtag("cradle")
-    assert len(cradle) == 1
-    assert float(panel._mic.itemcget(cradle[0], "start")) == 180
-    assert float(panel._mic.itemcget(cradle[0], "extent")) == 180
-    assert panel._mic.find_withtag("listen-ring") == ()
+    assert panel._mic.find_withtag("art")
+    img = panel._art["mic"][0].convert("RGBA")
+    assert img.size == (voice_art.MIC_SIZE, voice_art.MIC_SIZE)
+    # Capsule centre is white; a point inside the disc but off the glyph is the primary green.
+    assert img.getpixel((28, 20))[:3] == (255, 255, 255)
+    assert img.getpixel((28, 6))[:3] == _rgb(COLORS["primary"])
+    panel.destroy()
+    root.update()
+
+
+def test_mic_art_edges_are_antialiased(root) -> None:
+    panel = VoicePanel(root)
+    img = panel._art["mic"][0].convert("RGBA")
+    # Along the disc's top edge, some pixels must be partly transparent (smooth), not all-or-nothing.
+    alphas = [img.getpixel((x, 2))[3] for x in range(20, 36)]
+    assert any(0 < a < 255 for a in alphas)
+    panel.destroy()
+    root.update()
+
+
+def test_mic_art_switches_to_light_green_with_ring_when_listening(root) -> None:
+    panel = VoicePanel(root)
     panel._toggle_listening()
-    assert panel._mic.find_withtag("listen-ring")
-    assert panel._mic.itemcget(panel._mic.find_withtag("bg")[0], "fill") == COLORS["primary_light"]
+    img = panel._art["mic"][0].convert("RGBA")
+    # Inside the listen ring, away from the capsule and every edge: the fill is the lighter green.
+    assert img.getpixel((14, 28))[:3] == _rgb(COLORS["primary_light"])
+    # The ring itself is near-white (LANCZOS blends its edge, so allow a small tolerance).
+    assert min(img.getpixel((28, 6))[:3]) > 230
     panel.destroy()
     root.update()
 
 
 def test_hangup_is_red_with_white_x(root) -> None:
     panel = VoicePanel(root)
-    bg = panel._hangup.find_withtag("bg")
-    assert len(bg) == 1
-    assert panel._hangup.itemcget(bg[0], "fill") == COLORS["error"]
-    glyphs = panel._hangup.find_withtag("glyph")
-    assert len(glyphs) == 2
-    assert all(panel._hangup.itemcget(item, "fill") == "white" for item in glyphs)
+    img = panel._art["hangup"][0].convert("RGBA")
+    assert panel._hangup.find_withtag("art")
+    # Disc is the error red; the X crosses at the centre, so that pixel is white.
+    assert img.getpixel((17, 5))[:3] == _rgb(COLORS["error"])
+    assert img.getpixel((17, 17))[:3] == (255, 255, 255)
+    panel.destroy()
+    root.update()
+
+
+def test_vector_fallback_when_pillow_missing(root, monkeypatch) -> None:
+    monkeypatch.setattr(voice_art, "AVAILABLE", False)
+    panel = VoicePanel(root)
+    assert panel._art == {}
+    capsule = panel._mic.bbox("capsule")
+    assert capsule is not None
+    assert panel._mic.find_withtag("cradle")
+    assert panel._hangup.find_withtag("glyph")
     panel.destroy()
     root.update()
 
@@ -569,3 +874,76 @@ def test_voice_on_side_refusal_shows_messagebox(monkeypatch) -> None:
     monkeypatch.setattr(launcher_app.messagebox, "showinfo", lambda *a, **k: boxes.append(a[1]))
     launcher_app.HivePlannerApp._voice_on_side(_Self())
     assert boxes == ["Bridge is not running. Nothing was sent."]
+
+
+# --- speaking indicator: who is talking drives the orb ----------------------
+
+
+def test_panel_reports_model_user_and_idle_states(root) -> None:
+    levels = {"v": (0.0, 0.0)}
+    panel = VoicePanel(root, activity=lambda: levels["v"])
+    assert panel.speaking_state == "idle"
+    levels["v"] = (0.9, 0.1)
+    for _ in range(3):
+        panel._sync_activity()
+    assert panel.speaking_state == "model"
+    levels["v"] = (0.0, 0.8)
+    for _ in range(3):
+        panel._sync_activity()
+    assert panel.speaking_state == "user"
+    levels["v"] = (0.0, 0.0)
+    for _ in range(40):
+        panel._sync_activity()
+    assert panel.speaking_state == "idle"
+    panel.destroy()
+    root.update()
+
+
+def test_activity_attack_is_immediate_and_release_decays(root) -> None:
+    panel = VoicePanel(root, activity=lambda: (1.0, 0.0))
+    panel._sync_activity()
+    assert panel._model_level == 1.0
+    panel._activity = lambda: (0.0, 0.0)
+    panel._sync_activity()
+    assert 0.0 < panel._model_level < 1.0
+    panel.destroy()
+    root.update()
+
+
+def test_model_speech_speeds_the_undulation(root) -> None:
+    quiet = VoicePanel(root, activity=lambda: (0.0, 0.0))
+    talking = VoicePanel(root, activity=lambda: (1.0, 0.0))
+    root.update()
+    before_q, before_t = quiet._phase, talking._phase
+    quiet._animate()
+    talking._animate()
+    assert (talking._phase - before_t) > (quiet._phase - before_q)
+    quiet.destroy()
+    talking.destroy()
+    root.update()
+
+
+def test_activity_fault_does_not_stop_animation(root) -> None:
+    def boom() -> tuple[float, float]:
+        raise RuntimeError("meter")
+
+    panel = VoicePanel(root, activity=boom)
+    root.update()
+    panel._animate()
+    assert panel.speaking_state == "idle"
+    assert panel._after_id is not None
+    panel.destroy()
+    root.update()
+
+
+def test_orb_redraw_uses_levels_in_vector_fallback(root, monkeypatch) -> None:
+    monkeypatch.setattr(voice_art, "AVAILABLE", False)
+    panel = VoicePanel(root, activity=lambda: (0.0, 1.0))
+    panel._sync_activity()
+    panel._draw_orb()
+    polys = panel._orb.find_all()
+    assert polys
+    assert panel.speaking_state == "user"
+    panel.destroy()
+    root.update()
+

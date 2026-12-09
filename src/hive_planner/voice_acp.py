@@ -16,10 +16,13 @@ This module does not decide task state. HIVE maps disconnects to R20 transitions
 
 from __future__ import annotations
 
+import atexit
 import json
 import queue
 import subprocess
+from hive_planner.hidden_process import hidden_process_kwargs
 import threading
+import weakref
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -84,6 +87,7 @@ class AcpClient:
             text=True,
             encoding="utf-8",
             bufsize=1,
+            **hidden_process_kwargs(),
         )
         self._write_lock = threading.Lock()
         self._state_lock = threading.Lock()
@@ -94,6 +98,7 @@ class AcpClient:
         self.notifications: queue.Queue[dict[str, Any] | None] = queue.Queue()
         self._reader = threading.Thread(target=self._read_loop, name="acp-reader", daemon=True)
         self._reader.start()
+        _LIVE_CLIENTS.add(self)
 
     # -- public API -------------------------------------------------------
 
@@ -139,12 +144,18 @@ class AcpClient:
 
     def terminate(self) -> None:
         """Kill the child immediately. Used after a refused write so it cannot land (R34)."""
+        # Record the reason before the kill. The reader thread sees EOF once the child dies and would
+        # otherwise record `provider_disconnected` first (first reason wins), which made this racy.
+        self._mark_disconnected("provider_terminated")
         try:
             if self._proc.poll() is None:
                 self._proc.kill()
         except OSError:
             pass
-        self._mark_disconnected("provider_terminated")
+        try:
+            self._proc.wait(timeout=5)  # D24: reap before returning, so the child cannot outlive us
+        except (subprocess.TimeoutExpired, OSError):
+            pass
 
     def close(self) -> None:
         """Close stdin, then terminate the child if it does not exit."""
@@ -282,6 +293,19 @@ class AcpClient:
             item.event.set()
         if first:
             self.notifications.put(None)  # sentinel: stream ended
+
+
+_LIVE_CLIENTS: weakref.WeakSet[AcpClient] = weakref.WeakSet()
+
+
+def reap_live_clients() -> None:
+    """Terminate every ACP child still connected (D24). Runs at interpreter exit."""
+    for client in list(_LIVE_CLIENTS):
+        if client.is_connected():
+            client.terminate()
+
+
+atexit.register(reap_live_clients)
 
 
 def open_agent_acp(agent_path: str, *, cwd: str | None = None,

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import date
 from pathlib import Path
@@ -7,6 +8,7 @@ from pathlib import Path
 from hive_planner.config import RepoPaths
 from hive_planner.discovery import content_hash, doc_id_for_path, infer_category, relative_source_path
 from hive_planner.models import NormalizeResult, SourceDocument
+from hive_planner.ocr_runtime import ocr_pdf_enabled
 from hive_planner.normalizers import EmptySourceError, MissingDependencyError, NormalizationError
 from hive_planner.normalizers.csv import normalize_csv
 from hive_planner.normalizers.docx import normalize_docx
@@ -14,6 +16,18 @@ from hive_planner.normalizers.html import normalize_html
 from hive_planner.normalizers.pdf import normalize_pdf
 from hive_planner.normalizers.pptx import normalize_pptx
 from hive_planner.normalizers.text import normalize_text
+
+# Bump when normalizer output changes so cached normalized files are rebuilt on next Load.
+NORMALIZER_VERSION = 2
+
+
+def source_file_sha256(file_path: Path) -> str:
+    """SHA-256 of the raw source bytes, used to skip re-normalizing unchanged files."""
+    digest = hashlib.sha256()
+    with file_path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def read_source_text(file_path: Path) -> str:
@@ -68,6 +82,9 @@ def normalize_document(paths: RepoPaths, file_path: Path) -> tuple[SourceDocumen
         "last_updated": date.today().isoformat(),
         "trust_level": "high",
         "content_hash": doc.content_hash,
+        "source_sha256": source_file_sha256(file_path),
+        "ocr_enabled": ocr_pdf_enabled.get(),
+        "normalizer_version": NORMALIZER_VERSION,
     }
     metadata.update(result.extra_metadata)
 

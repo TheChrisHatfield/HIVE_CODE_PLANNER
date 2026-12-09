@@ -12,6 +12,7 @@ from pathlib import Path
 from hive_planner.agent_handoff import AGENT_HANDOFF_UNIFIED
 from hive_planner.config import RepoPaths, validate_feature_id
 from hive_planner.spec_drift import _read_text, handoff_artifact_paths, parse_active_feature
+from hive_planner.text_files import read_json_object as _load_attestation
 
 WIRING_AUDIT_REL = Path(".hive") / "wiring-audit.json"
 WIRING_AUDIT_VERSION = 1
@@ -137,26 +138,6 @@ def _tasks_markdown(paths: RepoPaths, feature: str) -> Path | None:
     if path is None or not path.is_file():
         return None
     return path
-
-
-def _read_json_text(path: Path) -> str:
-    try:
-        return path.read_text(encoding="utf-8-sig")
-    except UnicodeDecodeError:
-        raw = path.read_bytes()
-        if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
-            return raw.decode("utf-16")
-        raise
-
-
-def _load_attestation(path: Path) -> dict | None:
-    if not path.is_file():
-        return None
-    try:
-        payload = json.loads(_read_json_text(path))
-    except (OSError, json.JSONDecodeError, UnicodeError):
-        return None
-    return payload if isinstance(payload, dict) else None
 
 
 def record_wiring_audit(

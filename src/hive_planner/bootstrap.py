@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from hive_planner.config import RepoPaths, is_repo_root
+from hive_planner.text_files import is_plain_utf8 as _hooks_json_is_plain_utf8
+from hive_planner.text_files import read_text as _read_hooks_json_text
 
 BOOTSTRAP_BANNER = "<!-- BOOTSTRAP: hive_planner init -->"
 BOOTSTRAP_COMMENT = "# BOOTSTRAP: hive_planner init"
@@ -147,38 +149,6 @@ _WORKSPACE_OPEN_COMMAND = "py -3.11 .cursor/hooks/hive_workspace_open.py"
 _WORKSPACE_OPEN_MARKER = "hive_workspace_open.py"
 
 
-def _read_hooks_json_text(path: Path) -> str:
-    """Read hooks.json saved as UTF-8 (with or without BOM) or UTF-16.
-
-    UTF-16 LE without a byte-order mark decodes as UTF-8 with a null between
-    every character, so deploy used to skip merging workspaceOpen.
-    """
-    raw = path.read_bytes()
-    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return raw.decode("utf-16")
-    text = raw.decode("utf-8-sig")
-    if "\x00" not in text:
-        return text
-    try:
-        return raw.decode("utf-16-le")
-    except UnicodeError:
-        return text
-
-
-def _hooks_json_is_plain_utf8(path: Path) -> bool:
-    """True when Cursor can JSON.parse the file (UTF-8, no BOM)."""
-    raw = path.read_bytes()
-    if raw.startswith((b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff")):
-        return False
-    if b"\x00" in raw:
-        return False
-    try:
-        raw.decode("utf-8")
-    except UnicodeDecodeError:
-        return False
-    return True
-
-
 def _ensure_workspace_open_hooks_json(
     target: Path,
     *,
@@ -256,9 +226,9 @@ def _copy_cursor_workspace_plugin_hooks(
         refresh_stats=refresh_stats,
     )
     if not (target / ".cursor" / "hooks.json").is_file():
-        warnings.append("Missing Cursor workspaceOpen hooks.json — plugin may not load on Cursor 3.x")
+        warnings.append("Missing IDE workspaceOpen hooks.json — the plugin may not load")
     if not (target / ".cursor" / "hooks" / "hive_workspace_open.py").is_file():
-        warnings.append("Missing hive_workspace_open.py — plugin may not load on Cursor 3.x")
+        warnings.append("Missing hive_workspace_open.py — the plugin may not load")
 
 
 def _install_bug_hunt_artifacts(
@@ -1016,9 +986,9 @@ def init_project(
     agnostic_loop: bool = False,
 ) -> BootstrapResult:
     from hive_planner.agent_handoff import AGENT_HANDOFF_OFF, AGENT_HANDOFF_UNIFIED, integrations_from_mode, normalize_agent_handoff_mode
-    from hive_planner.cl_runtime import CL_RUNTIME_CURSOR, normalize_cl_runtime
+    from hive_planner.cl_runtime import CL_RUNTIME_IDE, normalize_cl_runtime
 
-    resolved_cl_runtime = normalize_cl_runtime(cl_runtime or CL_RUNTIME_CURSOR)
+    resolved_cl_runtime = normalize_cl_runtime(cl_runtime or CL_RUNTIME_IDE)
     if agent_handoff is not None:
         mode = normalize_agent_handoff_mode(agent_handoff)
         spec_kit_enabled, continual_learning_enabled = integrations_from_mode(mode)
@@ -1099,14 +1069,14 @@ def _write_bootstrap_tree(
     warnings: list[str],
     spec_kit: bool,
     continual_learning: bool,
-    cl_runtime: str = "cursor",
+    cl_runtime: str = "ide",
     implementation_loop_pack: str | None = None,
     agnostic_loop: bool = False,
 ) -> None:
-    from hive_planner.cl_runtime import CL_RUNTIME_CURSOR, normalize_cl_runtime
+    from hive_planner.cl_runtime import CL_RUNTIME_IDE, normalize_cl_runtime
     from hive_planner.vendor_sync import deploy_unified_vendor_artifacts
 
-    resolved_cl_runtime = normalize_cl_runtime(cl_runtime or CL_RUNTIME_CURSOR)
+    resolved_cl_runtime = normalize_cl_runtime(cl_runtime or CL_RUNTIME_IDE)
     templates: list[tuple[str, str]] = [
         ("START_HERE.md", _start_here(project_name)),
         ("AGENTS.md", _agents_md(project_name, target, spec_kit=spec_kit, continual_learning=continual_learning)),
@@ -1208,7 +1178,7 @@ def _write_bootstrap_tree(
     )
     written.append(meta_path.relative_to(target).as_posix())
     if spec_kit and continual_learning:
-        from hive_planner.cl_runtime import requires_cursor_plugin
+        from hive_planner.cl_runtime import requires_ide_plugin
         from hive_planner.project_profile import set_project_cl_source
 
         deploy_unified_vendor_artifacts(
@@ -1219,7 +1189,7 @@ def _write_bootstrap_tree(
             warnings=warnings,
             cl_runtime=resolved_cl_runtime,
         )
-        if requires_cursor_plugin(resolved_cl_runtime):
+        if requires_ide_plugin(resolved_cl_runtime):
             _copy_cursor_workspace_plugin_hooks(
                 target,
                 force=force,
@@ -1254,15 +1224,14 @@ def deploy_agent_handoff_scaffold(
 ) -> tuple[list[str], list[str]]:
     """Deploy unified Spec Kit + Continual Learning artifacts into an existing Hive project."""
     from hive_planner.agent_handoff import AGENT_HANDOFF_UNIFIED, apply_agent_handoff_mode
-    from hive_planner.cl_runtime import CL_RUNTIME_CURSOR, normalize_cl_runtime, requires_cursor_plugin, resolve_cl_runtime
-    from hive_planner.project_profile import read_project_profile, resolve_project_profile
+    from hive_planner.cl_runtime import CL_RUNTIME_IDE, normalize_cl_runtime, requires_ide_plugin, resolve_cl_runtime
+    from hive_planner.project_profile import read_project_profile
 
     target = target.resolve()
-    resolved_cl_runtime = normalize_cl_runtime(cl_runtime or resolve_cl_runtime(target) or CL_RUNTIME_CURSOR)
+    resolved_cl_runtime = normalize_cl_runtime(cl_runtime or resolve_cl_runtime(target) or CL_RUNTIME_IDE)
     if not (target / "START_HERE.md").is_file():
         raise BootstrapError(f"Not a Hive project (missing START_HERE.md): {target}")
-    meta = resolve_project_profile(target)
-    name = project_name or (meta.project_name if meta else target.name)
+    # project_name is accepted for caller compatibility; the example templates below are project-neutral.
     written: list[str] = []
     warnings: list[str] = []
     templates: list[tuple[str, str]] = [
@@ -1338,7 +1307,7 @@ def deploy_agent_handoff_scaffold(
     )
     from hive_planner.project_profile import set_project_cl_source
 
-    if requires_cursor_plugin(resolved_cl_runtime):
+    if requires_ide_plugin(resolved_cl_runtime):
         try:
             set_project_cl_source(target, "vendored")
         except ValueError:
@@ -1368,7 +1337,7 @@ def deploy_agent_handoff_scaffold(
         refresh_changed=refresh_changed,
         refresh_stats=refresh_stats,
     )
-    if requires_cursor_plugin(resolved_cl_runtime):
+    if requires_ide_plugin(resolved_cl_runtime):
         # Vendor overlay deploy already copied these hooks and counted them.
         # A second stats pass made Update's unchanged total count the hook twice.
         _copy_cursor_workspace_plugin_hooks(

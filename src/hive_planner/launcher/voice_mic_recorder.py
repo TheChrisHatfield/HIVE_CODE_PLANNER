@@ -16,6 +16,8 @@ import wave
 from collections.abc import Callable
 from typing import Any
 
+from hive_planner.voice_audio_devices import input_device_names, resolve_input_device
+
 SAMPLE_RATE = 16000
 CHANNELS = 1
 SAMPLE_WIDTH_BYTES = 2  # int16
@@ -31,6 +33,7 @@ class WavMicRecorder:
         self._stream: Any = None
         self._chunks: list[bytes] = []
         self._lock = threading.Lock()
+        self.device_notice: str | None = None  # R53b: set by start() when the saved microphone is missing
 
     def _load_sounddevice(self) -> Any:
         if self._sd is not None:
@@ -45,7 +48,8 @@ class WavMicRecorder:
         if self._stream is not None:
             return
         sd = self._load_sounddevice()
-        device = (self._device_getter() or "").strip() or None
+        # R53b: Windows renumbers a USB microphone, so the saved name is matched to what is present now.
+        device, self.device_notice = resolve_input_device(self._device_getter(), input_device_names(sd))
         with self._lock:
             self._chunks = []
 
@@ -77,6 +81,21 @@ class WavMicRecorder:
             pcm = b"".join(self._chunks)
             self._chunks = []
         return _wav_bytes(pcm)
+
+
+def list_input_devices(*, sounddevice: Any = None) -> list[str]:
+    """T042 UI-1: names of input-capable devices in PortAudio order, de-duplicated.
+
+    Fail-soft: returns [] when sounddevice is missing or enumeration fails, so the Settings
+    dropdown still works with the saved value alone.
+    """
+    try:
+        sd = sounddevice
+        if sd is None:
+            import sounddevice as sd  # noqa: PLC0415 - lazy so a missing optional dep does not break the launcher
+    except Exception:
+        return []
+    return input_device_names(sd)
 
 
 def _wav_bytes(pcm: bytes) -> bytes:

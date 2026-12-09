@@ -7,25 +7,18 @@ from pathlib import Path
 
 from hive_planner.chunker import _closes_fence, _open_fence
 from hive_planner.config import RepoPaths, resolve_repo_agents_path
+from hive_planner.memory_routing import (
+    _TAG_AMBIGUOUS as TAG_AMBIGUOUS,
+    _TAG_BEHAVIORAL as TAG_BEHAVIORAL,
+    _TAG_OPERATIONAL as TAG_OPERATIONAL,
+    _normalize_bullet_text as _normalize_bullet,
+)
+from hive_planner.text_files import read_text_lf as _read_text
 
 EDITABLE_SECTION = "Durable Workspace Facts"
 MAX_BULLET_CHARS = 240
 APPLY_VERSION = "v2"
 
-
-def _read_text(path: Path) -> str:
-    """Read AGENTS.md or a candidate file saved as UTF-8 (with or without BOM) or UTF-16.
-
-    UTF-16 is used only when the file has a byte-order mark. Any other
-    undecodable file raises so apply cannot save a damaged copy.
-    """
-    try:
-        return path.read_text(encoding="utf-8-sig")
-    except UnicodeDecodeError:
-        raw = path.read_bytes()
-        if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-            return raw.decode("utf-16")
-        raise
 
 REQUIRED_SECTIONS = (
     "Repository root",
@@ -43,10 +36,6 @@ LOW_SIGNAL_PATTERNS = (
     re.compile(r"\bfeature/[A-Za-z0-9_/-]+\b"),
     re.compile(r"\bchg_[0-9]{8}_[0-9]{6}_"),
 )
-
-TAG_BEHAVIORAL = re.compile(r"(?:^|\s)#\s*behavioral\s*$", re.IGNORECASE)
-TAG_OPERATIONAL = re.compile(r"(?:^|\s)#\s*operational\s*$", re.IGNORECASE)
-TAG_AMBIGUOUS = re.compile(r"(?:^|\s)#\s*ambiguous\s*$", re.IGNORECASE)
 
 TRANSCRIPT_NOISE = (
     re.compile(r"^user:\s*", re.IGNORECASE),
@@ -146,16 +135,6 @@ class AgentsMemoryResult:
         if self.routing:
             payload["routing"] = self.routing
         return payload
-
-
-def _normalize_bullet(text: str) -> str:
-    cleaned = re.sub(r"^[-*]\s+", "", text.strip())
-    cleaned = TAG_BEHAVIORAL.sub("", cleaned).strip()
-    cleaned = TAG_OPERATIONAL.sub("", cleaned).strip()
-    cleaned = TAG_AMBIGUOUS.sub("", cleaned).strip()
-    cleaned = re.sub(r"\*\*([^*]+)\*\*", r"\1", cleaned)
-    cleaned = re.sub(r"`([^`]+)`", r"\1", cleaned)
-    return re.sub(r"\s+", " ", cleaned).strip().lower()
 
 
 def parse_sections(text: str) -> dict[str, str]:

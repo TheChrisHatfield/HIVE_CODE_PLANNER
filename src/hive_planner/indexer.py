@@ -5,36 +5,11 @@ from dataclasses import asdict
 from pathlib import Path
 
 from hive_planner.models import ChunkIndex, ChunkRecord, DocumentIndex, SourceDocument
-
-
-def _read_json_text(path: Path) -> str:
-    """Read an index saved as UTF-8 (with or without BOM) or UTF-16.
-
-    UTF-16 LE without a byte-order mark is still the saved index. Those bytes
-    are valid UTF-8 because the extra bytes are NULs, so ingest used to see
-    no documents and then write that empty index back.
-    """
-    raw = path.read_bytes()
-    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return raw.decode("utf-16")
-    if b"\x00" not in raw:
-        return raw.decode("utf-8-sig")
-    try:
-        return raw.decode("utf-16-le")
-    except UnicodeDecodeError:
-        return raw.decode("utf-8-sig")
+from hive_planner.text_files import read_json_object
 
 
 def _load_json_list(path: Path, key: str) -> list[dict]:
-    if not path.exists():
-        return []
-    try:
-        data = json.loads(_read_json_text(path))
-    except (json.JSONDecodeError, OSError, UnicodeError):
-        return []
-    if not isinstance(data, dict):
-        return []
-    rows = data.get(key, [])
+    rows = (read_json_object(path) or {}).get(key, [])
     return list(rows) if isinstance(rows, list) else []
 
 

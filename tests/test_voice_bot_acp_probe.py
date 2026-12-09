@@ -59,7 +59,7 @@ def test_probe_without_cli_fails_loudly(repo, monkeypatch):
         "hive_planner.voice_bot.resolve_cursor_agent_cli",
         lambda: {"available": False, "path": None},
     )
-    with pytest.raises(VoiceBotError, match="Cursor Agent CLI not found"):
+    with pytest.raises(VoiceBotError, match="Agent CLI not found"):
         acp_probe(repo, "Voice_Bot")
 
 

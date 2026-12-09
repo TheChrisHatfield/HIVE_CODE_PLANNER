@@ -7,9 +7,11 @@ Fixture results never write G7 `pass`; only `voice-bot moshi-probe --record` may
 
 from __future__ import annotations
 
+import inspect
 import json
 import socket
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -188,8 +190,18 @@ def test_closed_port_is_unreachable():
         open_session(url, timeout=0.5)
 
 
-def test_package_missing_is_unavailable(monkeypatch):
+def test_handshake_does_not_need_parent_moshi_package(monkeypatch):
     monkeypatch.setattr(vm, "moshi_installed", lambda: False)
+    url = f"ws://127.0.0.1:{_closed_port()}/api/chat"
+    with pytest.raises(VoiceBotError, match="moshi_unreachable"):
+        open_session(url, timeout=0.5)
+
+
+def test_websockets_missing_is_unavailable(monkeypatch):
+    def _boom():
+        raise ImportError("websockets")
+
+    monkeypatch.setattr(vm, "_load_websocket_client", _boom)
     with pytest.raises(VoiceBotError, match="moshi_unavailable"):
         open_session("ws://127.0.0.1:1/api/chat", timeout=0.5)
 
@@ -232,6 +244,204 @@ def test_listen_gate_passes_when_handshake_arrives(moshi_server):
     assert moshi_listen_gate(VoiceBotConfig(voice_layer="moshi", moshi_url=moshi_server)) is None
 
 
+def test_call_gate_skips_ensure_when_http_is_up_but_handshake_fails(monkeypatch) -> None:
+    monkeypatch.setattr(vm, "_probe_hold", lambda _url: "moshi_unreachable")
+    monkeypatch.setattr(vm, "moshi_http_up", lambda _url: True)
+    called: list[int] = []
+    monkeypatch.setattr(vm.SERVER, "ensure", lambda *_a, **_k: called.append(1) or "moshi_server_timeout")
+    cfg = VoiceBotConfig(
+        voice_layer="moshi",
+        moshi_autostart=True,
+        moshi_url="ws://127.0.0.1:8998/api/chat",
+    )
+    assert vm.moshi_call_gate(cfg) == "speech_port_busy"
+    assert called == []
+
+
+def test_call_gate_ready_does_not_probe_when_abort_already_set(monkeypatch) -> None:
+    probes = {"n": 0}
+    hung = {"on": False}
+
+    def probe(_url: str) -> str:
+        probes["n"] += 1
+        return "moshi_unreachable"
+
+    def fake_ensure(_url, is_ready, *_a, **_k):  # noqa: ARG001
+        hung["on"] = True
+        before = probes["n"]
+        assert is_ready(_url) is False
+        assert probes["n"] == before
+        return "moshi_unreachable"
+
+    monkeypatch.setattr(vm, "_probe_hold", probe)
+    monkeypatch.setattr(vm, "moshi_http_up", lambda _url: False)
+    monkeypatch.setattr(vm.SERVER, "ensure", fake_ensure)
+    cfg = VoiceBotConfig(
+        voice_layer="moshi",
+        moshi_autostart=True,
+        moshi_url="ws://127.0.0.1:8998/api/chat",
+    )
+    assert vm.moshi_call_gate(cfg, abort=lambda: hung["on"]) == "moshi_unreachable"
+    assert probes["n"] == 1
+
+
+def test_call_gate_drops_hold_when_aborted_after_handshake(monkeypatch) -> None:
+    closed = {"n": 0}
+
+    class _Sess:
+        closed = False
+
+        def close(self) -> None:
+            closed["n"] += 1
+            self.closed = True
+
+    sess = _Sess()
+    abort = {"on": False}
+
+    def _probe(url: str) -> None:
+        vm._HELD = (url, sess, 0.0)
+        abort["on"] = True
+        return None
+
+    monkeypatch.setattr(vm, "_probe_hold", _probe)
+    cfg = VoiceBotConfig(
+        voice_layer="moshi",
+        moshi_autostart=False,
+        moshi_url="ws://127.0.0.1:8998/api/chat",
+    )
+    assert vm.moshi_call_gate(cfg, abort=lambda: abort["on"]) == "moshi_unreachable"
+    assert closed["n"] >= 1
+    assert vm._HELD is None
+
+
+def test_q8_preflight_refusal_drops_held_handshake(monkeypatch) -> None:
+    closed = {"n": 0}
+
+    class _Sess:
+        closed = False
+
+        def close(self) -> None:
+            closed["n"] += 1
+            self.closed = True
+
+    sess = _Sess()
+
+    def _probe(url: str) -> None:
+        vm._HELD = (url, sess, 0.0)
+        return None
+
+    monkeypatch.setattr(vm, "_probe_hold", _probe)
+    monkeypatch.setattr(vm, "_q8_preflight", lambda _cfg: ("moshi_rag_env_missing", {}))
+    cfg = VoiceBotConfig(
+        voice_layer="moshi",
+        moshi_autostart=True,
+        moshi_q8_weights="w",
+        moshi_mimi_weights="m",
+        moshi_tokenizer="t",
+        moshi_model_config="c",
+        moshi_url="ws://127.0.0.1:8998/api/chat",
+    )
+    assert vm.moshi_call_gate(cfg) == "moshi_rag_env_missing"
+    assert closed["n"] >= 1
+    assert vm._HELD is None
+
+
+def test_q8_preflight_refusal_keeps_existing_prestart_hold(monkeypatch) -> None:
+    closed = {"n": 0}
+
+    class _Sess:
+        closed = False
+
+        def close(self) -> None:
+            closed["n"] += 1
+            self.closed = True
+
+    sess = _Sess()
+    url = "ws://127.0.0.1:8998/api/chat"
+    vm._HELD = (url, sess, time.monotonic())
+    monkeypatch.setattr(vm, "_q8_preflight", lambda _cfg: ("moshi_rag_env_missing", {}))
+    cfg = VoiceBotConfig(
+        voice_layer="moshi",
+        moshi_autostart=True,
+        moshi_q8_weights="w",
+        moshi_mimi_weights="m",
+        moshi_tokenizer="t",
+        moshi_model_config="c",
+        moshi_url=url,
+    )
+    assert vm.moshi_call_gate(cfg) == "moshi_rag_env_missing"
+    assert closed["n"] == 0
+    assert vm._HELD is not None and vm._HELD[1] is sess
+    vm.drop_held_session()
+
+
+def test_call_gate_keeps_hold_when_peek_misses(monkeypatch) -> None:
+    closed = {"n": 0}
+
+    class _Sess:
+        closed = False
+
+        def close(self) -> None:
+            closed["n"] += 1
+            self.closed = True
+
+    sess = _Sess()
+    url = "ws://127.0.0.1:8998/api/chat"
+    vm._HELD = (url, sess, time.monotonic())
+    monkeypatch.setattr(vm, "_peek_fresh", lambda _url: False)
+    cfg = VoiceBotConfig(voice_layer="moshi", moshi_autostart=False, moshi_url=url)
+    assert vm.moshi_call_gate(cfg) is None
+    assert closed["n"] == 0
+    assert vm._HELD is not None and vm._HELD[1] is sess
+    vm.drop_held_session()
+
+
+def test_listen_gate_does_not_close_held_call_socket() -> None:
+    closed = {"n": 0}
+
+    class _Sess:
+        closed = False
+
+        def close(self) -> None:
+            closed["n"] += 1
+            self.closed = True
+
+    sess = _Sess()
+    url = "ws://127.0.0.1:8998/api/chat"
+    vm._HELD = (url, sess, time.monotonic())
+    cfg = VoiceBotConfig(voice_layer="moshi", moshi_autostart=False, moshi_url=url)
+    assert vm.moshi_listen_gate(cfg) is None
+    assert closed["n"] == 0
+    assert vm._HELD is not None and vm._HELD[1] is sess
+    vm.drop_held_session()
+
+
+def test_listen_gate_does_not_pop_hold_when_peek_misses(monkeypatch) -> None:
+    closed = {"n": 0}
+
+    class _Sess:
+        closed = False
+
+        def close(self) -> None:
+            closed["n"] += 1
+            self.closed = True
+
+    sess = _Sess()
+    url = "ws://127.0.0.1:8998/api/chat"
+    vm._HELD = (url, sess, time.monotonic())
+    monkeypatch.setattr(vm, "_peek_fresh", lambda _url: False)
+
+    def _boom(_url: str, timeout: float = 20.0) -> None:  # noqa: ARG001
+        raise VoiceBotError("moshi_unreachable")
+
+    monkeypatch.setattr(vm, "_connect_handshake", _boom)
+    cfg = VoiceBotConfig(voice_layer="moshi", moshi_autostart=False, moshi_url=url)
+    assert vm.moshi_listen_gate(cfg) == "moshi_unreachable"
+    assert closed["n"] == 0
+    assert vm._HELD is not None and vm._HELD[1] is sess
+    vm.drop_held_session()
+
+
 def test_listen_gate_refuses_unreachable_server_when_autostart_off():
     cfg = VoiceBotConfig(
         voice_layer="moshi",
@@ -243,13 +453,29 @@ def test_listen_gate_refuses_unreachable_server_when_autostart_off():
 
 def test_listen_gate_refuses_when_package_missing(monkeypatch):
     monkeypatch.setattr(vm, "moshi_installed", lambda: False)
-    cfg = VoiceBotConfig(voice_layer="moshi", moshi_url="ws://127.0.0.1:1/x")
+    cfg = VoiceBotConfig(
+        voice_layer="moshi",
+        moshi_url=f"ws://127.0.0.1:{_closed_port()}/api/chat",
+        moshi_autostart=True,
+    )
     assert moshi_listen_gate(cfg) == "moshi_unavailable"
 
 
 def test_spoken_notice_text_is_stable_for_both_refusals():
     assert "not reachable" in MOSHI_SPOKEN["moshi_unreachable"]
     assert "not installed" in MOSHI_SPOKEN["moshi_unavailable"]
+    assert "speech child" in MOSHI_SPOKEN["moshi_unreachable"]
+    assert "speech port" in MOSHI_SPOKEN["speech_port_busy"]
+    assert "voice prompt" in MOSHI_SPOKEN["personaplex_voice_prompt_missing"]
+    assert "weight paths" in MOSHI_SPOKEN["personaplex_paths_missing"]
+    from hive_planner.voice_task import VoiceTaskRunner
+
+    spoken_src = inspect.getsource(VoiceTaskRunner.submit_spoken)
+    reply_src = inspect.getsource(VoiceTaskRunner.reply_spoken)
+    assert "The speech child is not available" in spoken_src
+    assert "The speech child is not available" in reply_src
+    assert "Moshi is not available" not in spoken_src
+    assert "Moshi is not available" not in reply_src
 
 
 def _write_repo_config(paths, data: dict) -> None:
@@ -373,7 +599,7 @@ def test_moshi_speak_delegates_to_speech_out_and_never_speaks_itself():
     calls: list[str] = []
 
     class _SpeechOut:
-        def speak(self, text):
+        def speak(self, text, *, evidence=False):
             calls.append(text)
             return {"played": False, "audio": False, "text": text, "path": "typed"}
 
@@ -390,3 +616,36 @@ def test_moshi_transcription_is_refused_until_wer_row_exists():
     adapter = MoshiVoiceAdapter(speech_out=TypedInstructionAdapter(), url="ws://127.0.0.1:1/x")
     with pytest.raises(VoiceBotError, match="stt_unavailable"):
         adapter.transcribe(b"audio")
+
+
+# --- D23: _probe_hold must not leak a socket when two probes race for the one hold slot -------
+
+
+class _ClosableWS:
+    def __init__(self) -> None:
+        self.closed_calls = 0
+
+    def close(self) -> None:
+        self.closed_calls += 1
+
+
+def test_probe_hold_closes_the_hold_it_displaces(monkeypatch):
+    """A concurrent probe that fills the hold slot while this one connects must not be leaked."""
+    racer_ws = _ClosableWS()
+    racer = vm.MoshiSession(racer_ws)
+    url = "ws://127.0.0.1:1/api/chat"
+
+    def fake_open_session(_url, timeout=None):
+        # Another probe finishes first and parks its socket in the one-slot hold.
+        with vm._HOLD_LOCK:
+            vm._HELD = (url, racer, vm.time.monotonic())
+        return vm.MoshiSession(_ClosableWS())
+
+    monkeypatch.setattr(vm, "_HELD", None)
+    monkeypatch.setattr(vm, "open_session", fake_open_session)
+    assert vm._probe_hold(url) is None
+    assert racer.closed, "the displaced held socket must be closed, not overwritten and leaked"
+    assert racer_ws.closed_calls == 1
+    assert vm._HELD is not None and vm._HELD[1] is not racer
+    vm._HELD[1].close()
+    monkeypatch.setattr(vm, "_HELD", None)

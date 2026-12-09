@@ -305,7 +305,7 @@ def test_watch_announces_new_pages_once_each(tmp_path):
     import threading
 
     root = _root(tmp_path)
-    pager.page(root, "w5", "b9", "before the watch")  # existing page: not announced
+    pager.page(root, "w5", "b9", "before the watch")  # unread before the watch: announced as catch-up
     lines: list[str] = []
     worker = threading.Thread(target=lambda: pager.watch(root, "w5", 2.0, emit=lines.append))
     worker.start()
@@ -313,7 +313,8 @@ def test_watch_announces_new_pages_once_each(tmp_path):
     pager.page(root, "w5", "b9", "first new")
     pager.page(root, "w5", "b9", "second new")
     worker.join()
-    assert [ln.split()[2] for ln in lines] == ["seq=2", "seq=3"]
+    # the page sent before the watch is unread, so a late reader is woken for it (catch-up)
+    assert [ln.split()[2] for ln in lines] == ["seq=1", "seq=2", "seq=3"]
     assert all(ln.startswith("PAGE w5 ") for ln in lines)
     assert pager.read_cursor(root, "w5") == 0  # watching never advances the cursor
 
@@ -321,10 +322,12 @@ def test_watch_announces_new_pages_once_each(tmp_path):
 # --- queues, threads, limits, daemon, archive (T5-T24) -----------------------------
 
 
-def _cfg(root: Path, timing: dict | None = None, slots=("w5", "b9")) -> Path:
+def _cfg(root: Path, timing: dict | None = None, slots=("w5", "b9"), wake_slots=()) -> Path:
     lines = ["[timing]"] + [f"{k} = {v}" for k, v in (timing or {}).items()]
     for name in slots:
         lines += [f"[slots.{name}]"]
+        if name in wake_slots:  # a wake command makes the slot subject to the wake limits (D18)
+            lines += ['wake = ["/no/such/agent", "--resume", "{session}"]', 'session = "test-session"']  # never started
     (root / pager.CONFIG_NAME).write_text("\n".join(lines) + "\n", encoding="utf-8")
     return root
 
@@ -366,8 +369,37 @@ def test_cancel_blocks_dependents_and_release_unblocks_after_ack(tmp_path):
     # R53: an ack through  is refused while the blocked child sits before it
     with pytest.raises(pager.PagerError, match="blocked"):
         pager.ack(root, "w5", later["seq"])
-    # release: the dependency was cancelled, not acked, so the child goes back to queued and waits
+    # release: the dependency is cancelled and can never be acked, so release must refuse rather than
+    # queue the child behind a dead page where it would wait forever (found by the feature matrix)
+    with pytest.raises(pager.PagerError, match="cancelled"):
+        pager.release(root, child["id"])
+    assert _states(root, "w5")[child["id"]]["status"] == "blocked"
+
+
+def test_release_of_a_page_behind_a_live_dependency_queues_it(tmp_path):
+    root = _cfg(tmp_path)
+    base = pager.page(root, "w5", "b9", "base")
+    child = pager.page(root, "w5", "b9", "child", after=base["id"])
+    # blocked only arises from a dead dependency, so simulate one that was later revived: flip the
+    # child to blocked while its dependency is still live, then release it
+    pager._transition_if(root, "w5", child["id"], frozenset({"queued"}), "blocked")
     assert pager.release(root, child["id"])["status"] == "queued"
+
+
+def test_cancelling_a_dependency_blocks_the_whole_chain_not_just_the_next_step(tmp_path):
+    """Regression (soak analysis): a grandchild stayed queued behind a page that was itself blocked."""
+    root = _cfg(tmp_path)
+    a = pager.page(root, "w5", "b9", "A")
+    b = pager.page(root, "w5", "b9", "B", after=a["id"])
+    c = pager.page(root, "w5", "b9", "C", after=b["id"])
+    pager.cancel(root, a["id"])
+    states = _states(root, "w5")
+    assert states[b["id"]]["status"] == "blocked"
+    assert states[c["id"]]["status"] == "blocked"
+    from hive_planner import pager_diag
+
+    flagged = [f["check"] for f in pager_diag.analyze(root)["findings"] if f["severity"] == "error"]
+    assert "queued_behind_dead_dependency" not in flagged
 
 
 def test_retarget_moves_queued_page_and_keeps_trust(tmp_path):
@@ -418,8 +450,46 @@ def test_depth_limit_refuses_and_writes_nothing(tmp_path):
     assert pager.slot_mailbox(root, "w5").stat().st_size == size
 
 
+def test_cached_mailbox_read_always_equals_a_full_read(tmp_path):
+    """D17: the incremental cache must give exactly what a full parse gives, after appends and a torn tail."""
+    root = _cfg(tmp_path)
+    mailbox = pager.slot_mailbox(root, "w5")
+    pager.page(root, "w5", "b9", "one")
+    pager.read_slot(mailbox)  # warm the cache
+    pager.page(root, "w5", "b9", "two")
+    with mailbox.open("ab") as fh:
+        fh.write(b'{"torn')  # a half-written line at the end
+    cached = pager.read_slot(mailbox)
+    pager._SLOT_CACHE.clear()
+    full = pager.read_slot(mailbox)
+    assert cached == full
+    assert [r["body"] for r in full[0]] == ["one", "two"]
+    assert full[1] < mailbox.stat().st_size  # the torn tail is reported, not parsed
+
+
+def test_a_replaced_mailbox_is_read_fresh_not_from_the_cache(tmp_path):
+    root = _cfg(tmp_path)
+    mailbox = pager.slot_mailbox(root, "w5")
+    pager.page(root, "w5", "b9", "first")
+    pager.page(root, "w5", "b9", "second")
+    assert [r["body"] for r in pager.read_slot(mailbox)[0]] == ["first", "second"]
+    other = tmp_path / "other"
+    other.mkdir()
+    replacement_root = _cfg(other)
+    pager.page(replacement_root, "w5", "b9", "a completely different and longer replacement body here")
+    mailbox.write_bytes(pager.slot_mailbox(replacement_root, "w5").read_bytes())
+    assert [r["body"] for r in pager.read_slot(mailbox)[0]] == ["a completely different and longer replacement body here"]
+
+
+def test_a_slot_without_a_wake_command_is_never_rate_limited(tmp_path):
+    """D18: a watched or polled slot is read by its agent, not woken, so a burst is never deferred."""
+    root = _cfg(tmp_path, timing={"wake_rate": 2})  # w5 has no wake command
+    records = [pager.page(root, "w5", "b9", f"burst {n}") for n in range(6)]
+    assert all(r["status"] == "pending" for r in records)
+
+
 def test_rate_limit_defers_then_promotes_when_window_reopens(tmp_path):
-    root = _cfg(tmp_path, timing={"wake_rate": 2})
+    root = _cfg(tmp_path, timing={"wake_rate": 2}, wake_slots=("w5",))
     pager.page(root, "w5", "b9", "a")
     pager.page(root, "w5", "b9", "b")
     third = pager.page(root, "w5", "b9", "c")
@@ -697,3 +767,564 @@ def test_stop_hook_reply_shapes_per_runtime(tmp_path):
     assert json.loads(hook._reply("cursor", "wait")) == {"followup_message": "wait"}
     assert json.loads(hook._reply("gemini", "wait")) == {"decision": "deny", "reason": "wait"}
     assert json.loads(hook._reply("gemini", None)) == {}
+
+
+# --- regression tests for the review pass (queued promotion, re-page wake, corrupt slots) -----
+
+
+def test_queued_page_promoted_after_cursor_moved_is_still_waited_on(tmp_path):
+    root = _root(tmp_path)
+    first = pager.page(root, "w5", "b9", "first")
+    queued = pager.page(root, "w5", "b9", "after first", after=first["id"])
+    assert queued["status"] == "queued"
+    pager.page(root, "w5", "b9", "third")
+    assert [r["body"] for r in pager.wait(root, "w5", timeout=0)] == ["first", "third"]  # cursor now past the queued page
+    pager.ack(root, "w5", upto=first["seq"])                                              # dependency acked: promotes it
+    got = pager.wait(root, "w5", timeout=0)
+    assert [r["body"] for r in got] == ["after first"]
+
+
+def test_repaged_page_already_read_is_reoffered_by_wait(tmp_path):
+    root = _cfg(tmp_path, timing={"ack_within_s": 1, "repage_every_s": 1, "escalate_after": 3})
+    page_rec = pager.page(root, "w5", "b9", "read then crash")
+    assert pager.wait(root, "w5", timeout=0)[0]["id"] == page_rec["id"]
+    pager.serve_once(root, now=pager._now() + dt.timedelta(seconds=10))
+    again = pager.wait(root, "w5", timeout=0)
+    assert [r["id"] for r in again] == [page_rec["id"]]
+
+
+def test_watch_announces_a_repage(tmp_path):
+    import threading
+
+    root = _cfg(tmp_path, timing={"ack_within_s": 1, "repage_every_s": 1, "escalate_after": 3})
+    lines: list[str] = []
+    worker = threading.Thread(target=lambda: pager.watch(root, "w5", 1.5, emit=lines.append))
+    worker.start()
+    time.sleep(0.3)
+    pager.page(root, "w5", "b9", "needs ack")
+    pager.serve_once(root, now=pager._now() + dt.timedelta(seconds=10))
+    worker.join()
+    assert len(lines) == 2  # the page, then its re-page (kind stays page; status overdue)
+
+
+def test_corrupt_slot_does_not_block_other_slots_or_the_daemon(tmp_path):
+    root = _root(tmp_path)
+    mailbox = pager.slot_mailbox(root, "w5")
+    mailbox.parent.mkdir(parents=True, exist_ok=True)
+    mailbox.write_text('not json\n{"v": 1}\n', encoding="utf-8")
+    pager.page(root, "b9", "w5", "still delivered to b9")  # other slot keeps working
+    assert len(pager.read_open(root, "b9")) == 1
+    pager.serve_once(root)  # the daemon survives a corrupt mailbox
+    with pytest.raises(pager.PagerError):
+        pager.page(root, "w5", "b9", "writes to the corrupt slot are refused")
+
+
+def test_body_cap_follows_the_configured_value(tmp_path):
+    root = _cfg(tmp_path, timing={"body_cap_bytes": 10})
+    with pytest.raises(pager.PagerError):
+        pager.page(root, "w5", "b9", "x" * 11)
+    pager.page(root, "w5", "b9", "x" * 10)
+
+
+def test_wait_reply_ignores_a_cancelled_reply(tmp_path):
+    root = _root(tmp_path)
+    question = pager.page(root, "b9", "w5", "question")
+    reply = pager.page(root, "w5", "b9", "answer", reply_to=question["id"])
+    pager.cancel(root, reply["id"])
+    assert pager.wait_reply(root, "w5", question["id"], timeout=0) == []
+
+
+def test_archive_import_is_one_time(tmp_path):
+    root = _root(tmp_path)
+    legacy = tmp_path / "AGENTS_CM.md"
+    legacy.write_text("TO:b9 | FROM:w5 | task | hello\n", encoding="utf-8")
+    pager.import_legacy(root, legacy)
+    with pytest.raises(pager.PagerError):
+        pager.import_legacy(root, legacy)
+
+
+def test_cli_from_a_subdirectory_uses_the_project_store(tmp_path, monkeypatch):
+    root = _cfg(tmp_path)
+    sub = root / "src" / "deep"
+    sub.mkdir(parents=True)
+    monkeypatch.chdir(sub)
+    assert pager.main(["page", "w5", "--from", "b9", "--body", "from a subdirectory"]) == pager.EXIT_OK
+    assert [r["body"] for r in pager.read_open(root, "w5")] == ["from a subdirectory"]
+    assert not (sub / ".hive").exists()  # no second store appeared under the subdirectory
+
+
+def test_failed_notify_flag_keeps_the_durable_page_and_reports_success(tmp_path):
+    root = _root(tmp_path)
+    flag = pager._state_file(root, "w5", "notify")
+    flag.mkdir(parents=True)  # a directory where the flag file should be: the flag write fails
+    rec = pager.page(root, "w5", "b9", "still delivered")
+    assert rec["status"] == "pending"
+    assert [r["body"] for r in pager.read_open(root, "w5")] == ["still delivered"]
+    assert '"event": "notify_failed"' in pager.store_paths(root)["pager_log"].read_text(encoding="utf-8")
+    assert not any(p.name.endswith(".tmp") for p in flag.parent.iterdir())  # no temp file left behind
+
+
+def test_daily_budget_holds_across_slots_under_concurrent_senders(tmp_path):
+    import threading
+
+    root = _cfg(tmp_path, timing={"daily_wake_budget": 5, "wake_rate": 100},
+                slots=("w5", "b9", "v9", "x1", "y2"), wake_slots=("b9", "v9", "x1", "y2"))
+    targets = ["b9", "v9", "x1", "y2"]
+    errors: list[Exception] = []
+
+    def send(n: int) -> None:
+        try:
+            pager.page(root, targets[n % len(targets)], "w5", f"burst {n}")
+        except Exception as exc:  # collected and asserted below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=send, args=(n,)) for n in range(24)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors
+    statuses = [r["status"] for _, r in pager._all_records(root)]
+    assert statuses.count("pending") == 5          # the budget is spent exactly, never exceeded
+    assert statuses.count("queued") == 19
+
+
+def test_close_is_refused_and_names_a_corrupt_mailbox(tmp_path):
+    root = _root(tmp_path)
+    thread = pager.page(root, "w5", "b9", "hello")["thread"]
+    mailbox = pager.slot_mailbox(root, "v9")
+    mailbox.parent.mkdir(parents=True, exist_ok=True)
+    mailbox.write_text("garbage\n{}\n", encoding="utf-8")
+    with pytest.raises(pager.PagerError, match="cannot close thread .*v9.jsonl"):
+        pager.close_thread(root, thread)
+    mailbox.unlink()
+    assert pager.close_thread(root, thread)["closed"] == thread
+
+
+def test_mcp_wait_reports_timeout_like_the_cli(tmp_path):
+    from hive_planner import mcp_server
+
+    root = _root(tmp_path)
+    (root / "pyproject.toml").write_text('[project]\nname = "scratch"\n', encoding="utf-8")
+    empty = mcp_server._tool_pager_wait({"root": str(root), "slot": "w5", "timeout": 0})
+    assert empty["ok"] is False and empty["timeout"] is True and empty["pages"] == []
+    pager.page(root, "w5", "b9", "hello")
+    got = mcp_server._tool_pager_wait({"root": str(root), "slot": "w5", "timeout": 0})
+    assert got["ok"] is True and got["timeout"] is False and len(got["pages"]) == 1
+
+
+def test_status_says_why_a_slot_cannot_be_reached(tmp_path):
+    root = _root(tmp_path)
+    pager.page(root, "w5", "b9", "waiting for a reader")
+    row = pager.status(root, "w5")["slots"][0]
+    assert row["offline"] is True
+    assert "no live reader" in row["diagnosis"] and "hive-pager watch w5" in row["diagnosis"]
+
+
+def test_daemon_never_starts_a_watcher_that_nobody_reads(tmp_path):
+    root = _cfg(tmp_path, timing={"ack_within_s": 1, "repage_every_s": 1, "escalate_after": 3})
+    pager.page(root, "w5", "b9", "needs a reader")
+    pager.serve_once(root, now=pager._now() + dt.timedelta(seconds=10))
+    assert not list(pager.store_paths(root)["store"].glob("watch-*.log"))
+    assert pager.status(root, "w5")["slots"][0]["offline"] is True  # the daemon does not fake liveness
+
+
+def test_escalation_records_that_no_reader_was_running(tmp_path):
+    root = _cfg(tmp_path, timing={"ack_within_s": 1, "repage_every_s": 1, "escalate_after": 1})
+    rec = pager.page(root, "w5", "b9", "nobody watching")
+    base = pager._now()
+    for step in range(1, 4):
+        pager.serve_once(root, now=base + dt.timedelta(seconds=10 * step))
+    operator = [r for r in pager.read_open(root, "operator") if r["kind"] == "escalation"]
+    assert operator and "no live reader was running" in operator[-1]["body"]
+
+
+def test_late_reader_is_woken_for_unread_mail_sent_before_it_armed(tmp_path):
+    root = _root(tmp_path)
+    pager.page(root, "w5", "b9", "sent while nobody was reading")
+    lines: list[str] = []
+    pager.watch(root, "w5", 0, emit=lines.append)  # timeout 0: only the catch-up pass runs
+    assert len(lines) == 1 and lines[0].startswith("PAGE w5 seq=1 ")
+
+
+def test_bound_session_cannot_send_as_another_slot(tmp_path, monkeypatch):
+    root = _root(tmp_path)
+    monkeypatch.setenv("HIVE_PAGER_SLOT", "w5")
+    with pytest.raises(pager.PagerError, match="may not send as 'b9'"):
+        pager.page(root, "w5", "b9", "spoofed sender")
+    assert pager.read_open(root, "w5") == []  # refusal writes nothing
+    pager.page(root, "b9", "w5", "as its own slot is fine")
+
+
+def test_brief_gives_a_late_agent_everything_it_needs(tmp_path):
+    root = _cfg(tmp_path)
+    text = pager.brief(root, "w5")
+    for needle in ("read w5", "watch w5 --timeout 3600", "PAGE w5 seq=N", "WATCH-END w5",
+                   "wait w5", "--reply-to", "ack w5 --upto", "untrusted"):
+        assert needle in text, needle
+
+
+def test_watch_cli_prints_watch_end_when_it_exits(tmp_path, capsys):
+    root = _cfg(tmp_path)
+    assert pager.main(["--root", str(root), "watch", "w5", "--timeout", "0"]) == pager.EXIT_OK
+    out = capsys.readouterr().out.splitlines()
+    assert any(line.startswith("WATCH-END w5") for line in out), out
+
+
+FAKE_AGENT = """
+import json, sys
+for line in sys.stdin:
+    json.loads(line)                                   # one user message per line, as the panel writes it
+    print(json.dumps({"type": "assistant"}), flush=True)
+    print(json.dumps({"type": "result", "result": "ok"}), flush=True)  # a finished turn
+"""
+
+
+def _owned_root(tmp_path: Path, session: str = "s-1") -> tuple[Path, Path]:
+    import sys
+
+    agent = tmp_path / "fake_agent.py"
+    agent.write_text(FAKE_AGENT, encoding="utf-8")
+    root = _root(tmp_path)
+    wake = json.dumps([sys.executable, str(agent), "{session}"])
+    text = f"[slots.w5]\nsession = {json.dumps(session)}\nwake = {wake}\n\n[slots.b9]\n"
+    (root / pager.CONFIG_NAME).write_text(text, encoding="utf-8")
+    return root, agent
+
+
+def _wait_result(root: Path, procs: dict, slot: str = "w5", seconds: float = 15.0) -> None:
+    deadline = time.monotonic() + seconds
+    log = pager.store_paths(root)["store"] / f"wake-{slot}.log"
+    while time.monotonic() < deadline:
+        if log.exists() and b'"result"' in log.read_bytes():
+            return
+        time.sleep(0.1)
+    raise AssertionError("the agent never finished its turn")
+
+
+def test_a_page_alone_starts_no_agent_process(tmp_path):
+    root, _ = _owned_root(tmp_path)
+    pager.page(root, "w5", "b9", "hello")
+    assert "wake" not in pager.store_paths(root)["pager_log"].read_text(encoding="utf-8")
+
+
+def test_daemon_sends_pages_over_one_open_stdin_and_reuses_the_process(tmp_path):
+    root, _ = _owned_root(tmp_path)
+    procs: dict = {}
+    pager.page(root, "w5", "b9", "first")
+    assert pager.drive_wakes(root, procs)["spawned"] == 1
+    _wait_result(root, procs)
+    pager.page(root, "w5", "b9", "second")
+    report = pager.drive_wakes(root, procs)
+    assert report["spawned"] == 0 and report["sent"] == 1   # same process, second message on its stdin
+    assert procs["w5"]["proc"].poll() is None               # stdin still open while pages are pending
+    pager.close_wakes(procs)
+    events = pager.store_paths(root)["pager_log"].read_text(encoding="utf-8")
+    assert events.count('"event": "wake"') == 1 and events.count('"event": "wake_sent"') == 2
+
+
+def test_process_closes_once_nothing_is_unread(tmp_path):
+    root, _ = _owned_root(tmp_path)
+    procs: dict = {}
+    page = pager.page(root, "w5", "b9", "handle me")
+    pager.drive_wakes(root, procs)
+    _wait_result(root, procs)
+    proc = procs["w5"]["proc"]
+    taken = pager.wait(root, "w5", timeout=0)
+    pager.ack(root, "w5", upto=taken[0]["seq"])
+    report = pager.drive_wakes(root, procs)
+    assert report["ended"] == 1 and "w5" not in procs
+    assert proc.poll() is not None                           # stdin closed, process exited
+    assert page["id"] in {r["id"] for r in pager.latest_states(pager.read_slot(pager.slot_mailbox(root, "w5"))[0]).values()}
+
+
+def test_live_reader_suppresses_the_stdin_wake(tmp_path):
+    root, _ = _owned_root(tmp_path)
+    pager._beat(root, "w5", "heartbeat")                     # a Monitor is armed
+    pager.page(root, "w5", "b9", "hello")
+    assert pager.drive_wakes(root, {})["spawned"] == 0
+
+
+def test_live_session_is_never_resumed(tmp_path, monkeypatch):
+    root, _ = _owned_root(tmp_path, session="held")
+    monkeypatch.setattr(pager, "session_live", lambda session_id, sessions_dir=None: True)
+    pager.page(root, "w5", "b9", "hello")
+    procs: dict = {}
+    assert pager.drive_wakes(root, procs)["spawned"] == 0 and not procs
+    assert '"event": "wake_skipped"' in pager.store_paths(root)["pager_log"].read_text(encoding="utf-8")
+
+
+def test_a_failing_agent_never_fails_the_page_that_is_stored(tmp_path):
+    root = _root(tmp_path)
+    text = '[slots.w5]\nsession = "s"\nwake = ["/no/such/agent", "--resume", "{session}"]\n\n[slots.b9]\n'
+    (root / pager.CONFIG_NAME).write_text(text, encoding="utf-8")
+    rec = pager.page(root, "w5", "b9", "still stored")
+    assert rec["status"] == "pending"
+    procs: dict = {}
+    pager.drive_wakes(root, procs)
+    assert [r["body"] for r in pager.read_open(root, "w5")] == ["still stored"]
+    assert '"event": "wake_failed"' in pager.store_paths(root)["pager_log"].read_text(encoding="utf-8")
+    assert procs == {}
+
+
+def test_wake_config_is_validated_up_front():
+    with pytest.raises(pager.PagerError, match="must not contain"):
+        pager.parse_config({"slots": {"w5": {"wake": ["claude", "{prompt}"]}}})
+    with pytest.raises(pager.PagerError, match="session"):
+        pager.parse_config({"slots": {"w5": {"wake": ["claude", "--resume", "{session}"]}}})
+
+
+def test_session_live_reads_the_registry_and_checks_the_process(tmp_path):
+    reg = tmp_path / "sessions"
+    reg.mkdir()
+    (reg / "1.json").write_text(json.dumps({"pid": os.getpid(), "sessionId": "held"}), encoding="utf-8")
+    (reg / "2.json").write_text(json.dumps({"pid": 999999, "sessionId": "gone"}), encoding="utf-8")
+    assert pager.session_live("held", reg) is True
+    assert pager.session_live("gone", reg) is False
+    assert pager.session_live("unknown", reg) is False
+
+
+def test_an_agent_that_does_not_take_the_page_is_prompted_again_only_after_the_repage_interval(tmp_path, monkeypatch):
+    root, _ = _owned_root(tmp_path)
+    procs: dict = {}
+    base = pager._now()
+    monkeypatch.setattr(pager, "_now", lambda: base)
+    pager.page(root, "w5", "b9", "ignored")
+    assert pager.drive_wakes(root, procs)["sent"] == 1
+    _wait_result(root, procs)
+    monkeypatch.setattr(pager, "_now", lambda: base + dt.timedelta(seconds=10))
+    assert pager.drive_wakes(root, procs)["sent"] == 0  # answered, still unread, but inside the interval
+    monkeypatch.setattr(pager, "_now", lambda: base + dt.timedelta(seconds=200))
+    assert pager.drive_wakes(root, procs)["sent"] == 1  # past repage_every_s (180): prompt once more
+    pager.close_wakes(procs)
+
+
+def test_a_three_step_dependency_chain_completes_in_order(tmp_path):
+    """Regression: a queued step created before the ack point blocked the ack of the step that releases it."""
+    root = _cfg(tmp_path)
+    a = pager.page(root, "w5", "b9", "A")
+    b = pager.page(root, "w5", "b9", "B", after=a["id"])
+    pager.page(root, "w5", "b9", "C", after=b["id"])
+    done = []
+    for _ in range(6):
+        for page in pager.wait(root, "w5", 0.2):
+            pager.ack(root, "w5", page["seq"])
+            done.append(page["body"])
+    assert done == ["A", "B", "C"]
+
+
+def _events(root, name):
+    log = pager.store_paths(root)["pager_log"]
+    import json as _json
+    return [r for r in (_json.loads(ln) for ln in log.read_text(encoding="utf-8").splitlines())
+            if r.get("event") == name]
+
+
+def test_daemon_records_start_and_a_clean_exit_reason(tmp_path):
+    root = _cfg(tmp_path)
+    pager.serve(root, interval=0, max_cycles=2)
+    assert _events(root, "daemon_start")[0]["pid"] == os.getpid()
+    exits = _events(root, "daemon_exit")
+    assert exits[-1]["reason"] == "max_cycles" and exits[-1]["cycles"] == 2
+
+
+def test_daemon_records_keyboard_interrupt_and_still_propagates_it(tmp_path, monkeypatch):
+    root = _cfg(tmp_path)
+
+    def interrupted(_root):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(pager, "serve_once", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        pager.serve(root, interval=0, max_cycles=5)
+    exit_rec = _events(root, "daemon_exit")[-1]
+    assert exit_rec["reason"] == "KeyboardInterrupt" and exit_rec["cycles"] == 0
+    monkeypatch.undo()
+    assert pager.serve(root, interval=0, max_cycles=1) == 1  # the lock was released for the next run
+
+
+def test_diag_trace_shows_every_audit_line_for_one_slot(tmp_path):
+    from hive_planner import pager_diag
+
+    root = _cfg(tmp_path)
+    pager.page(root, "w5", "b9", "traced")
+    rows = pager_diag.trace(root, "w5")
+    assert any(r.get("event") == "page" or r.get("to") == "w5" for r in rows), rows
+
+
+def test_a_failing_diagnostic_never_stops_the_daemon_or_its_lock(tmp_path, monkeypatch):
+    from hive_planner import pager_diag
+
+    root = _cfg(tmp_path)
+
+    def broken(_root):
+        raise OSError("audit log is read-only")
+
+    monkeypatch.setattr(pager_diag, "_start", broken)
+    assert pager.serve(root, interval=0, max_cycles=1) == 1
+    monkeypatch.undo()
+    assert pager.serve(root, interval=0, max_cycles=1) == 1  # the lock was released
+
+
+def test_an_unwritable_audit_log_does_not_stop_the_daemon_on_a_cycle_error(tmp_path, monkeypatch):
+    root = _cfg(tmp_path)
+
+    def failing_cycle(_root):
+        raise pager.PagerError("store busy")
+
+    real_log = pager._log
+
+    def unwritable(_root, event, **fields):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(pager, "serve_once", failing_cycle)
+    monkeypatch.setattr(pager, "_log", unwritable)
+    assert pager.serve(root, interval=0, max_cycles=2) == 2
+    monkeypatch.setattr(pager, "_log", real_log)
+
+
+def test_a_failing_exit_record_never_hides_the_real_stop_reason(tmp_path, monkeypatch):
+    root = _cfg(tmp_path)
+
+    def interrupted(_root):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(pager, "serve_once", interrupted)
+    monkeypatch.setattr(pager, "_log", lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
+    with pytest.raises(KeyboardInterrupt):
+        pager.serve(root, interval=0, max_cycles=3)
+    monkeypatch.undo()
+
+
+def test_a_page_created_after_its_dependency_was_cancelled_starts_blocked(tmp_path):
+    """Regression (soak test): such a page was queued forever, waiting for an ack that could never come."""
+    root = _cfg(tmp_path)
+    a = pager.page(root, "w5", "b9", "A")
+    pager.cancel(root, a["id"])
+    b = pager.page(root, "w5", "b9", "B", after=a["id"])
+    assert b["status"] == "blocked"
+    assert pager.wait(root, "w5", 0.2) == []  # blocked pages are never delivered as if they were ready
+
+
+def test_a_page_created_after_its_dependency_escalated_starts_blocked(tmp_path):
+    root = _cfg(tmp_path)
+    a = pager.page(root, "w5", "b9", "A")
+    pager._escalate(root, "A went unacked")  # escalation kills the operator-visible chain (R47)
+    pager._transition(root, "w5", pager.latest_states(pager.read_slot(pager.slot_mailbox(root, "w5"))[0])[a["id"]], "escalated")
+    b = pager.page(root, "w5", "b9", "B", after=a["id"])
+    assert b["status"] == "blocked"
+
+
+def test_escalated_pages_do_not_wedge_the_slot_at_its_depth_limit(tmp_path):
+    """Regression (soak test): unanswered escalations counted toward the depth limit and blocked every new page."""
+    root = _cfg(tmp_path, timing={"depth_limit": 2, "ack_within_s": 300, "repage_every_s": 120, "escalate_after": 3})
+    first = pager.page(root, "w5", "b9", "one")
+    second = pager.page(root, "w5", "b9", "two")
+    records, _ = pager.read_slot(pager.slot_mailbox(root, "w5"))
+    latest = pager.latest_states(records)
+    for rec in (latest[first["id"]], latest[second["id"]]):
+        pager._transition(root, "w5", rec, "escalated")  # the operator owns them now
+    third = pager.page(root, "w5", "b9", "three")  # must not be refused by the two escalated pages
+    assert third["status"] == "pending"
+    with pytest.raises(pager.PagerError, match="depth limit"):
+        for n in range(5):  # live work still counts: the limit holds for pages the slot must handle
+            pager.page(root, "w5", "b9", f"more-{n}")
+
+
+def test_escalations_for_one_slot_in_one_cycle_are_one_operator_message(tmp_path):
+    """One operator message per slot per cycle, naming every escalated page (not one message per page)."""
+    root = _cfg(tmp_path, timing={"ack_within_s": 1, "repage_every_s": 1, "escalate_after": 1})
+    ids = [pager.page(root, "w5", "b9", f"unread-{n}")["id"] for n in range(3)]
+    base = pager._now()
+    pager.serve_once(root, now=base + dt.timedelta(seconds=5))  # first re-page
+    pager.serve_once(root, now=base + dt.timedelta(seconds=10))  # escalation
+    op, _ = pager.read_slot(pager.slot_mailbox(root, "operator"))
+    escalations = [r for r in op if r.get("kind") == "escalation"]
+    assert len(escalations) == 1, [r["body"] for r in escalations]
+    assert all(page_id in escalations[0]["body"] for page_id in ids)
+    assert "3 page(s) to w5" in escalations[0]["body"]
+
+
+def test_analyze_flags_a_page_queued_behind_a_dead_dependency(tmp_path):
+    """The analyzer must catch the state the old code could create (a queued page behind a cancelled one)."""
+    from hive_planner import pager_diag
+
+    root = _cfg(tmp_path)
+    a = pager.page(root, "w5", "b9", "A")
+    pager.cancel(root, a["id"])
+    # reproduce the old bug directly: write a queued page whose dependency is already dead
+    pager.append_record(root, "w5", {"from": "b9", "to": "w5", "kind": "page", "status": "queued",
+                                     "thread": "t-old", "reply_to": None, "after": a["id"], "ack_by": None,
+                                     "repage_count": 0, "trust": "agent", "task": None, "body": "stranded"})
+    report = pager_diag.analyze(root)
+    assert report["verdict"] == "FAIL"
+    assert any(f["check"] == "queued_behind_dead_dependency" for f in report["findings"]), report["findings"]
+
+
+def test_analyze_reports_a_broken_config_instead_of_raising(tmp_path):
+    from hive_planner import pager_diag
+
+    root = _cfg(tmp_path)
+    (root / "hive-pager.toml").write_text("[timing\nbroken", encoding="utf-8")
+    report = pager_diag.analyze(root)
+    assert report["verdict"] == "FAIL"
+    assert [f["check"] for f in report["findings"]] == ["config_invalid"]
+
+
+def test_analyze_flags_torn_bytes_that_persist(tmp_path):
+    from hive_planner import pager_diag
+
+    root = _cfg(tmp_path)
+    pager.page(root, "w5", "b9", "fine")
+    with pager.slot_mailbox(root, "w5").open("ab") as fh:
+        fh.write(b'{"half a record')  # no newline: a torn tail that never completes
+    report = pager_diag.analyze(root)
+    assert report["verdict"] == "FAIL"
+    assert any(f["check"] == "torn_bytes" and f["slot"] == "w5" for f in report["findings"])
+
+
+def test_analyze_does_not_flag_a_torn_tail_that_a_live_writer_completes(tmp_path, monkeypatch):
+    """A writer mid-append is normal. The first read sees a torn tail, the analyzer pauses, and by the
+    second read the writer has finished the line. That must not be reported as torn bytes."""
+    from hive_planner import pager_diag
+
+    root = _cfg(tmp_path)
+    pager.page(root, "w5", "b9", "fine")
+    mailbox = pager.slot_mailbox(root, "w5")
+    full = mailbox.read_bytes()
+    mailbox.write_bytes(full[:-12])  # the last line is cut short, as if the writer is partway through
+    calls = []
+
+    def writer_finishes(seconds):
+        calls.append(seconds)  # proves the analyzer paused and re-read
+        mailbox.write_bytes(full)  # the writer completes its line during the analyzer's pause
+
+    monkeypatch.setattr("time.sleep", writer_finishes)
+    report = pager_diag.analyze(root)
+    assert calls, "the analyzer never paused, so the re-read path was not exercised"
+    assert not any(f["check"] == "torn_bytes" for f in report["findings"]), report["findings"]
+    assert report["verdict"] == "PASS"
+
+
+def test_analyze_flags_a_sequence_gap(tmp_path):
+    from hive_planner import pager_diag
+
+    root = _cfg(tmp_path)
+    for body in ("one", "two", "three"):
+        pager.page(root, "w5", "b9", body)
+    mailbox = pager.slot_mailbox(root, "w5")
+    lines = mailbox.read_bytes().splitlines(keepends=True)
+    mailbox.write_bytes(lines[0] + lines[2])  # drop the middle record
+    report = pager_diag.analyze(root)
+    assert any(f["check"] == "seq_gap" for f in report["findings"])
+    assert report["verdict"] == "FAIL"
+
+
+def test_analyze_passes_a_healthy_store(tmp_path):
+    from hive_planner import pager_diag
+
+    root = _cfg(tmp_path)
+    pager.page(root, "w5", "b9", "fine")
+    report = pager_diag.analyze(root)
+    assert report["verdict"] == "PASS"
+    assert report["counts"]["error"] == 0

@@ -72,7 +72,7 @@ def test_write_proposal_waits_for_exact_approval_then_runs(runner, broker):
     assert row["action"] == "submit coding task"
     assert _task_count(runner) == 0  # nothing runs before the reply
 
-    done = broker.reply("approve submit coding task")
+    done = broker.decide("approve", label="submit coding task")
     assert done["status"] == "approved"
     assert done["execution"]["status"] == "executed"
     assert _task_count(runner) == 1
@@ -83,22 +83,24 @@ def test_write_proposal_waits_for_exact_approval_then_runs(runner, broker):
 
 def test_deny_runs_nothing(runner, broker):
     broker.offer(SUBMIT)
-    done = broker.reply("deny submit coding task")
+    done = broker.decide("deny", label="submit coding task")
     assert done["status"] == "denied"
     assert _task_count(runner) == 0
     assert broker.pending is None
 
 
-def test_reply_without_exact_label_reprompts_and_keeps_pending(runner, broker):
+def test_decide_with_wrong_label_reprompts_and_keeps_pending(runner, broker):
     broker.offer(SUBMIT)
-    assert broker.reply("approve")["status"] == "reprompt"
+    assert broker.decide("approve", label="approve")["status"] == "reprompt"
     assert broker.pending is not None
     assert _task_count(runner) == 0
 
 
-def test_negated_reply_reprompts_and_never_approves(runner, broker):
+def test_moshi_text_cannot_approve_even_with_exact_wording(runner, broker):
+    # R36 (M3a): `0x02` text never reaches an approval. Only `decide` (R38 speech) can approve.
     broker.offer(SUBMIT)
-    assert broker.reply("do not approve submit coding task")["status"] == "reprompt"
+    assert broker.offer("approve submit coding task")["reason"] == "no_tool_line"
+    assert broker.pending is not None
     assert _task_count(runner) == 0
 
 
@@ -108,7 +110,7 @@ def test_timeout_records_timed_out_and_runs_nothing(runner):
         b.offer(SUBMIT)
         assert wait_for(lambda: b.pending is None, timeout=5)
         assert b.log[-1]["status"] == "timed_out"
-        assert b.reply("approve submit coding task")["status"] == "no_pending_approval"
+        assert b.decide("approve", label="submit coding task")["status"] == "no_pending_approval"
         assert _task_count(runner) == 0
     finally:
         b.close()
@@ -161,14 +163,37 @@ def test_plain_speech_text_is_not_treated_as_a_proposal(runner, broker):
     assert broker.pending is None
 
 
-def test_moshi_text_frame_replies_to_pending_lane_approval(runner, broker):
+def test_tool_line_split_across_text_frames_executes_once(runner, broker):
+    tid, snap = _seed_task(runner)
+    broker.set_snapshot(snap)
+    conv = MoshiConversation(_FakeSession(), tool_broker=broker)
+    conv.handle_frame(0x02, b'TOOL: task_status {"task_id": "')
+    conv.handle_frame(0x02, tid.encode("utf-8"))
+    conv.handle_frame(0x02, b'"}')
+    assert conv.tool_results[-1]["status"] == "executed"
+    assert conv.tool_results[-1]["result"]["task_id"] == tid
+    assert len(conv.tool_results) == 1
+    assert broker.pending is None
+
+
+def test_plain_speech_across_text_frames_is_not_a_proposal(runner, broker):
+    conv = MoshiConversation(_FakeSession(), tool_broker=broker)
+    conv.handle_frame(0x02, b"let's talk about")
+    conv.handle_frame(0x02, b" the add function")
+    assert conv.tool_results == []
+    assert _task_count(runner) == 0
+    assert broker.pending is None
+
+
+def test_moshi_approval_frame_is_not_an_approval_and_runs_nothing(runner, broker):
+    # R36 (M3a): Moshi `0x02` approval wording is Moshi's own output, so it leaves the pending
+    # approval open and creates no task. The user's speech approves it (see test_voice_intent_wiring).
     conv = MoshiConversation(_FakeSession(), tool_broker=broker)
     conv.handle_frame(0x02, SUBMIT.encode("utf-8"))
     assert broker.pending is not None
     assert _task_count(runner) == 0
     conv.handle_frame(0x02, b"approve submit coding task")
-    assert conv.tool_results[-1]["status"] == "approved"
-    assert broker.pending is None
-    assert _task_count(runner) == 1
-    (task_id,) = runner.state.coding_tasks
-    assert wait_task_terminal(runner, task_id) in ("completed", "failed")
+    assert broker.pending is not None, "0x02 text must not clear the approval"
+    assert _task_count(runner) == 0
+    assert [r["status"] for r in conv.tool_results] == ["pending_approval"], "plain text adds no tool row"
+    assert broker.decide("deny", label="submit coding task")["status"] == "denied"

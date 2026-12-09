@@ -21,6 +21,7 @@ from hive_planner.agents_memory import (
     _read_text,
 )
 from hive_planner.config import RepoPaths
+from hive_planner.text_files import read_text as _plugin_manifest_text
 
 LEGACY_WORKSPACE_FACTS = "Learned Workspace Facts"
 CL_MIGRATION_REL = ".hive/cl-migration.json"
@@ -54,19 +55,6 @@ class ClMigrationReport:
             "actions": self.actions,
             "warnings": self.warnings,
         }
-
-
-def _plugin_manifest_text(plugin_json: Path) -> str:
-    raw = plugin_json.read_bytes()
-    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return raw.decode("utf-16")
-    text = raw.decode("utf-8-sig")
-    if b"\x00" not in raw:
-        return text
-    try:
-        return raw.decode("utf-16-le")
-    except UnicodeDecodeError:
-        return text
 
 
 def _plugin_name(plugin_root: Path) -> str | None:
@@ -212,10 +200,10 @@ def migrate_marketplace_cl(
     """Transfer marketplace CL memory into Hive format and optionally remove marketplace plugin."""
     root = paths.root.resolve()
     report = ClMigrationReport(ok=True, dry_run=dry_run)
-    from hive_planner.cl_runtime import requires_cursor_plugin, resolve_cl_runtime
+    from hive_planner.cl_runtime import requires_ide_plugin, resolve_cl_runtime
 
     runtime = resolve_cl_runtime(root)
-    cursor_runtime = requires_cursor_plugin(runtime)
+    cursor_runtime = requires_ide_plugin(runtime)
 
     if cursor_runtime and not hive_cl_installed(root):
         report.ok = False
@@ -271,16 +259,16 @@ def migrate_marketplace_cl(
             elif cursor_runtime:
                 report.warnings.append(
                     f"Marketplace plugin still present at {MARKETPLACE_CL_REL}/ — "
-                    "disable in Cursor or re-run with --remove-marketplace-plugin."
+                    "disable in your IDE or re-run with --remove-marketplace-plugin."
                 )
             else:
                 report.warnings.append(
-                    f"Cursor plugin tree still present at {MARKETPLACE_CL_REL}/ — "
+                    f"IDE plugin tree still present at {MARKETPLACE_CL_REL}/ — "
                     "re-run with --remove-marketplace-plugin or remove manually."
                 )
         elif not cursor_runtime:
             report.warnings.append(
-                f"Cursor plugin tree at {MARKETPLACE_CL_REL}/ detected but cl_runtime is {runtime!r} — "
+                f"IDE plugin tree at {MARKETPLACE_CL_REL}/ detected but cl_runtime is {runtime!r} — "
                 "remove manually or re-run with --remove-marketplace-plugin."
             )
         else:
@@ -323,11 +311,11 @@ def ci_cl_install_step(project_root: Path) -> tuple[bool, str]:
     if integrations.agent_handoff_mode != AGENT_HANDOFF_UNIFIED:
         return True, "skipped (not unified handoff)"
 
-    from hive_planner.cl_runtime import requires_cursor_plugin, resolve_cl_runtime
+    from hive_planner.cl_runtime import requires_ide_plugin, resolve_cl_runtime
 
     runtime = resolve_cl_runtime(project_root)
     findings = {item.code: item for item in scan_legacy_deployment(project_root).findings}
-    if not requires_cursor_plugin(runtime):
+    if not requires_ide_plugin(runtime):
         from hive_planner.cl_runtime import HEADLESS_CL_WORKFLOW_REL
 
         if not (project_root.resolve() / HEADLESS_CL_WORKFLOW_REL).is_file():
@@ -345,7 +333,7 @@ def ci_cl_install_step(project_root: Path) -> tuple[bool, str]:
                 False,
                 f"Marketplace Continual Learning plugin present on headless runtime ({runtime!r}) — run: {cmd}",
             )
-        return True, f"continual learning runtime={runtime} (headless — no Cursor plugin required)"
+        return True, f"continual learning runtime={runtime} (headless — no IDE plugin required)"
     if "dual_cl_install" in findings:
         return False, findings["dual_cl_install"].detail + " — run: py -3.11 -m hive_planner cl-migrate --remove-marketplace-plugin"
     if "marketplace_cl_only" in findings:

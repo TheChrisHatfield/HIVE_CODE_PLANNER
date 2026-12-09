@@ -70,7 +70,7 @@ def test_pipecat_adapter_keeps_cancel_on_interruption_false(monkeypatch):
             PipecatVoiceAdapter().speak("hi")
     else:
         assert policy is False
-        spoken = PipecatVoiceAdapter().speak("hi")
+        spoken = PipecatVoiceAdapter().speak("hi", evidence=True)
         assert spoken["cancel_on_interruption"] is False
         assert spoken["audio"] is True
 
@@ -98,13 +98,51 @@ def test_pipecat_payload_claims_playback_only_when_audio_started(monkeypatch):
 
     monkeypatch.setattr(tts, "play_pcm16", _no_device)
     with pytest.raises(VoiceBotError, match="tts_playback_failed"):
-        PipecatVoiceAdapter().speak("hi")
+        PipecatVoiceAdapter().speak("hi", evidence=True)
 
     played = []
     monkeypatch.setattr(tts, "play_pcm16", lambda pcm, rate: played.append((len(pcm), rate)))
-    spoken = PipecatVoiceAdapter().speak("hi")
+    spoken = PipecatVoiceAdapter().speak("hi", evidence=True)
     assert spoken["played"] is True and spoken["audio"] is True
     assert played == [(200, 22050)]
+
+
+def test_pipecat_speak_refuses_canned_text_without_evidence(monkeypatch):
+    # D19 / R14 / R32: canned status lines are not evidence. They must never reach Pipecat TTS.
+    import hive_planner.voice_bot as vb
+    import hive_planner.voice_tts as tts
+
+    monkeypatch.setattr(vb, "_module_installed", lambda name: True)
+    synth_calls: list[str] = []
+
+    def _synth(text):
+        synth_calls.append(text)
+        raise VoiceBotError("tts_failed")
+
+    monkeypatch.setattr(tts, "synthesize_via_pipecat", _synth)
+    for canned in ("Still working.", "Task accepted, running.", "Question: rm -rf build", "Approval needed to write x."):
+        spoken = PipecatVoiceAdapter().speak(canned)
+        assert spoken["audio"] is False and spoken["played"] is False
+        assert spoken["text"] == canned
+    assert synth_calls == []
+
+
+def test_pipecat_speak_with_evidence_synthesizes_and_plays(monkeypatch):
+    import hive_planner.voice_bot as vb
+    import hive_planner.voice_tts as tts
+
+    monkeypatch.setattr(vb, "_module_installed", lambda name: True)
+    synth_calls: list[str] = []
+
+    def _synth(text):
+        synth_calls.append(text)
+        return (b"\x00\x01" * 100, 22050)
+
+    monkeypatch.setattr(tts, "synthesize_via_pipecat", _synth)
+    monkeypatch.setattr(tts, "play_pcm16", lambda pcm, rate: None)
+    spoken = PipecatVoiceAdapter().speak("Tests passed. Created hello.py.", evidence=True)
+    assert synth_calls == ["Tests passed. Created hello.py."]
+    assert spoken["audio"] is True and spoken["played"] is True
 
 
 def test_interrupt_during_synth_does_not_start_playback(monkeypatch):
@@ -158,7 +196,7 @@ def test_runtime_speech_does_not_depend_on_pipecat(tmp_path: Path, monkeypatch):
     # T034 wiring: a real runner turn still records no-audio speech when Pipecat would fail.
     from voice_turn_support import make_repo, make_runner, wait_task_terminal
 
-    def _boom(self, text):
+    def _boom(self, text, *, evidence=False):
         raise VoiceBotError("pipecat_unavailable")
 
     monkeypatch.setattr(PipecatVoiceAdapter, "speak", _boom)
@@ -215,10 +253,10 @@ def test_runner_speech_event_uses_audio_enabled_adapter(tmp_path: Path, monkeypa
     import hive_planner.voice_bot as vb
     from voice_turn_support import make_repo, make_runner, wait_task_terminal
 
-    calls: list[str] = []
+    calls: list[tuple[str, bool]] = []
 
-    def _record(self, text):
-        calls.append(text)
+    def _record(self, text, *, evidence=False):
+        calls.append((text, evidence))
         return {"played": False, "audio": False, "text": text, "path": "pipecat"}
 
     monkeypatch.setattr(vb, "_module_installed", lambda name: True)
@@ -241,6 +279,10 @@ def test_runner_speech_event_uses_audio_enabled_adapter(tmp_path: Path, monkeypa
     on = _run(True, "on")
     assert on and all(p.get("audio") is False and p.get("path") == "pipecat" for p in on)
     assert calls
+    # D19 wiring: the canned acceptance line is not evidence; the outcome summary is.
+    accepted = [ev for text, ev in calls if text == "Task accepted, running."]
+    assert accepted and all(ev is False for ev in accepted)
+    assert any(ev is True for _text, ev in calls)
 
     calls.clear()
     off = _run(None, "off")

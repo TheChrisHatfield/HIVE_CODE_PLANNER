@@ -17,8 +17,10 @@ from hive_planner.voice_bot import (
     init_voice_session,
     load_state,
     load_voice_bot_config,
+    load_voice_bot_config_for_speech,
     validate_context_snapshot,
     voice_bot_config_path,
+    voice_bot_config_search_root,
 )
 
 
@@ -146,3 +148,32 @@ def test_pp_t8_speech_child_and_personaplex_keys() -> None:
     with pytest.raises(VoiceBotError, match="personaplex_weights"):
         VoiceBotConfig.from_dict({"personaplex_weights": "C:/w.safetensors"})
     assert PERSONAPLEX_KEYS[0] == "personaplex_weights"
+
+
+def test_speech_config_search_falls_back_to_hive_checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    hive = tmp_path / "HIVE"
+    hive.mkdir()
+    project = tmp_path / "proj"
+    project.mkdir()
+    cfg_dir = hive / ".hive" / "voice-bot"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "speech_child": "personaplex",
+                "personaplex_src": "C:/src",
+                "personaplex_weights": "C:/w.safetensors",
+                "personaplex_mimi": "C:/m.safetensors",
+                "personaplex_tokenizer": "C:/t.model",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("hive_planner.runtime_paths.default_hive_root", lambda: hive)
+    assert voice_bot_config_search_root(project) == hive.resolve()
+    cfg = load_voice_bot_config_for_speech(RepoPaths(root=project))
+    assert cfg.speech_child == "personaplex"
+    empty = tmp_path / "no-hive"
+    empty.mkdir()
+    monkeypatch.setattr("hive_planner.runtime_paths.default_hive_root", lambda: empty)
+    assert load_voice_bot_config_for_speech(RepoPaths(root=project)).speech_child == "moshi_q8"

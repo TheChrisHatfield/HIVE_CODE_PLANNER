@@ -7,7 +7,6 @@ Stdout is always JSON (`{}` or `{"followup_message": ...}`).
 
 from __future__ import annotations
 
-import ctypes
 import json
 import os
 import re
@@ -370,18 +369,36 @@ def _whole_count(raw: object) -> int | None:
 
 _LOCK_STALE_SECONDS = 30
 _RESUME_GRACE_SECONDS = 30
+_STILL_ACTIVE = 259
+_ACCESS_DENIED = 5
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
 
 def _pid_alive(pid: int) -> bool:
+    """True when *pid* names a process that is still running.
+
+    This file is copied into projects that do not have the package, so it keeps its own
+    copy of ``hive_planner.pid_check.pid_alive``. A test holds the two bodies equal.
+    """
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return False
     if os.name == "nt":
-        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-        handle = kernel.OpenProcess(0x1000, False, pid)
-        if handle:
-            kernel.CloseHandle(handle)
-            return True
-        return ctypes.get_last_error() == 5
+        import ctypes
+
+        try:
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            handle = kernel.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if handle:
+                try:
+                    code = ctypes.c_ulong()
+                    if kernel.GetExitCodeProcess(handle, ctypes.byref(code)):
+                        return int(code.value) == _STILL_ACTIVE
+                    return True
+                finally:
+                    kernel.CloseHandle(handle)
+            return ctypes.get_last_error() == _ACCESS_DENIED
+        except Exception:  # noqa: BLE001 - a failed probe means "not provably alive"
+            return False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -389,6 +406,8 @@ def _pid_alive(pid: int) -> bool:
     except PermissionError:
         return True
     except OSError:
+        return False
+    except Exception:  # noqa: BLE001 - CPython can raise SystemError from os.kill; never abort the caller
         return False
     return True
 

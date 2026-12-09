@@ -7,6 +7,7 @@ from pathlib import Path
 
 from hive_planner.config import RepoPaths, validate_feature_id
 from hive_planner.call_graph import build_package_graph, secondary_call_targets
+from hive_planner.text_files import read_text as _read_packet_text
 
 
 class ImpactError(Exception):
@@ -242,24 +243,6 @@ def write_impact_packet(paths: RepoPaths, packet: ImpactPacket) -> Path:
     out_path = out_dir / f"{packet.packet_id}.json"
     out_path.write_text(json.dumps(packet.to_dict(), indent=2), encoding="utf-8")
     return out_path
-
-
-def _read_packet_text(path: Path) -> str:
-    """Read an impact packet saved as UTF-8 (with or without BOM) or UTF-16.
-
-    UTF-16 LE without a byte-order mark is still the packet. Those bytes are
-    valid UTF-8 because the extra bytes are NULs, so ingest used to warn that
-    a readable packet was invalid.
-    """
-    raw = path.read_bytes()
-    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return raw.decode("utf-16")
-    if b"\x00" not in raw:
-        return raw.decode("utf-8-sig")
-    try:
-        return raw.decode("utf-16-le")
-    except UnicodeDecodeError:
-        return raw.decode("utf-8-sig")
 
 
 def load_latest_impact_packet(paths: RepoPaths, feature: str | None = None) -> tuple[ImpactPacket | None, str | None]:

@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from hive_planner.config import RepoPaths
+from hive_planner.fs_links import is_reparse_dir as _is_reparse_dir
 
 
 @dataclass
@@ -103,20 +104,6 @@ def _def_key_for_call(
         return None
 
     return None
-
-
-def _is_reparse_dir(path: Path) -> bool:
-    """True for a symlink or a Windows junction.
-
-    ``Path.rglob`` follows a junction and indexes files that are not in the package.
-    """
-    if path.is_symlink():
-        return True
-    try:
-        attrs = path.lstat().st_file_attributes  # type: ignore[attr-defined]
-    except (AttributeError, OSError):
-        return False
-    return bool(attrs & 0x400)
 
 
 def _python_files(root: Path) -> list[Path]:

@@ -17,6 +17,8 @@ from urllib.parse import unquote, urlparse
 
 from hive_planner.launcher.cursor_submitter import REQUEST_REL, RESULT_REL
 from hive_planner.launcher.service import file_uri_to_path, resolve_linked_project_root
+from hive_planner.text_files import decode_text_strict as _decode_saved_text
+from hive_planner.text_files import read_json_object as _read_json_object
 
 PHRASE_COMMANDS = {
     "bug hunt": ".cursor/commands/bug-hunt.md",
@@ -146,35 +148,6 @@ def _titles_match(typed: str, title: str) -> bool:
     if not left or not right:
         return False
     return left.casefold() == right.casefold()
-
-
-def _decode_saved_text(raw: bytes) -> str:
-    """UTF-8 (with or without BOM) or UTF-16, including LE without a BOM.
-
-    UTF-16 LE without a BOM is valid UTF-8 with a NUL between characters, so
-    a plain UTF-8 read looks like JSON that will not parse.
-    """
-    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return raw.decode("utf-16")
-    if b"\x00" not in raw:
-        return raw.decode("utf-8-sig")
-    text = raw.decode("utf-16-le")
-    if "\x00" in text:
-        raise UnicodeError("file is not UTF-8 or UTF-16 text")
-    return text
-
-
-def _read_json_object(path: Path) -> dict | None:
-    """Read a small JSON object saved as UTF-8 (with or without BOM) or UTF-16."""
-    try:
-        text = _decode_saved_text(path.read_bytes())
-    except (OSError, UnicodeError):
-        return None
-    try:
-        data = json.loads(text)
-    except json.JSONDecodeError:
-        return None
-    return data if isinstance(data, dict) else None
 
 
 def _loop_in_progress(repo: Path, phrase: str) -> bool:

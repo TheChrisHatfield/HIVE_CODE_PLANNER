@@ -78,25 +78,40 @@ def synthesize_wav_sapi(text: str) -> bytes:
 
 
 def wav_to_pcm16_mono(wav_bytes: bytes) -> tuple[bytes, int]:
-    """Decode 16-bit PCM WAV to mono int16 little-endian bytes. Stereo is averaged to mono."""
+    """Decode 16-bit PCM WAV to mono int16 little-endian bytes. Stereo is averaged to mono.
+
+    Every malformed input raises `VoiceBotError("tts_failed")`: bad or truncated header, non-16-bit
+    width, zero channels or rate, a data chunk shorter than the header promises, a data length that
+    is not a whole number of frames, and zero-frame audio. Nothing is silently padded or realigned.
+    """
     try:
         with wave.open(io.BytesIO(wav_bytes), "rb") as reader:
             channels = reader.getnchannels()
             width = reader.getsampwidth()
             rate = reader.getframerate()
-            frames = reader.readframes(reader.getnframes())
+            nframes = reader.getnframes()
+            frames = reader.readframes(nframes)
     except (wave.Error, EOFError) as exc:
         raise VoiceBotError("tts_failed") from exc
-    if width != 2 or channels < 1 or rate <= 0:
+    if width != 2 or channels < 1 or rate <= 0 or nframes <= 0:
+        raise VoiceBotError("tts_failed")
+    frame_bytes = channels * width
+    if len(frames) != nframes * frame_bytes:
+        # Data chunk shorter than the header promises (truncated file or corrupt length field).
         raise VoiceBotError("tts_failed")
     if channels == 1:
         return frames, rate
     import array
 
-    samples = array.array("h", frames)
+    samples = array.array("h")
+    samples.frombytes(frames)
+    if sys.byteorder == "big":  # WAV PCM is little-endian; swap so the arithmetic reads true values
+        samples.byteswap()
     mono = array.array("h", (
         int(sum(samples[i : i + channels]) / channels) for i in range(0, len(samples), channels)
     ))
+    if sys.byteorder == "big":
+        mono.byteswap()
     return mono.tobytes(), rate
 
 

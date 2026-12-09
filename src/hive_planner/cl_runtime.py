@@ -6,10 +6,14 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
-CL_RUNTIME_CURSOR = "cursor"
+from hive_planner.text_files import read_json_object
+from hive_planner.text_files import read_text as _read_manifest_text
+
+CL_RUNTIME_IDE = "ide"
+LEGACY_CL_RUNTIME_CURSOR = "cursor"  # saved in older configs and manifests; read as ide
 CL_RUNTIME_HEADLESS = "headless"
 CL_RUNTIME_EXTERNAL = "external"
-CL_RUNTIMES = frozenset({CL_RUNTIME_CURSOR, CL_RUNTIME_HEADLESS, CL_RUNTIME_EXTERNAL})
+CL_RUNTIMES = frozenset({CL_RUNTIME_IDE, CL_RUNTIME_HEADLESS, CL_RUNTIME_EXTERNAL})
 CL_RUNTIME_MANIFEST = ".hive/cl-runtime.json"
 HEADLESS_CL_WORKFLOW_REL = ".hive/continual-learning/WORKFLOW.md"
 
@@ -32,62 +36,39 @@ HEADLESS_CL_ARTIFACTS = (
 )
 
 
-def normalize_cl_runtime(value: str | None, *, default: str = CL_RUNTIME_CURSOR) -> str:
+def normalize_cl_runtime(value: str | None, *, default: str = CL_RUNTIME_IDE) -> str:
     runtime = str(value or default).strip().lower()
     if runtime in CL_RUNTIMES:
         return runtime
+    if runtime == LEGACY_CL_RUNTIME_CURSOR:
+        return CL_RUNTIME_IDE
     if runtime in {"cli", "portable", "agnostic", "none-plugin"}:
         return CL_RUNTIME_HEADLESS
     return default
 
 
-def requires_cursor_plugin(runtime: str) -> bool:
-    return normalize_cl_runtime(runtime) == CL_RUNTIME_CURSOR
+def requires_ide_plugin(runtime: str) -> bool:
+    return normalize_cl_runtime(runtime) == CL_RUNTIME_IDE
 
 
 def cl_runtime_launcher_choice(current: str) -> str:
-    """Map a resolved runtime to the launcher dialog choice (cursor | headless only)."""
+    """Map a resolved runtime to the launcher dialog choice (ide | headless only)."""
     resolved = normalize_cl_runtime(current)
     if resolved == CL_RUNTIME_EXTERNAL:
         return CL_RUNTIME_HEADLESS
-    if resolved in {CL_RUNTIME_CURSOR, CL_RUNTIME_HEADLESS}:
+    if resolved in {CL_RUNTIME_IDE, CL_RUNTIME_HEADLESS}:
         return resolved
-    return CL_RUNTIME_CURSOR
+    return CL_RUNTIME_IDE
 
 
 def continual_learning_artifact_paths(runtime: str) -> tuple[str, ...]:
-    if requires_cursor_plugin(runtime):
+    if requires_ide_plugin(runtime):
         return CURSOR_CL_ARTIFACTS
     return HEADLESS_CL_ARTIFACTS
 
 
-def _read_manifest_text(path: Path) -> str:
-    """Read cl-runtime.json saved as UTF-8 (with or without BOM) or UTF-16.
-
-    UTF-16 LE without a byte-order mark is still the saved runtime. Those
-    bytes are valid UTF-8 because the extra bytes are NULs, so the manifest
-    used to be ignored and the project resolved as the Cursor runtime.
-    """
-    raw = path.read_bytes()
-    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return raw.decode("utf-16")
-    if b"\x00" not in raw:
-        return raw.decode("utf-8-sig")
-    try:
-        return raw.decode("utf-16-le")
-    except UnicodeDecodeError:
-        return raw.decode("utf-8-sig")
-
-
 def read_cl_runtime_manifest(project_root: Path) -> dict | None:
-    path = project_root.resolve() / CL_RUNTIME_MANIFEST
-    if not path.is_file():
-        return None
-    try:
-        data = json.loads(_read_manifest_text(path))
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        return None
-    return data if isinstance(data, dict) else None
+    return read_json_object(project_root.resolve() / CL_RUNTIME_MANIFEST)
 
 
 def resolve_cl_runtime(project_root: Path) -> str:
@@ -99,16 +80,14 @@ def resolve_cl_runtime(project_root: Path) -> str:
     manifest = read_cl_runtime_manifest(project_root)
     if manifest and manifest.get("runtime"):
         return normalize_cl_runtime(str(manifest["runtime"]))
-    if meta and meta.cl_source:
-        return CL_RUNTIME_CURSOR
-    return CL_RUNTIME_CURSOR
+    return CL_RUNTIME_IDE
 
 
 def _headless_workflow_markdown(runtime: str) -> str:
     runtime_label = "headless (CLI)" if runtime == CL_RUNTIME_HEADLESS else "external IDE"
     return f"""# Continual Learning — {runtime_label}
 
-Hive unified handoff supports Continual Learning without the Cursor plugin.
+Hive unified handoff supports Continual Learning without the IDE plugin.
 
 ## Memory loop (IDE-agnostic)
 
@@ -126,10 +105,10 @@ Or ingest exported bullets: `py -3.11 -m hive_planner agents-ingest --from path/
 Behavioral truth stays in Spec Kit `docs/specs/<feature>/spec.md`. Operational bullets only in
 `AGENTS.md` `## Durable Workspace Facts`. See `docs/cl-spec-integration.md`.
 
-## Switch to Cursor plugin runtime
+## Switch to the IDE plugin runtime
 
 ```powershell
-py -3.11 -m hive_planner cl-runtime set cursor
+py -3.11 -m hive_planner cl-runtime set ide
 py -3.11 -m hive_planner deploy-handoff
 ```
 
@@ -167,7 +146,7 @@ def deploy_headless_cl_artifacts(
     refresh_stats: dict | None = None,
 ) -> None:
     normalized = normalize_cl_runtime(runtime, default=CL_RUNTIME_HEADLESS)
-    if normalized == CL_RUNTIME_CURSOR:
+    if normalized == CL_RUNTIME_IDE:
         raise ValueError("deploy_headless_cl_artifacts requires headless or external runtime")
     root = target.resolve()
     workflow_path = root / HEADLESS_CL_WORKFLOW_REL

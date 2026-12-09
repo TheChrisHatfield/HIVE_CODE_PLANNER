@@ -17,7 +17,15 @@ from typing import Any
 import pytest
 
 from hive_planner.config import RepoPaths
-from hive_planner.voice_bot import ContextSnapshot, create_context_snapshot
+from hive_planner.voice_bot import (
+    ContextSnapshot,
+    VoiceBotConfig,
+    VoiceBotError,
+    _read_workspace_text,
+    apply_snapshot_exclusions,
+    create_context_snapshot,
+    validate_context_snapshot,
+)
 from hive_planner.voice_bridge import VoiceBridge
 from hive_planner.voice_task import DelegationError, VoiceTaskRunner
 
@@ -112,6 +120,136 @@ def test_snapshot_refill_skips_hive_internal_files(repo, runner):
         ),
     )
     assert snap.file_content == ""
+
+
+def _refill_snap(repo, runner, rel: str) -> Any:
+    return create_context_snapshot(
+        repo,
+        runner.state,
+        ContextSnapshot(
+            workspace_root=str(repo.root),
+            file_path=rel,
+            selection_text="",
+            document_version=0,
+            dirty=False,
+            instruction="explain",
+        ),
+    )
+
+
+def test_snapshot_refill_never_reads_whole_file(repo, runner, monkeypatch):
+    """D6: a large file is streamed, not loaded with read_bytes() before the cap."""
+    big = repo.root / "src" / "big.txt"
+    big.parent.mkdir(parents=True, exist_ok=True)
+    big.write_text("a" * (300 * 1024), encoding="utf-8")
+
+    def _forbidden(self, *args, **kwargs):
+        raise AssertionError("read_bytes() must not load the whole file")
+
+    monkeypatch.setattr(Path, "read_bytes", _forbidden)
+    snap = _refill_snap(repo, runner, "src/big.txt")
+    assert snap.truncated is True
+    assert len(snap.file_content.encode("utf-8")) == 64 * 1024
+
+
+def test_snapshot_refill_refuses_symlink_to_secret_target(repo, runner):
+    """D7: the requested name is innocent, but the resolved target is `.env`. Must be excluded."""
+    secret = repo.root / ".env"
+    secret.write_text("PLAIN_VALUE=hello\n", encoding="utf-8")
+    link = repo.root / "src" / "notes.txt"
+    link.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        link.symlink_to(secret)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlink creation not permitted here: {exc}")
+    snap = _refill_snap(repo, runner, "src/notes.txt")
+    assert snap.excluded == "secret"
+    assert snap.file_content == ""
+
+
+def test_acp_fs_read_refuses_secret_filename_without_returning_content(repo):
+    """D8: ACP fs/read on `.env` inside the workspace must refuse and return no content."""
+    (repo.root / ".env").write_text("PLAIN_VALUE=hello\n", encoding="utf-8")
+    with pytest.raises(VoiceBotError) as exc:
+        _read_workspace_text(repo.root, {"path": ".env"}, 64 * 1024)
+    assert str(exc.value) == "fs_read_protected"
+    assert "PLAIN_VALUE" not in str(exc.value)
+
+
+def test_acp_fs_read_refuses_symlink_to_secret_target(repo):
+    """D8: a harmless link name that resolves to `.env` must refuse like the secret itself."""
+    (repo.root / ".env").write_text("PLAIN_VALUE=hello\n", encoding="utf-8")
+    link = repo.root / "src" / "notes.txt"
+    link.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        link.symlink_to(repo.root / ".env")
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlink creation not permitted here: {exc}")
+    with pytest.raises(VoiceBotError) as exc:
+        _read_workspace_text(repo.root, {"path": "src/notes.txt"}, 64 * 1024)
+    assert str(exc.value) == "fs_read_protected"
+
+
+@pytest.mark.parametrize(
+    "file_path",
+    [
+        "src/app.py\x00.txt",          # D9: NUL truncates on Windows
+        "\\\\server\\share\\secret.txt",  # D9: UNC
+        "//server/share/secret.txt",   # D9: UNC, forward slashes
+        "/etc/passwd",                 # D9: root-anchored
+        "C:\\Windows\\win.ini",        # D9: drive letter
+        "C:secret.txt",                # D9: drive-relative
+    ],
+)
+def test_validate_snapshot_refuses_nul_unc_and_absolute_paths(repo, file_path):
+    snap = ContextSnapshot(
+        workspace_root=str(repo.root),
+        file_path=file_path,
+        selection_text="",
+        document_version=0,
+        dirty=False,
+        instruction="explain",
+    )
+    with pytest.raises(VoiceBotError, match="must stay inside the workspace"):
+        validate_context_snapshot(snap, VoiceBotConfig())
+
+
+def test_validate_snapshot_still_accepts_workspace_relative_path(repo):
+    snap = ContextSnapshot(
+        workspace_root=str(repo.root),
+        file_path="src/app.py",
+        selection_text="",
+        document_version=0,
+        dirty=False,
+        instruction="explain",
+    )
+    validate_context_snapshot(snap, VoiceBotConfig())  # must not raise
+
+
+def test_nested_hive_directory_payload_is_excluded(repo):
+    """D10: `.hive` below the first segment is still HIVE internal for snapshot payloads."""
+    snap = ContextSnapshot(
+        workspace_root=str(repo.root),
+        file_path="src/.hive/bridge-token",
+        selection_text="",
+        document_version=0,
+        dirty=False,
+        instruction="explain",
+        file_content="secret-token",
+    )
+    out = apply_snapshot_exclusions(snap, content="secret-token")
+    assert out.excluded == "secret"
+    assert out.file_content == ""
+
+
+def test_snapshot_refill_excludes_binary_even_past_the_cap(repo, runner):
+    """D6 keeps the binary exclusion: a NUL byte beyond the cap still excludes the file."""
+    big = repo.root / "src" / "late_nul.bin"
+    big.parent.mkdir(parents=True, exist_ok=True)
+    big.write_bytes(b"a" * (200 * 1024) + b"\x00" + b"b" * 10)
+    snap = _refill_snap(repo, runner, "src/late_nul.bin")
+    assert snap.file_content == ""
+    assert snap.excluded == "binary"
     assert "secret-token" not in json.dumps(snap.to_dict())
 
 

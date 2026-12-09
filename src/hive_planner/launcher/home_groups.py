@@ -6,6 +6,10 @@ from typing import Any
 
 MAX_GROUP_TITLE = 40
 
+# Actions added after an update go next to this existing action, so a saved
+# layout still shows them in the same group (not at the end of the last group).
+PLACEMENT_ANCHORS: dict[str, str] = {"install_browser_ext": "features"}
+
 HOME_ACTIONS: dict[str, dict[str, Any]] = {
     "ci_check": {
         "label": "Run health check",
@@ -13,9 +17,9 @@ HOME_ACTIONS: dict[str, dict[str, Any]] = {
         "tooltip": "Check that plans, specs, and code maps match before you hand work to an AI agent.",
     },
     "open_cursor": {
-        "label": "Open in Cursor",
+        "label": "Open in IDE",
         "primary": False,
-        "tooltip": "Open your active linked project in the Cursor editor.",
+        "tooltip": "Open your active linked project in your IDE.",
     },
     "map_sync": {
         "label": "Sync impact maps",
@@ -41,6 +45,11 @@ HOME_ACTIONS: dict[str, dict[str, Any]] = {
         "label": "Features…",
         "primary": False,
         "tooltip": "View existing feature lanes, select the active lane, or add a new feature lane.",
+    },
+    "install_browser_ext": {
+        "label": "Install browser extension…",
+        "primary": False,
+        "tooltip": "Pick your browser (Chrome, Edge, Brave, Opera, or Vivaldi). Hive checks which are installed, copies the ChatGPT Share to Markdown extension, opens that browser's extensions page, and opens the folder. In the browser, turn on Developer mode and click Load unpacked.",
     },
     "explore": {
         "label": "Open in Explorer",
@@ -95,12 +104,12 @@ HOME_ACTIONS: dict[str, dict[str, Any]] = {
     "set_cl_runtime": {
         "label": "Set CL runtime…",
         "primary": False,
-        "tooltip": "Choose how AI memory runs: inside Cursor, or through a separate command-line tool.",
+        "tooltip": "Choose how AI memory runs: inside your IDE, or through a separate command-line tool.",
     },
     "migrate_cl": {
         "label": "Migrate marketplace CL…",
         "primary": False,
-        "tooltip": "Move learned facts from the Cursor plugin into your project's own memory file.",
+        "tooltip": "Move learned facts from the IDE plugin into your project's own memory file.",
     },
 }
 
@@ -116,6 +125,7 @@ DEFAULT_HOME_GROUPS: list[dict[str, Any]] = [
             "update_repo",
             "load_cartridge",
             "features",
+            "install_browser_ext",
             "explore",
         ],
     },
@@ -174,8 +184,17 @@ def normalize_home_groups(raw: object) -> list[dict[str, Any]]:
         groups = default_home_groups()
         seen = {action_id for group in groups for action_id in group["actions"]}
     missing = [action_id for action_id in known if action_id not in seen]
-    if missing:
-        groups[-1]["actions"].extend(missing)
+    for action_id in missing:
+        anchor = PLACEMENT_ANCHORS.get(action_id)
+        placed = False
+        if anchor:
+            for group in groups:
+                if anchor in group["actions"]:
+                    group["actions"].insert(group["actions"].index(anchor) + 1, action_id)
+                    placed = True
+                    break
+        if not placed:
+            groups[-1]["actions"].append(action_id)
     return groups
 
 

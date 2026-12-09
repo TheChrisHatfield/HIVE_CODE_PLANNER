@@ -54,7 +54,7 @@ def test_r13_playback_interrupt_with_audio_on_leaves_running_task_unchanged(repo
     monkeypatch.setattr(vb, "_module_installed", lambda name: True)
     paths_seen: list[str] = []
 
-    def _record(self, text):
+    def _record(self, text, *, evidence=False):
         paths_seen.append(text)
         return {"played": False, "audio": False, "text": text, "path": "pipecat"}
 

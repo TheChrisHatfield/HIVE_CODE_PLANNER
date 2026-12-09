@@ -8,6 +8,8 @@ Hive core stays dependency-free; a missing package raises `stt_unavailable`, nev
 from __future__ import annotations
 
 import hashlib
+import io
+import os
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -23,6 +25,33 @@ STT_PIN_COMPUTE_TYPE = "int8"
 
 class SttError(Exception):
     """STT adapter error (stt_unavailable / stt_model_missing / stt_failed)."""
+
+
+def validate_wav(source: Any) -> None:
+    """Refuse anything that is not a well-formed 16-bit PCM WAV. Raises `SttError("stt_failed")`.
+
+    `source` is a path or a binary file object. Accepted: RIFF/WAVE PCM, 16-bit samples, at least
+    one channel, a positive sample rate, at least one frame, and a data chunk that holds exactly the
+    frames the header promises. Sample rate and channel count are not restricted (the mic records
+    16 kHz, 22.05 kHz and 24 kHz mono). Anything else is refused here so faster-whisper never sees it.
+    """
+    import wave
+
+    if isinstance(source, (str, os.PathLike)):
+        source = str(source)  # wave.open takes a str path, not a PathLike
+    try:
+        with wave.open(source, "rb") as reader:
+            channels = reader.getnchannels()
+            width = reader.getsampwidth()
+            rate = reader.getframerate()
+            nframes = reader.getnframes()
+            frames = reader.readframes(nframes)
+    except (wave.Error, EOFError, OSError, ValueError, TypeError) as exc:
+        raise SttError("stt_failed") from exc
+    if width != 2 or channels < 1 or rate <= 0 or nframes <= 0:
+        raise SttError("stt_failed")
+    if len(frames) != nframes * channels * width:
+        raise SttError("stt_failed")  # data chunk shorter than the header promises
 
 
 def _local_snapshot() -> Path | None:
@@ -105,7 +134,8 @@ class FasterWhisperAdapter:
         except Exception as exc:  # corrupt/partial model, CTranslate2 load error, OSError
             raise SttError("stt_unavailable") from exc
 
-    def transcribe_file(self, wav_path: Path) -> str:
+    def _transcribe_checked(self, wav_path: Path) -> str:
+        """Run the model on a WAV that has already passed `validate_wav`."""
         try:
             segments, _ = self._model.transcribe(
                 str(wav_path),
@@ -120,10 +150,15 @@ class FasterWhisperAdapter:
         except Exception as exc:
             raise SttError("stt_failed") from exc
 
+    def transcribe_file(self, wav_path: Path) -> str:
+        validate_wav(wav_path)  # refuse non-WAV / corrupt input before faster-whisper sees it
+        return self._transcribe_checked(Path(wav_path))
+
     def transcribe(self, audio: bytes) -> str:
         if not audio:
             raise SttError("stt_failed")
+        validate_wav(io.BytesIO(audio))  # refuse non-WAV / corrupt input before faster-whisper sees it
         with tempfile.TemporaryDirectory(prefix="hive-stt-") as tmp:
             wav = Path(tmp) / "utterance.wav"
             wav.write_bytes(audio)
-            return self.transcribe_file(wav)
+            return self._transcribe_checked(wav)

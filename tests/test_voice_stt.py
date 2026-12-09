@@ -118,8 +118,100 @@ def test_transcribe_runtime_error_is_stt_failed(tmp_path: Path):
             raise RuntimeError("corrupt wav")
 
     adapter._model = Boom()
+    valid = tmp_path / "x.wav"  # must pass validate_wav, so the failure really comes from the model
+    valid.write_bytes(_wav_bytes(b"\x10\x00" * 1600))
     with pytest.raises(SttError, match="stt_failed"):
-        adapter.transcribe_file(tmp_path / "x.wav")
+        adapter.transcribe_file(valid)
+
+
+class _RecordingModel:
+    """Fake WhisperModel: records every call; returns one fixed segment."""
+
+    def __init__(self) -> None:
+        self.calls: list[object] = []
+
+    def transcribe(self, audio, **kwargs):
+        self.calls.append(audio)
+
+        class _Seg:
+            text = " open the settings file "
+
+        return iter([_Seg()]), None
+
+
+def _adapter_with_fake_model() -> tuple[FasterWhisperAdapter, _RecordingModel]:
+    adapter = FasterWhisperAdapter.__new__(FasterWhisperAdapter)
+    model = _RecordingModel()
+    adapter._model = model
+    return adapter, model
+
+
+def _wav_bytes(frames: bytes, *, channels: int = 1, width: int = 2, rate: int = 16000) -> bytes:
+    import io
+    import wave
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(channels)
+        w.setsampwidth(width)
+        w.setframerate(rate)
+        w.writeframes(frames)
+    return buf.getvalue()
+
+
+_SPEECH_PCM = b"\x10\x00" * 1600  # 0.1 s of 16-bit mono at 16 kHz
+
+
+def test_valid_16bit_wav_bytes_reach_the_model():
+    adapter, model = _adapter_with_fake_model()
+    assert adapter.transcribe(_wav_bytes(_SPEECH_PCM)) == "open the settings file"
+    assert len(model.calls) == 1
+
+
+def test_non_wav_bytes_are_refused_before_the_model_runs():
+    adapter, model = _adapter_with_fake_model()
+    with pytest.raises(SttError, match="stt_failed"):
+        adapter.transcribe(b"this is not audio, it is a text note")
+    assert model.calls == []
+
+
+def test_truncated_wav_bytes_are_refused_before_the_model_runs():
+    adapter, model = _adapter_with_fake_model()
+    truncated = _wav_bytes(_SPEECH_PCM)[:-500]  # header promises more frames than the bytes hold
+    with pytest.raises(SttError, match="stt_failed"):
+        adapter.transcribe(truncated)
+    assert model.calls == []
+
+
+def test_non_16bit_wav_bytes_are_refused_before_the_model_runs():
+    adapter, model = _adapter_with_fake_model()
+    with pytest.raises(SttError, match="stt_failed"):
+        adapter.transcribe(_wav_bytes(b"\x80" * 1600, width=1))
+    assert model.calls == []
+
+
+def test_empty_wav_bytes_are_refused_before_the_model_runs():
+    adapter, model = _adapter_with_fake_model()
+    with pytest.raises(SttError, match="stt_failed"):
+        adapter.transcribe(_wav_bytes(b""))
+    assert model.calls == []
+
+
+def test_invalid_wav_file_is_refused_before_the_model_runs(tmp_path: Path):
+    adapter, model = _adapter_with_fake_model()
+    bad = tmp_path / "clip.wav"
+    bad.write_bytes(b"RIFF-fake")
+    with pytest.raises(SttError, match="stt_failed"):
+        adapter.transcribe_file(bad)
+    assert model.calls == []
+
+
+def test_valid_wav_file_reaches_the_model(tmp_path: Path):
+    adapter, model = _adapter_with_fake_model()
+    good = tmp_path / "clip.wav"
+    good.write_bytes(_wav_bytes(_SPEECH_PCM, rate=22050))
+    assert adapter.transcribe_file(good) == "open the settings file"
+    assert len(model.calls) == 1
 
 
 def _pinned_model_dir() -> Path | None:

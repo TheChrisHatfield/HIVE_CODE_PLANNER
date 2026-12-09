@@ -90,6 +90,24 @@ def test_execute_write_on_tool_call_update_only_fails_unguarded(runner: VoiceTas
     assert "echo changed" in rows[0]["command"]
 
 
+def test_shell_write_labelled_read_kind_fails_unguarded(runner: VoiceTaskRunner):
+    # D3: the provider labels a shell redirect as a `read` tool call and sends no permission request.
+    # Before D3 the read kind skipped the command check, so this turn completed as a success.
+    out = runner.submit("WRITE_READ_KIND_UNGUARDED tidy the file", client_request_id="readkind-1")
+    task_id = out["task_id"]
+
+    assert wait_task_terminal(runner, task_id) == "failed"
+    with runner._lock:
+        task = runner.state.coding_tasks[task_id]
+        assert task.reason == "unguarded_write"
+        assert len(task.evidence.write_events) == 1
+        assert task.approvals == []
+        assert not any(e["name"] == "task.completed" for e in task.events)
+        rows = task.evidence.tool_calls
+    assert rows[0]["kind"] == "read"
+    assert "echo changed" in rows[0]["command"]
+
+
 def test_interpreter_write_without_permission_fails_unguarded(runner: VoiceTaskRunner):
     # H1: `python -c open(...,'w').write(...)` is an execute call that writes a file.
     out = runner.submit("WRITE_PY_EXEC_UNGUARDED tidy the file", client_request_id="pyexec-1")

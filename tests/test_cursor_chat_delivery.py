@@ -389,9 +389,20 @@ def test_execute_handler_does_not_read_the_database_or_run_a_gate() -> None:
     assert "submitChatMaybeAbortCurrent" not in body
     assert "run_project_" not in body
     assert "execute_controls" in body
+    assert "_alias_primary_controls_instance" not in body
     assert '"Execute"' in text
     assert "impl_allow_overlap" in text
     assert "Allow overlap" in text
+    mount = text.split("def _mount_controls_instance", 1)[1].split("\n    def ", 1)[0]
+    actions_at = mount.index("actions = tk.Frame")
+    assert mount.index("tab_row = tk.Frame") < actions_at
+    assert mount.index("loop_row = tk.Frame") < mount.index("tab_row = tk.Frame")
+    assert mount.index('text="Tab"') < actions_at
+    assert mount.index('text="Command"') < mount.index('text="Tab"')
+    tab_pack = mount[mount.index("tab_entry = tk.Entry") : actions_at]
+    assert "expand=True" in tab_pack
+    assert 'relief="solid"' in tab_pack
+    assert mount.index('"Execute"') > actions_at
 
 
 def test_apply_request_records_failure_for_a_json_array(tmp_path: Path) -> None:

@@ -17,6 +17,15 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
+from hive_planner.config import resolve_project_dir
+from hive_planner.contract_adaptation import (
+    bounded_neighborhood,
+    detect_contract_findings,
+)
+from hive_planner.text_files import is_plain_utf8 as _hooks_json_is_plain_utf8
+from hive_planner.text_files import read_overlay_block
+from hive_planner.text_files import read_text as _read_hooks_json_text
+
 DEFAULT_ITERATIONS = 50
 DEFAULT_PAUSE_SECONDS = 10
 MIN_ITERATIONS = 1
@@ -1219,6 +1228,7 @@ def _take_pass_file(
                 score=queued.get("score"),
                 draw=_load_pass_draw(root),
                 attribution=queued.get("attribution"),
+                coverage=queued.get("coverage"),
                 empty_confidence=state.get("empty_confidence"),
                 recovery_lens=state.get("recovery_lens") or queued.get("recovery_lens"),
             )
@@ -1287,6 +1297,14 @@ def _queue_row_for_write(item: dict) -> dict:
     stored_likelihood = _stored_likelihood(item)
     if stored_likelihood is not None:
         row["likelihood"] = stored_likelihood
+    coverage = item.get("coverage")
+    if isinstance(coverage, dict) and coverage.get("coverage_version") == 1:
+        try:
+            encoded = json.dumps(coverage, allow_nan=False, separators=(",", ":"))
+        except (TypeError, ValueError, OverflowError):
+            encoded = ""
+        if encoded and len(encoded.encode("utf-8")) <= 4096:
+            row["coverage"] = coverage
     attribution = item.get("attribution")
     if isinstance(attribution, dict) and attribution.get("attribution_version") == ATTRIBUTION_VERSION:
         try:
@@ -1937,6 +1955,7 @@ def _append_rank_row(
     score: object = 0.0,
     draw: list[float] | None = None,
     attribution: object = None,
+    coverage: object = None,
     empty_confidence: object = None,
     recovery_lens: object = None,
 ) -> None:
@@ -1962,6 +1981,17 @@ def _append_rank_row(
     ).get("attribution")
     if stored_attribution is not None:
         row["attribution"] = stored_attribution
+    stored_coverage = _queue_row_for_write(
+        {
+            "file": rel,
+            "signals": stored_signals,
+            "score": score,
+            "findings": findings,
+            "coverage": coverage,
+        }
+    ).get("coverage")
+    if stored_coverage is not None:
+        row["coverage"] = stored_coverage
     if outcome.strip().casefold() == "empty":
         row["empty_confidence"] = _empty_confidence(
             {"outcome": "empty", "empty_confidence": empty_confidence}
@@ -2257,6 +2287,7 @@ def score_unopened(
     rank_rows: list[dict] | None = None,
     override_rel: str = "",
     excluded_locations: set[str] | None = None,
+    contract_candidates: dict[str, dict[str, object]] | None = None,
 ) -> list[dict[str, object]]:
     """Score files this hunt has not opened. The slopes are this pass's draw.
 
@@ -2290,9 +2321,21 @@ def score_unopened(
                 reverted=reverted,
                 stems=stems,
             )
-            if measured is None:
+            structural = (contract_candidates or {}).get(_opened_key(rel))
+            if measured is None and structural is None:
                 continue
-            signals, lines, finding_count, branches, calls = measured
+            if measured is None:
+                source_text = (path if path.is_file() else root / rel).read_text(
+                    encoding="utf-8", errors="replace"
+                )
+                signals = {key: 0.0 for key in SIGNAL_KEYS}
+                lines = source_text.count("\n") + 1
+                finding_count = _finding_count(structural.get("findings"))
+                branches, calls = _count_surface(source_text)
+            else:
+                signals, lines, finding_count, branches, calls = measured
+            if structural is not None:
+                finding_count = max(finding_count, _finding_count(structural.get("findings")))
             values = _signal_list(signals)
             if values is None:
                 continue
@@ -2338,6 +2381,10 @@ def score_unopened(
                     "score": round(exploit_score + exploration, 6),
                     "lines": lines,
                     "findings": finding_count,
+                    "coverage": structural.get("coverage") if structural else None,
+                    "coverage_bonus": float(structural.get("coverage_bonus", 0.0))
+                    if structural
+                    else 0.0,
                     "likelihood": likelihood,
                     "attribution": _attribution(
                         rel=rel,
@@ -2490,6 +2537,26 @@ def advance_rank_pass(
             _opened_key(_rel_for_path(root, path)) for path in candidate_paths
         }:
             candidate_paths.append(override_path)
+    contract_findings = detect_contract_findings(root)
+    contract_candidates = bounded_neighborhood(contract_findings)
+    promoted_edges = {
+        str(row.get("coverage", {}).get("edge_id"))
+        for row in rows
+        if str(row.get("outcome") or "").casefold() in _PULL_OUTCOMES
+        and isinstance(row.get("coverage"), dict)
+        and row.get("coverage", {}).get("edge_id")
+    }
+    for candidate in contract_candidates.values():
+        coverage = candidate.get("coverage")
+        if isinstance(coverage, dict) and coverage.get("edge_id") in promoted_edges:
+            candidate["coverage_bonus"] = 0.5
+    known_paths = {
+        _opened_key(_rel_for_path(root, path)) for path in candidate_paths
+    }
+    for candidate in contract_candidates.values():
+        rel = str(candidate.get("file") or "")
+        if rel and _opened_key(rel) not in known_paths:
+            candidate_paths.append(root / rel)
     candidate_folders = {
         _subsystem(_norm_rel(_rel_for_path(root, path))).casefold()
         for path in candidate_paths
@@ -2519,6 +2586,7 @@ def advance_rank_pass(
         excluded_locations=set(recovery.get("excluded_locations", []))
         if recovery.get("phase") == "recovery"
         else None,
+        contract_candidates=contract_candidates,
     )
     place_draws: dict[str, float] = {}
     for item in queue:
@@ -2559,6 +2627,10 @@ def advance_rank_pass(
             place_votes,
         )
         item["score"] = round(exploit_score + exploration, 6)
+        item["score"] = round(
+            item["score"] + min(0.5, max(0.0, float(item.get("coverage_bonus", 0.0)))),
+            6,
+        )
         item["attribution"] = _attribution(
             rel=str(item.get("file") or ""),
             mode="override" if _opened_key(str(item.get("file") or "")) == _opened_key(override_rel) else "rank",
@@ -2956,48 +3028,11 @@ def is_bug_hunt_request(text: str) -> bool:
 
 def resolve_bug_hunt_root(root: Path) -> Path:
     """Directory that receives hunt files. Workspace files resolve to their folder."""
-    target = Path(root).resolve()
-    if target.is_file() and target.suffix.lower() == ".code-workspace":
-        from hive_planner.launcher.service import resolve_linked_project_root
-
-        folder = resolve_linked_project_root(target)
-        if folder is None:
-            raise BugHuntError(f"workspace has no folder on disk: {target}")
-        target = folder
-    if not target.is_dir():
-        raise BugHuntError(f"repo root is not a directory: {target}")
-    return target
-
-
-def _read_overlay_text(path: Path) -> str:
-    """Read a bug-hunt overlay saved as UTF-8 (with or without BOM) or UTF-16.
-
-    UTF-16 LE without a byte-order mark is still the overlay. Those bytes are
-    valid UTF-8 because the extra bytes are NULs, so the installed command
-    used to contain a null between every character.
-    """
-    raw = path.read_bytes()
-    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-        text = raw.decode("utf-16")
-    elif b"\x00" not in raw:
-        return raw.decode("utf-8-sig")
-    else:
-        try:
-            text = raw.decode("utf-16-le")
-        except UnicodeDecodeError:
-            return raw.decode("utf-8-sig")
-    return text.replace("\r\n", "\n").replace("\r", "\n")
+    return resolve_project_dir(root, BugHuntError)
 
 
 def _read_repo_overlay(root: Path) -> str:
-    path = Path(root) / OVERLAY_REL
-    if not path.is_file():
-        return ""
-    try:
-        text = _read_overlay_text(path).strip()
-    except (OSError, UnicodeError):
-        return ""
-    return f"\n{text}\n" if text else ""
+    return read_overlay_block(Path(root) / OVERLAY_REL)
 
 
 def _prompt_options(root: Path) -> tuple[bool, str]:
@@ -3105,6 +3140,14 @@ test-contract. Write the selected lens and finite `empty_confidence` (0..1) in
 the pass metadata. Empty learning is multiplied by that confidence; legacy rows
 default to 1.0. Recovery metadata is audit state only and is never a posterior
 vote.
+
+R12 contract adaptation is enabled only for verified findings from the
+contract adapter. It compares supported Python/C# contract rules, ignores
+unresolved or unsupported edges, and may add a zero-signal related production
+file only within the one-hop bounds. A fresh finding is eligible immediately;
+only a prior committed or review-failed finding grants the bounded coverage
+bonus. Coverage is copied from rank-pass to the rank row before queue rewrite,
+is capped at 4 KiB of UTF-8 JSON, and is audit metadata rather than a vote.
 
 A logic error still qualifies. The ranker has no probability floor. Count a wrong boolean, an inverted condition, an off-by-one bound, a caught error reported as success, or a count that drops or double-counts an item. That signal is qualifying.
 
@@ -3235,38 +3278,6 @@ def render_continue_hook() -> str:
         "Bug hunt continue hook is not in this Hive Planner build "
         f"({candidates[0]}). Rebuild the portable app so that file is packaged."
     )
-
-
-def _read_hooks_json_text(path: Path) -> str:
-    """Read hooks.json saved as UTF-8 (with or without BOM) or UTF-16.
-
-    UTF-16 LE without a byte-order mark decodes as UTF-8 with a null between
-    every character, so install used to refuse a file Cursor had saved that way.
-    """
-    raw = path.read_bytes()
-    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return raw.decode("utf-16")
-    text = raw.decode("utf-8-sig")
-    if "\x00" not in text:
-        return text
-    try:
-        return raw.decode("utf-16-le")
-    except UnicodeError:
-        return text
-
-
-def _hooks_json_is_plain_utf8(path: Path) -> bool:
-    """True when Cursor can JSON.parse the file (UTF-8, no BOM)."""
-    raw = path.read_bytes()
-    if raw.startswith((b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff")):
-        return False
-    if b"\x00" in raw:
-        return False
-    try:
-        raw.decode("utf-8")
-    except UnicodeDecodeError:
-        return False
-    return True
 
 
 def _continue_hook_registered(root: Path, event: str = "stop") -> bool:

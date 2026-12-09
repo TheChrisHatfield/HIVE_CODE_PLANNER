@@ -7,14 +7,17 @@ import pytest
 
 tk = pytest.importorskip("tkinter")
 
+from hive_planner.launcher import popup_placement
 from hive_planner.launcher.popup_placement import (
     PlacementStore,
+    SessionPlacementStore,
     format_geometry,
     format_position,
     install_popup_memory,
     parse_window_size,
     remember_popup,
     titlebar_on_a_monitor,
+    _track_moves,
 )
 
 
@@ -145,6 +148,8 @@ def _pump(root, ms: int) -> None:
 
 @pytest.fixture(scope="module")
 def tk_root():
+    from hive_planner.portable_runtime import clear_stale_tk_library_env
+    clear_stale_tk_library_env()
     root = tk.Tk()
     root.withdraw()
     try:
@@ -156,100 +161,139 @@ def tk_root():
             pass
 
 
-def test_dialog_reopens_at_saved_position_and_remembers_a_move(tmp_path: Path, tk_root) -> None:
-    root = tk_root
-    store = PlacementStore(tmp_path / "popup-placements.json")
-    store.set("Add workspace link", 320, 140)
-    dialog = tk.Toplevel(root)
-    remember_popup(
-        dialog,
-        store=store,
-        monitors=lambda: PRIMARY,
-        save_delay_ms=0,
-    )
-    dialog.title("Add workspace link")
-    dialog.grab_set()
-    dialog.geometry("600x440")
-    root.update()
-    assert dialog.winfo_x() == 320
-    assert dialog.winfo_y() == 140
-    assert dialog.winfo_width() == 600
-    assert dialog.winfo_height() == 440
-
-    dialog.geometry("600x440+410+180")
-    root.update()
-    assert store.get("Add workspace link") == (410, 180)
-
-    dialog.grab_release()
-    dialog.destroy()
-    root.update()
-
-    again = tk.Toplevel(root)
-    remember_popup(again, store=store, monitors=lambda: PRIMARY, save_delay_ms=0)
-    again.title("Add workspace link")
-    again.geometry("600x440")
-    root.update()
-    assert again.winfo_x() == 410
-    assert again.winfo_y() == 180
-    assert again.winfo_width() == 600
-    assert again.winfo_height() == 440
-    again.destroy()
-    root.update()
-
-
-def test_new_dialog_opens_on_the_parent_monitor(tmp_path: Path, tk_root) -> None:
-    root = tk_root
+def _show_main(root, geometry: str = "920x680+400+200"):
+    """Put the main window on screen at a known place, as the launcher has it."""
     root.attributes("-alpha", 0.0)
     root.deiconify()
-    root.geometry("920x680+400+200")
+    root.geometry(geometry)
     root.update()
-    store = PlacementStore(tmp_path / "popup-placements.json")
-    dialog = tk.Toplevel(root)
-    remember_popup(dialog, store=store, monitors=lambda: PRIMARY)
-    dialog.title("Add workspace link")
-    dialog.transient(root)
-    dialog.geometry("600x440")
-    root.update()
-    expected_x = root.winfo_rootx() + max(0, (root.winfo_width() - 600) // 2)
-    expected_y = root.winfo_rooty() + max(0, (root.winfo_height() - 440) // 2)
-    assert dialog.winfo_x() == expected_x
-    assert dialog.winfo_y() == expected_y
-    assert dialog.winfo_x() != 0
-    assert dialog.winfo_width() == 600
-    assert dialog.winfo_height() == 440
-    assert store.get("Add workspace link") is None
-    dialog.destroy()
+    return root
+
+
+def _hide_main(root) -> None:
     root.withdraw()
     root.attributes("-alpha", 1.0)
     root.update()
 
 
-def test_offscreen_position_is_kept_until_the_dialog_is_moved(tmp_path: Path, tk_root) -> None:
-    root = tk_root
-    store = PlacementStore(tmp_path / "popup-placements.json")
-    store.set("Add workspace link", 9000, 40)
+class _Anchor:
+    """A main window at a fixed screen place, for the _track_moves test."""
+
+    def __init__(self, x: int, y: int, width: int = 1920, height: int = 1080) -> None:
+        self.box = (x, y, width, height)
+
+    def winfo_viewable(self) -> bool:
+        return True
+
+    def update_idletasks(self) -> None:
+        return None
+
+    def winfo_rootx(self) -> int:
+        return self.box[0]
+
+    def winfo_rooty(self) -> int:
+        return self.box[1]
+
+    def winfo_width(self) -> int:
+        return self.box[2]
+
+    def winfo_height(self) -> int:
+        return self.box[3]
+
+
+def test_dialog_opens_at_its_offset_from_the_main_window_and_remembers_a_move(tmp_path: Path, tk_root) -> None:
+    root = _show_main(tk_root)
+    store = PlacementStore(tmp_path / "popup-offsets.json")
+    store.set("Add workspace link", 320, 140)
     dialog = tk.Toplevel(root)
-    remember_popup(
-        dialog,
-        store=store,
-        monitors=lambda: PRIMARY,
-        save_delay_ms=0,
-    )
+    remember_popup(dialog, store=store, monitors=lambda: PRIMARY, save_delay_ms=0)
     dialog.title("Add workspace link")
-    dialog.geometry("300x200+80+60")
+    dialog.grab_set()
+    dialog.geometry("600x440")
     root.update()
-    _pump(root, 50)
-    assert dialog.winfo_x() != 9000
-    assert dialog.winfo_width() == 300
-    assert dialog.winfo_height() == 200
-    assert store.get("Add workspace link") == (9000, 40)
+    assert dialog.winfo_x() == root.winfo_rootx() + 320
+    assert dialog.winfo_y() == root.winfo_rooty() + 140
+    assert dialog.winfo_width() == 600
+    assert dialog.winfo_height() == 440
+
+    dialog.geometry(f"600x440+{root.winfo_rootx() + 410}+{root.winfo_rooty() + 180}")
+    root.update()
+    assert store.get("Add workspace link") == (410, 180)  # stored as an offset from the main window
+
+    dialog.grab_release()
     dialog.destroy()
     root.update()
+    _hide_main(root)
+
+
+def test_dialog_follows_the_main_window_to_another_monitor(tmp_path: Path, tk_root) -> None:
+    """The offset is applied to wherever the main window is now, not to a screen place from an earlier run."""
+    root = _show_main(tk_root, "920x680+400+200")
+    store = PlacementStore(tmp_path / "popup-offsets.json")
+    store.set("Add workspace link", 50, 60)
+    main = _show_main(root, "920x680+2300+120")  # the main window is now on the second monitor
+    monitors = [(0, 0, 1920, 1080), (1920, 0, 4480, 1080)]
+    dialog = tk.Toplevel(main)
+    remember_popup(dialog, store=store, monitors=lambda: monitors, save_delay_ms=0)
+    dialog.title("Add workspace link")
+    dialog.geometry("600x440")
+    root.update()
+    assert dialog.winfo_x() == main.winfo_rootx() + 50
+    assert dialog.winfo_y() == main.winfo_rooty() + 60
+    assert dialog.winfo_x() >= 1920  # on the second monitor, beside the main window
+    dialog.destroy()
+    _hide_main(root)
+
+
+def test_a_dialog_that_was_never_moved_saves_nothing_and_stays_tethered(tmp_path: Path, tk_root) -> None:
+    """Default: tethered to the main window. Only a dialog the user moved keeps a place (R7)."""
+    root = _show_main(tk_root)
+    store = PlacementStore(tmp_path / "popup-offsets.json")
+    dialog = tk.Toplevel(root)
+    remember_popup(dialog, store=store, monitors=lambda: PRIMARY, save_delay_ms=0)
+    dialog.title("Add workspace link")
+    dialog.geometry("600x440")
+    root.update()
+    _pump(root, 20)
+    assert dialog.winfo_x() == root.winfo_rootx() + (920 - 600) // 2
+    dialog.destroy()
+    root.update()
+    assert store.get("Add workspace link") is None
+
+    main = _show_main(root, "920x680+600+300")  # the main window moves; the next open follows it
+    again = tk.Toplevel(main)
+    remember_popup(again, store=store, monitors=lambda: PRIMARY, save_delay_ms=0)
+    again.title("Add workspace link")
+    again.geometry("600x440")
+    root.update()
+    _pump(root, 20)
+    assert again.winfo_x() == main.winfo_rootx() + (920 - 600) // 2
+    again.destroy()
+    _hide_main(root)
+
+
+def test_offset_that_falls_off_the_main_window_monitor_is_pulled_back_onto_it(tmp_path: Path, tk_root) -> None:
+    root = _show_main(tk_root)
+    store = PlacementStore(tmp_path / "popup-offsets.json")
+    store.set("Add workspace link", 9000, 40)
+    dialog = tk.Toplevel(root)
+    remember_popup(dialog, store=store, monitors=lambda: PRIMARY, save_delay_ms=0)
+    dialog.title("Add workspace link")
+    dialog.geometry("300x200")
+    root.update()
+    _pump(root, 50)
+    assert 0 <= dialog.winfo_x() <= 1920 - 300
+    assert dialog.winfo_width() == 300
+    assert dialog.winfo_height() == 200
+    assert store.get("Add workspace link") == (9000, 40)  # kept until the dialog is moved
+    dialog.destroy()
+    root.update()
+    _hide_main(root)
 
 
 def test_other_titled_popups_share_memory_tooltips_do_not(tmp_path: Path, tk_root) -> None:
-    root = tk_root
-    store = PlacementStore(tmp_path / "popup-placements.json")
+    root = _show_main(tk_root)
+    store = PlacementStore(tmp_path / "popup-offsets.json")
     store.set("Implementation loop feature", 240, 90)
     install_popup_memory(root, store=store, monitors=lambda: PRIMARY, save_delay_ms=0)
     prompt = tk.Toplevel(root)
@@ -258,8 +302,8 @@ def test_other_titled_popups_share_memory_tooltips_do_not(tmp_path: Path, tk_roo
     prompt.geometry("280x120+20+20")
     prompt.deiconify()
     root.update()
-    assert prompt.winfo_x() == 240
-    assert prompt.winfo_y() == 90
+    assert prompt.winfo_x() == root.winfo_rootx() + 240
+    assert prompt.winfo_y() == root.winfo_rooty() + 90
     assert prompt.winfo_width() == 280
     assert prompt.winfo_height() == 120
 
@@ -274,15 +318,12 @@ def test_other_titled_popups_share_memory_tooltips_do_not(tmp_path: Path, tk_roo
     prompt.destroy()
     tip.destroy()
     root.update()
+    _hide_main(root)
 
 
 def test_unsaved_popup_at_origin_opens_on_the_parent(tmp_path: Path, tk_root) -> None:
-    root = tk_root
-    root.attributes("-alpha", 0.0)
-    root.deiconify()
-    root.geometry("920x680+400+200")
-    root.update()
-    store = PlacementStore(tmp_path / "popup-placements.json")
+    root = _show_main(tk_root)
+    store = PlacementStore(tmp_path / "popup-offsets.json")
     install_popup_memory(root, store=store, monitors=lambda: PRIMARY)
     dialog = tk.Toplevel(root)
     dialog.withdraw()
@@ -297,9 +338,53 @@ def test_unsaved_popup_at_origin_opens_on_the_parent(tmp_path: Path, tk_root) ->
     assert dialog.winfo_x() != 0
     assert store.get("Ask") is None
     dialog.destroy()
-    root.withdraw()
-    root.attributes("-alpha", 1.0)
-    root.update()
+    _hide_main(root)
+
+
+def test_destroy_saves_when_after_id_is_an_int(tmp_path: Path) -> None:
+    """Tk after ids are ints on some Windows builds; those still have to save."""
+
+    class _Win:
+        def __init__(self) -> None:
+            self.x = 40
+            self.y = 80
+            self.handlers: dict[str, object] = {}
+            self.cancelled: list[object] = []
+            self._next = 1
+            self.jobs: dict[int, object] = {}
+
+        def update_idletasks(self) -> None:
+            return None
+
+        def winfo_x(self) -> int:
+            return self.x
+
+        def winfo_y(self) -> int:
+            return self.y
+
+        def bind(self, seq: str, fn, add=None) -> None:
+            self.handlers[seq] = fn
+
+        def after(self, _ms: int, fn):
+            token = self._next
+            self._next += 1
+            self.jobs[token] = fn
+            return token
+
+        def after_cancel(self, job) -> None:
+            self.cancelled.append(job)
+            self.jobs.pop(job, None)
+
+    store = PlacementStore(tmp_path / "popup-offsets.json")
+    window = _Win()
+    _track_moves(window, "Add workspace link", store, save_delay_ms=250, anchor=_Anchor(0, 0))
+    window.x, window.y = 410, 180
+    event = type("E", (), {"widget": window})()
+    window.handlers["<Configure>"](event)
+    assert window.jobs and all(isinstance(job, int) for job in window.jobs)
+    window.handlers["<Destroy>"](event)
+    assert window.cancelled
+    assert store.get("Add workspace link") == (410, 180)  # an offset from a main window at (0, 0)
 
 
 def test_dialog_helper_uses_shared_popup_memory() -> None:
@@ -308,3 +393,79 @@ def test_dialog_helper_uses_shared_popup_memory() -> None:
     )
     assert "remember_popup(dialog)" in source
     assert "install_popup_memory(root)" in source
+
+
+def test_default_store_is_for_this_run_only_and_writes_nothing(tmp_path: Path, monkeypatch) -> None:
+    """R7: a moved dialog keeps its place until Hive Planner closes; nothing is written to disk."""
+    from hive_planner.launcher import config as configmod
+
+    monkeypatch.setattr(configmod, "default_config_dir", lambda: tmp_path / "cfg")
+    monkeypatch.setattr(popup_placement, "_default_store", None)
+    store = popup_placement.default_store()
+    assert isinstance(store, SessionPlacementStore)
+    store.set("Add workspace link", 30, 40)
+    assert store.get("Add workspace link") == (30, 40)
+    assert not (tmp_path / "cfg").exists()  # nothing written
+
+    monkeypatch.setattr(popup_placement, "_default_store", None)  # a new run of Hive Planner
+    assert popup_placement.default_store().get("Add workspace link") is None
+
+
+def test_session_store_ignores_blank_titles_and_overflow() -> None:
+    store = SessionPlacementStore()
+    store.set("   ", 1, 2)
+    store.set("Ask", 99999, 2)
+    assert store.get("   ") is None
+    assert store.get("Ask") is None
+
+
+
+def test_a_dialog_grows_until_its_button_row_fits() -> None:
+    """A dialog fixed at a small size must grow so no button is cut off at the right edge."""
+    import tkinter as tk
+
+    from hive_planner.launcher.popup_placement import grow_to_content
+
+    from hive_planner.portable_runtime import clear_stale_tk_library_env
+    clear_stale_tk_library_env()
+    root = tk.Tk()
+    try:
+        root.withdraw()
+        dialog = tk.Toplevel(root)
+        dialog.geometry("200x120+50+50")
+        row = tk.Frame(dialog)
+        row.pack(padx=8, pady=8)
+        for label in ("Set active", "Find", "Clear", "Add feature"):
+            tk.Button(row, text=label, width=14).pack(side="left", padx=4)
+        dialog.update()
+        needed = dialog.winfo_reqwidth()
+        assert needed > 200  # the row really is wider than the fixed size
+        grow_to_content(dialog)
+        dialog.update()
+        assert dialog.winfo_width() >= min(needed, dialog.winfo_screenwidth() - 40)
+        assert dialog.winfo_x() == 50 and dialog.winfo_y() == 50  # position kept
+        dialog.destroy()
+    finally:
+        root.destroy()
+
+
+def test_grow_to_content_never_shrinks_a_dialog() -> None:
+    import tkinter as tk
+
+    from hive_planner.launcher.popup_placement import grow_to_content
+
+    from hive_planner.portable_runtime import clear_stale_tk_library_env
+    clear_stale_tk_library_env()
+    root = tk.Tk()
+    try:
+        root.withdraw()
+        dialog = tk.Toplevel(root)
+        dialog.geometry("600x400+10+10")
+        tk.Label(dialog, text="small").pack()
+        dialog.update()
+        grow_to_content(dialog)
+        dialog.update()
+        assert dialog.winfo_width() == 600 and dialog.winfo_height() == 400
+        dialog.destroy()
+    finally:
+        root.destroy()

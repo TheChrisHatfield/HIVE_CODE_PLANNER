@@ -121,6 +121,10 @@ def main(argv: list[str] | None = None) -> int:
 
         show_console()
 
+    from hive_planner.launcher.inspect_dap import maybe_start_dap
+
+    maybe_start_dap(role="launcher")
+
     from hive_planner.launcher.app import run_app
 
     run_app()

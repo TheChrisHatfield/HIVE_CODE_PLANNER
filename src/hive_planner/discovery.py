@@ -5,6 +5,7 @@ import re
 from pathlib import Path
 
 from hive_planner.config import SUPPORTED_EXTENSIONS, RepoPaths
+from hive_planner.fs_links import is_reparse_dir as _is_reparse_dir
 
 
 def doc_id_for_path(relative_path: str) -> str:
@@ -41,21 +42,6 @@ def infer_category(relative_path: str) -> str:
     if len(parts) > 1:
         return parts[0]
     return "reference"
-
-
-def _is_reparse_dir(path: Path) -> bool:
-    """True for a symlink or a Windows junction.
-
-    Junctions are not symlinks, so a recursive glob follows them and lists
-    files that are not in the sources folder.
-    """
-    if path.is_symlink():
-        return True
-    try:
-        attrs = path.lstat().st_file_attributes  # type: ignore[attr-defined]
-    except (AttributeError, OSError):
-        return False
-    return bool(attrs & 0x400)
 
 
 def discover_sources(paths: RepoPaths) -> list[Path]:

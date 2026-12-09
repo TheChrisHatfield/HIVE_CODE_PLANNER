@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import threading
 import wave
 from pathlib import Path
 
@@ -128,6 +129,9 @@ def test_controller_with_real_recorder_mic_start_then_stop_submits_wav(tmp_path:
     assert ctrl.on_mic(True) is None
     assert ctrl.mic_active is True
     assert ctrl.on_mic(False) is None
+    for thread in threading.enumerate():  # D18: the submit runs on the typed-mic-submit worker
+        if thread.name == "typed-mic-submit":
+            thread.join(5)
 
     assert [route for route, _ in posts] == ["/v1/submit/spoken"]
     body = posts[0][1]
@@ -146,6 +150,45 @@ def test_controller_mic_start_refused_when_sounddevice_missing(tmp_path: Path, m
     refusal = ctrl.on_mic(True)
     assert refusal is not None and "could not start recording" in refusal
     assert ctrl.mic_active is False
+
+
+class _FakeListSoundDevice:
+    @staticmethod
+    def query_devices():
+        return [
+            {"name": "Speakers (out only)", "max_input_channels": 0},
+            {"name": "USB Mic", "max_input_channels": 1},
+            {"name": "USB Mic", "max_input_channels": 1},  # duplicate host API entry
+            {"name": "Laptop Array", "max_input_channels": 2},
+            {"name": "  ", "max_input_channels": 1},  # blank name skipped
+        ]
+
+
+def test_list_input_devices_keeps_input_capable_unique_names_in_order() -> None:
+    assert vmr.list_input_devices(sounddevice=_FakeListSoundDevice) == ["USB Mic", "Laptop Array"]
+
+
+def test_list_input_devices_is_fail_soft_when_enumeration_raises() -> None:
+    class _Broken:
+        @staticmethod
+        def query_devices():
+            raise OSError("PortAudio not loaded")
+
+    assert vmr.list_input_devices(sounddevice=_Broken) == []
+
+
+def test_list_input_devices_is_fail_soft_when_sounddevice_missing(monkeypatch) -> None:
+    import builtins
+
+    real_import = builtins.__import__
+
+    def _no_sd(name, *args, **kwargs):
+        if name == "sounddevice":
+            raise ImportError("no module named sounddevice")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _no_sd)
+    assert vmr.list_input_devices() == []
 
 
 def test_module_exports_sample_contract() -> None:

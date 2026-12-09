@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from hive_planner.voice_bot import VOICE_CONTROLLER_TOOLS, VoiceBotError
-from hive_planner.voice_task import NEGATION_RE
+from hive_planner.voice_mcp_gate import mcp_binding_hash
 
 MAX_ARG_CHARS = 4_000
 READ_ONLY_TOOLS: frozenset[str] = frozenset({"task_status", "task_diff", "get_context_snapshot"})
@@ -38,6 +38,7 @@ ALLOWED_ARGS: dict[str, frozenset[str]] = {
     "cancel_coding_task": frozenset({"task_id"}),
     "show_diff": frozenset({"task_id"}),
     "navigate_to": frozenset({"file_path"}),
+    "call_mcp_tool": frozenset({"server", "tool", "arguments"}),  # R39 (M4b); `arguments` is an object
 }
 REQUIRED_ARGS: dict[str, frozenset[str]] = {
     "submit_coding_task": frozenset({"instruction", "mode"}),
@@ -48,6 +49,7 @@ REQUIRED_ARGS: dict[str, frozenset[str]] = {
     "cancel_coding_task": frozenset({"task_id"}),
     "show_diff": frozenset({"task_id"}),
     "navigate_to": frozenset({"file_path"}),
+    "call_mcp_tool": frozenset({"server", "tool", "arguments"}),
 }
 BINDING_KEYS: frozenset[str] = frozenset({"workspace", "context_snapshot_id", "snapshot_id", "client_request_id", "editor_snapshot"})
 SUBMIT_MODES_FROM_MOSHI: frozenset[str] = frozenset({"ask", "plan"})  # `agent` needs G6 + R33 (R6)
@@ -99,6 +101,8 @@ def validate_args(tool: str, args: dict[str, Any]) -> dict[str, Any]:
     for key in REQUIRED_ARGS[tool]:
         if key not in args:
             raise ToolLaneError("missing_arg")
+    if tool == "call_mcp_tool":
+        return _clean_mcp_args(args)
     clean: dict[str, Any] = {}
     for key, value in args.items():
         if not isinstance(value, str) or len(value) > MAX_ARG_CHARS:
@@ -111,8 +115,26 @@ def validate_args(tool: str, args: dict[str, Any]) -> dict[str, Any]:
     return clean
 
 
+def _clean_mcp_args(args: dict[str, Any]) -> dict[str, Any]:
+    """R39 shape check: `server` and `tool` are names; `arguments` is an object within the size cap.
+
+    Schema validation against the server's tools/list happens later, before any approval opens.
+    """
+    for key in ("server", "tool"):
+        value = args[key]
+        if not isinstance(value, str) or not value.strip() or len(value) > MAX_ARG_CHARS:
+            raise ToolLaneError("bad_arg_type")
+    if not isinstance(args["arguments"], dict):
+        raise ToolLaneError("args_not_object")
+    if len(json.dumps(args["arguments"], ensure_ascii=False)) > MAX_ARG_CHARS:
+        raise ToolLaneError("args_too_long")
+    return {"server": args["server"].strip(), "tool": args["tool"].strip(), "arguments": dict(args["arguments"])}
+
+
 def action_label(tool: str, args: dict[str, Any]) -> str:
     """Short visible label for the approval prompt; the reply must contain it (R6)."""
+    if tool == "call_mcp_tool":
+        return f"call {args.get('server', '')} {args.get('tool', '')}".strip()
     base = tool.replace("_", " ")
     task_id = str(args.get("task_id") or "").strip()
     return f"{base} {task_id}" if task_id else base
@@ -162,21 +184,35 @@ class MoshiToolBroker:
             args = validate_args(proposal.tool, proposal.args)
         except ToolLaneError as exc:
             return self._record({"status": "refused", "reason": str(exc)})
+        return self.propose(proposal.tool, args, requires_approval=proposal.requires_approval)
+
+    def propose(self, tool: str, args: dict[str, Any], *, requires_approval: bool) -> dict[str, Any]:
+        """Run or hold one VALIDATED proposal. Callers: `offer` (TOOL text) and the R38 spoken grammar."""
         with self._lock:
             if self._closed:
                 return self._record({"status": "refused", "reason": "session_closed"})
-            if not proposal.requires_approval:
-                return self._record(self._execute(proposal.tool, args))
+            if not requires_approval:
+                return self._record(self._execute(tool, args))
             view = self._runner.pending_approval_view()
             if self._pending is not None or view.get("pending"):
                 return self._record({"status": "refused", "reason": "approval_already_pending"})
-            if proposal.tool == "submit_coding_task":
+            binding = ""
+            if tool == "call_mcp_tool":
+                # R39: gate + tools/list schema check run before any approval opens.
+                try:
+                    binding = self._runner.mcp_preflight(args["server"], args["tool"], args["arguments"])
+                except VoiceBotError as exc:
+                    return self._record({"status": "refused", "reason": getattr(exc, "code", None) or str(exc)})
+            if tool == "submit_coding_task":
                 args = {**args, "client_request_id": f"moshi-{uuid.uuid4().hex}"}
             request_id = uuid.uuid4().hex
-            label = action_label(proposal.tool, args)
+            label = action_label(tool, args)
             timer = threading.Timer(self._timeout, self._on_timeout, args=(request_id,))
             timer.daemon = True
-            self._pending = {"request_id": request_id, "tool": proposal.tool, "args": args, "label": label, "timer": timer}
+            self._pending = {
+                "request_id": request_id, "tool": tool, "args": args, "label": label, "timer": timer,
+                "binding": binding,
+            }
             timer.start()
             return self._record({
                 "status": "pending_approval",
@@ -185,24 +221,28 @@ class MoshiToolBroker:
                 "spoken": f"Approval needed to {label}. Say approve or deny {label}.",
             })
 
-    def reply(self, text: str) -> dict[str, Any]:
-        """Route a reply to the pending approval only. Exact label plus one of approve/deny (R6)."""
+    def decide(self, decision: str, *, label: str) -> dict[str, Any]:
+        """R38 spoken reply: the parser already matched the exact pending label and one decision word.
+
+        A label that no longer matches the pending request re-prompts and runs nothing, so a late
+        reply can never approve a different or expired action.
+        """
         with self._lock:
             pend = self._pending
             if pend is None:
                 return self._record({"status": "no_pending_approval"})
-            label = pend["label"].lower()
-            clean = (text or "").strip().lower()
-            if label not in clean:
+            if pend["label"].lower() != (label or "").strip().lower():
                 return self._record({"status": "reprompt", "spoken": f"Say approve or deny {pend['label']}."})
-            decision = clean.replace(label, " ", 1)
-            says_yes = re.search(r"\bapprove\b", decision) is not None
-            says_no = re.search(r"\bdeny\b", decision) is not None
-            if NEGATION_RE.search(decision) is not None or says_yes == says_no:
-                return self._record({"status": "reprompt", "spoken": f"Say approve or deny {pend['label']}."})
+            if pend["tool"] == "call_mcp_tool" and decision != "deny":
+                # R6 exact-args binding: the approved (server, tool, arguments) must still hash the same.
+                a = pend["args"]
+                if mcp_binding_hash(a["server"], a["tool"], a["arguments"]) != pend["binding"]:
+                    pend["timer"].cancel()
+                    self._pending = None
+                    return self._record({"status": "refused", "reason": "binding_mismatch", "action": pend["label"]})
             pend["timer"].cancel()
             self._pending = None
-            if says_no:
+            if decision == "deny":
                 return self._record({"status": "denied", "action": pend["label"], "spoken": "Denied. Nothing was executed."})
             execution = self._execute(pend["tool"], pend["args"])
             return self._record({"status": "approved", "action": pend["label"], "execution": execution})

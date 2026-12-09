@@ -72,7 +72,10 @@ def test_pp_t10c_get_moshi_lm_source_q8_order():
     assert "copy_missing_weights = False" in src
     assert "_q8_serve_dtype" in src
     assert "_cast_loaded_tensor" in src
-    assert 'init_device = "meta" if filename is not None and not quantize else device' in src
+    assert 'init_device = "meta"' in src
+    assert 'init_device = "cpu"' in src
+    assert "load_file(filename, device=\"cpu\")" in src
+    assert "cast_dev = torch.device(\"cpu\") if quantize else dev" in src
     assert "cpu_offload is not supported with q8" in src
     off = inspect.getsource(_get_moshi_lm_with_offload)
     assert "_cast_loaded_tensor" in off

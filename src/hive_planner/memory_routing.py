@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from hive_planner.config import RepoPaths
+from hive_planner.text_files import read_text_lf
 
 ROUTING_STATS_FILE = ".hive/memory-routing.json"
 SCHEMA_VERSION = 1
@@ -220,11 +221,8 @@ def _bullet_line_in_markdown(bullet: str, content: str) -> bool:
 def _read_candidates(path: Path) -> str:
     """Read cl-candidates.md as UTF-8 or UTF-16. Unreadable bytes are not rewritten."""
     try:
-        return path.read_text(encoding="utf-8-sig")
-    except UnicodeDecodeError:
-        raw = path.read_bytes()
-        if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-            return raw.decode("utf-16")
+        return read_text_lf(path)
+    except UnicodeError:
         raise ValueError("docs/proposals/cl-candidates.md could not be read") from None
 
 

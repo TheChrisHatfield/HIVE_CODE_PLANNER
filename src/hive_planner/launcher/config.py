@@ -5,6 +5,8 @@ import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from hive_planner.text_files import read_text as _read_json_text
+
 
 def default_config_dir() -> Path:
     from hive_planner.runtime_paths import default_config_dir as _portable_config_dir
@@ -122,6 +124,13 @@ class LauncherConfig:
     project_profiles: dict[str, str] = field(default_factory=dict)
     home_action_groups: list[dict] = field(default_factory=list)
     home_arrange_enabled: bool = False
+    # Larger targets and drag to scroll, for a touch screen (launcher-shell-style R11).
+    # None: no choice saved, so the touch screen decides (R15). True or False: the choice.
+    touch_mode: bool | None = None
+    # Voice panel width in pixels (launcher-shell-style R16). 0: the default width.
+    voice_panel_width: int = 0
+    # Keep the mouse focus where it is when a touch screen is tapped (launcher-shell-style R18). Off by default.
+    touch_keep_focus: bool = False
 
     def normalized_hive_root(self) -> Path:
         from hive_planner.runtime_paths import is_portable_runtime, portable_app_root
@@ -202,27 +211,49 @@ def clear_project_profile_cache(config: LauncherConfig, project_root: Path | str
         config.project_profiles.pop(key, None)
 
 
+def touch_screen_present() -> bool:
+    """True when Windows reports a touch digitizer (GetSystemMetrics SM_MAXIMUMTOUCHES, 95)."""
+    import sys
+
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+
+        return int(ctypes.windll.user32.GetSystemMetrics(95)) > 0
+    except (AttributeError, OSError, ImportError, ValueError):
+        return False
+
+
+def touch_mode_on(cfg: object) -> bool:
+    """The touch setting in force: the saved choice, or the touch screen when no choice is saved (R15)."""
+    value = getattr(cfg, "touch_mode", None)
+    if value is None:
+        return touch_screen_present()
+    return bool(value)
+
+
+def touch_choice_of(cfg: object) -> str:
+    """The Settings choice for touch: "auto" (no saved value), "on" or "off" (R15, R17)."""
+    value = getattr(cfg, "touch_mode", None)
+    if value is None:
+        return "auto"
+    return "on" if value else "off"
+
+
+def touch_mode_from_choice(choice: str) -> bool | None:
+    """The value to save for a Settings choice: None for "auto", so the touch screen decides."""
+    return {"on": True, "off": False}.get(choice)
+
+
+def _read_voice_width(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 0
+    return value if 0 < value <= 2000 else 0
+
+
 def config_path() -> Path:
     return default_config_dir() / "config.json"
-
-
-def _read_json_text(path: Path) -> str:
-    """Read config JSON saved as UTF-8 (with or without BOM) or UTF-16.
-
-    UTF-16 LE without a byte-order mark is still the user's config. Those
-    bytes are valid UTF-8 because the extra bytes are NULs, so a JSON parse
-    failure used to replace the file with defaults.
-    """
-    raw = path.read_bytes()
-    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return raw.decode("utf-16")
-    text = raw.decode("utf-8-sig")
-    if "\x00" not in text:
-        return text
-    try:
-        return raw.decode("utf-16-le")
-    except UnicodeDecodeError:
-        return text
 
 
 def _sync_portable_config_fields(cfg: LauncherConfig) -> bool:
@@ -315,6 +346,9 @@ def load_config() -> LauncherConfig:
         project_profiles=profiles,
         home_action_groups=normalize_home_groups(data.get("home_action_groups")),
         home_arrange_enabled=_read_config_bool(data.get("home_arrange_enabled"), default=False),
+        touch_mode=_read_config_bool(data.get("touch_mode"), default=None),
+        voice_panel_width=_read_voice_width(data.get("voice_panel_width")),
+        touch_keep_focus=_read_config_bool(data.get("touch_keep_focus"), default=False),
     )
     changed = prune_stale_projects(cfg)
     if _sync_portable_config_fields(cfg):

@@ -6,6 +6,7 @@ from pathlib import Path
 from hive_planner.launcher.config import LauncherConfig
 from hive_planner.launcher.mcp_servers import (
     HIVE_PLANNER_MCP_NAME,
+    format_mcp_server_summary,
     hive_planner_mcp_enabled,
     load_mcp_document,
     set_hive_planner_mcp,
@@ -75,6 +76,29 @@ def test_load_mcp_document_readonly_bom_is_a_user_error(tmp_path: Path) -> None:
         assert path.read_bytes() == raw
     finally:
         path.chmod(stat.S_IWRITE | stat.S_IREAD)
+
+
+def test_bom_rewrite_failure_leaves_mcp_json_intact(tmp_path: Path, monkeypatch) -> None:
+    import pytest
+
+    from hive_planner.launcher.mcp_servers import McpConfigError
+
+    cursor = tmp_path / ".cursor"
+    cursor.mkdir()
+    path = cursor / "mcp.json"
+    raw = b"\xef\xbb\xbf" + json.dumps({"mcpServers": {"other": {"command": "npx"}}}).encode("utf-8")
+    path.write_bytes(raw)
+
+    def partial_write(self, data, *args, **kwargs):
+        # Simulate a failed write: the file is truncated and only part of the text lands.
+        with open(self, "w", encoding="utf-8") as fh:
+            fh.write(data[:5])
+        raise OSError("disk full")
+
+    monkeypatch.setattr(Path, "write_text", partial_write)
+    with pytest.raises(McpConfigError, match="BOM"):
+        load_mcp_document(tmp_path)
+    assert path.read_bytes() == raw
 
 
 def test_disable_clears_leftover_enabled_true() -> None:
@@ -233,3 +257,73 @@ def test_run_project_ci_check_uses_code_workspace_folder(tmp_path: Path, monkeyp
     result = run_project_ci_check(workspace)
     assert seen == [folder.resolve()]
     assert result.get("error") != "Directory not found"
+
+
+def test_peek_reports_non_list_args_instead_of_dropping_them(tmp_path: Path) -> None:
+    cursor = tmp_path / ".cursor"
+    cursor.mkdir()
+    (cursor / "mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    HIVE_PLANNER_MCP_NAME: {"command": "py", "args": "-m hive_planner mcp-serve"}
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    peeked = peek_hive_planner_mcp(tmp_path, LauncherConfig(python_executable="py -3.11"))
+    assert peeked["ok"] is False
+    assert "args" in str(peeked["error"])
+    assert "launch_snippet" not in peeked
+
+
+def test_peek_lists_other_mcp_servers_without_env(tmp_path: Path) -> None:
+    cursor = tmp_path / ".cursor"
+    cursor.mkdir()
+    (cursor / "mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "runpod": {
+                        "command": "npx",
+                        "args": ["-y", "runpod"],
+                        "env": {"RUNPOD_API_KEY": "secret-should-not-appear"},
+                    },
+                    HIVE_PLANNER_MCP_NAME: {
+                        "command": "py",
+                        "args": ["-m", "hive_planner", "mcp-serve"],
+                        "disabled": True,
+                        "enabled": False,
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    peeked = peek_hive_planner_mcp(tmp_path, LauncherConfig(python_executable="py -3.11"))
+    assert peeked["ok"] is True
+    names = [row["name"] for row in peeked["servers"]]
+    assert names == [HIVE_PLANNER_MCP_NAME, "runpod"]
+    by_name = {row["name"]: row for row in peeked["servers"]}
+    assert by_name["runpod"]["enabled"] is True
+    assert by_name[HIVE_PLANNER_MCP_NAME]["enabled"] is False
+    summary = format_mcp_server_summary(peeked["servers"])
+    assert "runpod (on) npx" in summary
+    assert f"{HIVE_PLANNER_MCP_NAME} (off) py" in summary
+    assert "secret-should-not-appear" not in summary
+    assert "env" not in by_name["runpod"]
+
+
+def test_format_mcp_server_summary_empty() -> None:
+    assert format_mcp_server_summary([]) == "Servers: none"
+
+
+def test_disable_with_no_entry_does_not_invent_one(tmp_path: Path) -> None:
+    result = run_set_hive_planner_mcp(
+        tmp_path, LauncherConfig(python_executable="py -3.11"), enabled=False
+    )
+    assert result["ok"] is True
+    assert result["enabled"] is False
+    doc = load_mcp_document(tmp_path)
+    assert HIVE_PLANNER_MCP_NAME not in doc["mcpServers"]

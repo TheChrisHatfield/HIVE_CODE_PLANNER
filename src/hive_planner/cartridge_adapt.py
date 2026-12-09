@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -10,6 +9,8 @@ from pathlib import Path
 from hive_planner.cartridge_promote import _is_cartridge_draft
 from hive_planner.config import FEATURE_ID_RE, RepoPaths, validate_feature_id
 from hive_planner.delta_emit import DRAFT_MARKER
+from hive_planner.fs_links import is_reparse_dir as _is_reparse_dir
+from hive_planner.text_files import read_json_object, read_text_lf
 from hive_planner.translator import DRAFT_BANNER, classify_segment, segment_text
 
 STANDARD_LAYER_FILES = frozenset({"holistic.md", "macro.md", "memory.md"})
@@ -117,13 +118,8 @@ def infer_feature_id(
 def _read_markdown(path: Path) -> str | None:
     """Read a note as UTF-8 or UTF-16. Unreadable bytes stay unread."""
     try:
-        return path.read_text(encoding="utf-8-sig")
-    except UnicodeDecodeError:
-        raw = path.read_bytes()
-        if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-            return raw.decode("utf-16")
-        return None
-    except OSError:
+        return read_text_lf(path)
+    except (OSError, UnicodeError):
         return None
 
 
@@ -142,30 +138,17 @@ def _filename_layer_hint(filename: str) -> LayerName | None:
 
 
 def _load_manifest_layer_map(cart_root: Path) -> dict[str, LayerName]:
-    manifest_path = cart_root / "manifest.json"
-    if not manifest_path.is_file():
+    data = read_json_object(cart_root / "manifest.json") or {}
+    layer_map = data.get("layer_map")
+    # A list or a string here is not a map. Calling .items() on it crashed the import.
+    if not isinstance(layer_map, dict):
         return {}
-    try:
-        data = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    layer_map = data.get("layer_map") or {}
     result: dict[str, LayerName] = {}
     for key, value in layer_map.items():
         layer = str(value).strip().lower()
         if layer in {"holistic", "macro", "micro", "memory", "specseed"}:
             result[str(key).replace("\\", "/")] = layer
     return result
-
-
-def _load_manifest(cart_root: Path) -> dict | None:
-    manifest_path = cart_root / "manifest.json"
-    if not manifest_path.is_file():
-        return None
-    try:
-        return json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
 
 
 def _is_standard_layer_path(rel: Path) -> bool:
@@ -244,21 +227,6 @@ def import_needs_cartridge_adapt(paths: RepoPaths, written: list[str]) -> bool:
     return False
 
 
-def _is_reparse_dir(path: Path) -> bool:
-    """True for a symlink or a Windows junction.
-
-    Junctions are not symlinks, so a recursive glob follows them and adapts
-    markdown that is not in this cartridge.
-    """
-    if path.is_symlink():
-        return True
-    try:
-        attrs = path.lstat().st_file_attributes  # type: ignore[attr-defined]
-    except (AttributeError, OSError):
-        return False
-    return bool(attrs & 0x400)
-
-
 def _markdown_in_cartridge(cart: Path) -> list[Path]:
     found: list[Path] = []
 
@@ -290,7 +258,6 @@ def adapt_cartridge_for_promote(
     feature = validate_feature_id(feature.strip())
     result = CartridgeAdaptResult(feature=feature)
     cart = paths.cartridge
-    manifest = _load_manifest(cart)
     layer_map = _load_manifest_layer_map(cart)
 
     candidates: list[Path] = []

@@ -4,16 +4,7 @@ from pathlib import Path
 
 from hive_planner.discovery import infer_title
 from hive_planner.models import NormalizeResult
-
-
-def _read_text(path: Path) -> str:
-    try:
-        return path.read_text(encoding="utf-8-sig")
-    except UnicodeDecodeError:
-        raw = path.read_bytes()
-        if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
-            return raw.decode("utf-16")
-        raise
+from hive_planner.text_files import read_text_lf as _read_text
 
 
 def _fence(text: str) -> str:

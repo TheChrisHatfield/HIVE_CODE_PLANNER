@@ -22,11 +22,14 @@ from hive_planner.bootstrap import BootstrapError, init_project
 from hive_planner.ci_handoff import run_ci_check
 from hive_planner.config import SUPPORTED_EXTENSIONS, RepoPaths, is_repo_root, validate_feature_id
 from hive_planner.emitter import emit_cartridge
+from hive_planner.fs_links import is_reparse_dir as _is_reparse_dir
+from hive_planner.fs_links import walk_files
 from hive_planner.launcher.config import LauncherConfig
 from hive_planner.map_sync import sync_impact_maps
 from hive_planner.pipeline import ingest
 from hive_planner.project_profile import read_project_profile
 from hive_planner.spec_drift import parse_active_feature, repair_agents_active_feature
+from hive_planner.text_files import decode_text_flagged, lf_newlines, read_text
 
 GITHUB_ARCHIVE_MAX_BYTES = 2 * 1024 * 1024 * 1024
 GITHUB_ARCHIVE_MAX_EXTRACTED_BYTES = 10 * 1024 * 1024 * 1024
@@ -117,14 +120,13 @@ def _python_command(config: LauncherConfig) -> list[str]:
 
 
 def _hidden_subprocess_kwargs() -> dict:
-    """Prevent console/PowerShell windows from flashing on Windows."""
+    """Prevent console windows from flashing on Windows.
+
+    Do not set STARTF_USESHOWWINDOW. On Windows 11 that still opens Windows Terminal.
+    """
     if sys.platform != "win32":
         return {}
-    startupinfo = subprocess.STARTUPINFO()
-    startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-    startupinfo.wShowWindow = subprocess.SW_HIDE
     return {
-        "startupinfo": startupinfo,
         "creationflags": subprocess.CREATE_NO_WINDOW,
     }
 
@@ -543,30 +545,11 @@ def is_code_workspace_file(path: Path) -> bool:
 
 
 def _read_workspace_text(workspace_file: Path) -> str | None:
-    """Read a workspace file saved as UTF-8 or UTF-16.
-
-    UTF-16 LE without a byte-order mark still decodes as UTF-8, with a null
-    between every character, so the folder list used to come back empty.
-    """
+    """Read a workspace file saved as UTF-8 or UTF-16. Unreadable bytes return None."""
     try:
-        raw = workspace_file.read_bytes()
-    except OSError:
+        return read_text(workspace_file)
+    except (OSError, UnicodeError):
         return None
-    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-        try:
-            return raw.decode("utf-16")
-        except UnicodeError:
-            return None
-    try:
-        text = raw.decode("utf-8-sig")
-    except UnicodeError:
-        text = ""
-    if "\x00" not in text:
-        return text
-    try:
-        return raw.decode("utf-16-le")
-    except UnicodeError:
-        return text or None
 
 
 def _loads_workspace_json(text: str):
@@ -894,7 +877,6 @@ def _repair_active_feature_if_spec_ready(paths):
     from hive_planner.spec_drift import (
         AgentsRepairResult,
         infer_repairable_active_feature,
-        repair_agents_active_feature,
         spec_creation_gaps,
     )
 
@@ -1438,7 +1420,7 @@ def run_cl_migrate(project_root: Path, *, remove_marketplace_plugin: bool = Fals
             "hints": ["Verify the marketplace plugin path before removal."],
         }
     payload = report.to_dict()
-    from hive_planner.cl_runtime import requires_cursor_plugin, resolve_cl_runtime
+    from hive_planner.cl_runtime import requires_ide_plugin, resolve_cl_runtime
 
     runtime = resolve_cl_runtime(project_root)
     payload["cl_runtime"] = runtime
@@ -1452,7 +1434,7 @@ def run_cl_migrate(project_root: Path, *, remove_marketplace_plugin: bool = Fals
             payload["hints"] = [
                 "Marketplace plugin removed; fix AGENTS.md lint issues and re-run migrate to merge Learned Workspace Facts.",
             ]
-        elif not requires_cursor_plugin(runtime):
+        elif not requires_ide_plugin(runtime):
             payload["hints"] = [
                 "Headless runtime: fix warnings above, then use agents-propose/agents-apply for memory promotion.",
             ]
@@ -1741,16 +1723,9 @@ def run_project_bug_hunt_install(
     """Install the chat-triggered bug-hunt script into a linked project."""
     from hive_planner.bug_hunt import BugHuntError, install_bug_hunt, missing_bug_hunt_artifacts
 
-    target = project_root.resolve()
-    if not target.exists():
-        return {"ok": False, "error": "Path does not exist"}
-    if target.is_file() and target.suffix.lower() == ".code-workspace":
-        folder = resolve_linked_project_root(target)
-        if folder is None:
-            return {"ok": False, "error": "Workspace file has no folder on disk"}
-        target = folder
-    if not target.is_dir():
-        return {"ok": False, "error": "Path is not a project directory"}
+    target, error = linked_install_directory(project_root)
+    if error:
+        return {"ok": False, "error": error}
     try:
         installed = install_bug_hunt(
             target,
@@ -2151,7 +2126,7 @@ def run_project_implementation_loop_accept(project_root: Path, role: str) -> dic
 
 
 def run_project_implementation_loop_commit(project_root: Path) -> dict:
-    """Commit after checker and reviewer pass (same as CLI `implementation-loop commit`)."""
+    """Commit after checker pass (same as CLI `implementation-loop commit`)."""
     from hive_planner.implementation_loop import CoordinatorError, coordinator_commit
 
     target, error = linked_install_directory(project_root)
@@ -2194,6 +2169,7 @@ def peek_hive_planner_mcp(project_root: Path, config: LauncherConfig) -> dict:
         format_mcp_invocation,
         hive_planner_mcp_enabled,
         hive_planner_stdio_launch,
+        list_mcp_servers,
         load_mcp_document,
         mcp_config_path,
     )
@@ -2253,6 +2229,7 @@ def peek_hive_planner_mcp(project_root: Path, config: LauncherConfig) -> dict:
         "launch_args": args,
         "launch_snippet": snippet,
         "entry": entry if isinstance(entry, dict) else None,
+        "servers": list_mcp_servers(doc),
     }
 
 
@@ -2306,49 +2283,9 @@ def _cartridge_import_allowed(rel: Path) -> bool:
     return name.endswith(".mdc.seed")
 
 
-def _is_reparse_dir(path: Path) -> bool:
-    """True for a symlink or a Windows junction.
-
-    Junctions are not symlinks. Following one copies files that are not in
-    the cartridge folder.
-    """
-    if path.is_symlink():
-        return True
-    try:
-        attrs = path.lstat().st_file_attributes  # type: ignore[attr-defined]
-    except (AttributeError, OSError):
-        return False
-    return bool(attrs & 0x400)
-
-
 def _cartridge_import_files(root: Path) -> list[Path]:
     """Files under a cartridge folder, without re-entering a directory junction."""
-    found: list[Path] = []
-    seen: set[Path] = set()
-
-    def scan(current: Path) -> None:
-        try:
-            key = current.resolve()
-        except OSError:
-            return
-        if key in seen:
-            return
-        seen.add(key)
-        try:
-            entries = list(current.iterdir())
-        except OSError:
-            return
-        for path in entries:
-            if path.is_dir():
-                if _is_reparse_dir(path):
-                    continue
-                scan(path)
-                continue
-            if path.is_file():
-                found.append(path)
-
-    scan(root)
-    return sorted(found)
+    return sorted(walk_files(root, _is_reparse_dir))
 
 
 def _stage_context_sources(
@@ -2498,16 +2435,9 @@ def _load_json_object(path: Path) -> dict | None:
     """
     if not path.is_file():
         return None
-    utf16 = False
     try:
-        text = path.read_text(encoding="utf-8-sig")
-    except UnicodeDecodeError:
-        try:
-            text = path.read_text(encoding="utf-16")
-        except (OSError, UnicodeError):
-            return None
-        utf16 = True
-    except OSError:
+        text, utf16 = decode_text_flagged(path.read_bytes())
+    except (OSError, UnicodeError):
         return None
     try:
         data = json.loads(text)
@@ -2516,7 +2446,7 @@ def _load_json_object(path: Path) -> dict | None:
     if not isinstance(data, dict):
         return None
     if utf16:
-        path.write_text(text, encoding="utf-8", newline="\n")
+        path.write_text(lf_newlines(text), encoding="utf-8", newline="\n")
     return data
 
 
@@ -2581,6 +2511,7 @@ def run_cartridge_load_sources(
     promote: bool = True,
     force_promote: bool = False,
     mark_emitted_draft: bool = False,
+    ocr_pdf: bool = True,
 ) -> dict:
     target, error = linked_install_directory(project_root)
     if error:
@@ -2627,7 +2558,13 @@ def run_cartridge_load_sources(
     if not copied:
         return {"ok": False, "error": "No supported source files were copied.", "warnings": warnings}
 
-    ingest_report = ingest(paths, embed=embed)
+    from hive_planner.ocr_runtime import ocr_pdf_enabled
+
+    ocr_token = ocr_pdf_enabled.set(ocr_pdf)
+    try:
+        ingest_report = ingest(paths, embed=embed)
+    finally:
+        ocr_pdf_enabled.reset(ocr_token)
     warnings = warnings + list(ingest_report.warnings)
 
     from hive_planner.indexer import load_document_index
@@ -2891,7 +2828,7 @@ def run_source4s_upload(
 
 def cl_runtime_status_label(project_root: Path) -> str:
     from hive_planner.agent_handoff import resolve_agent_handoff_mode, AGENT_HANDOFF_UNIFIED
-    from hive_planner.cl_runtime import requires_cursor_plugin, resolve_cl_runtime
+    from hive_planner.cl_runtime import requires_ide_plugin, resolve_cl_runtime
 
     root, error = linked_install_directory(project_root)
     if error or root is None:
@@ -2899,8 +2836,8 @@ def cl_runtime_status_label(project_root: Path) -> str:
     if resolve_agent_handoff_mode(root) != AGENT_HANDOFF_UNIFIED:
         return "\u2014"
     runtime = resolve_cl_runtime(root)
-    if requires_cursor_plugin(runtime):
-        return "cursor (plugin)"
+    if requires_ide_plugin(runtime):
+        return "ide (plugin)"
     if runtime == "external":
         return "external (CLI)"
     return "headless (CLI)"
@@ -3279,7 +3216,7 @@ def resolve_cursor_cli_launch(cursor_path: str) -> tuple[list[str], dict[str, st
 def _cursor_launch_prefix_error(prefix: list[str]) -> str | None:
     """Return an error if the launch argv cannot run; None when it looks runnable."""
     if not prefix:
-        return "Cursor launch command is empty"
+        return "IDE launch command is empty"
     argv0 = prefix[0]
     lowered = Path(argv0).name.lower()
     if lowered in {"cmd", "cmd.exe"}:
@@ -3287,9 +3224,9 @@ def _cursor_launch_prefix_error(prefix: list[str]) -> str | None:
             return None
         return "cmd.exe not found on PATH"
     if not Path(argv0).is_file():
-        return f"Cursor executable not found: {argv0}"
+        return f"IDE executable not found: {argv0}"
     if len(prefix) >= 2 and str(prefix[1]).lower().endswith("cli.js") and not Path(prefix[1]).is_file():
-        return f"Cursor CLI not found: {prefix[1]}"
+        return f"IDE CLI not found: {prefix[1]}"
     return None
 
 
@@ -3316,8 +3253,8 @@ def open_in_cursor(project_root: Path, *, config: LauncherConfig | None = None) 
         return {
             "ok": False,
             "error": (
-                "Cursor not found. Install Cursor, add the cursor CLI to PATH, "
-                "or set Cursor executable in Settings."
+                "IDE not found. Install your IDE, add its command to PATH, "
+                "or set IDE executable in Settings."
             ),
         }
     prefix, extra_env = resolve_cursor_cli_launch(cursor_exe)
@@ -3325,7 +3262,9 @@ def open_in_cursor(project_root: Path, *, config: LauncherConfig | None = None) 
     if prefix_error:
         return {"ok": False, "error": prefix_error}
     # --classic: Cursor 3.x opens the editor workspace instead of Agents/Glass.
-    cmd = [*prefix, "--classic", str(launch_path)]
+    # Another IDE set in Settings does not know that flag, so it gets the path alone.
+    classic = ["--classic"] if Path(cursor_exe).stem.lower() == "cursor" else []
+    cmd = [*prefix, *classic, str(launch_path)]
     env = os.environ.copy()
     env.update(extra_env)
     try:

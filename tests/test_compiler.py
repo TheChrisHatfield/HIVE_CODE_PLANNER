@@ -78,6 +78,8 @@ def test_ingest_keeps_index_when_processing_fails(tmp_path: Path, monkeypatch: p
 
     import hive_planner.pipeline as pipeline_module
 
+    # Unchanged files are reused without re-reading; edit bad.md so it is re-processed and fails.
+    bad.write_text("# Bad\n\ncontent changed\n", encoding="utf-8")
     monkeypatch.setattr(pipeline_module, "normalize_document", flaky_normalize)
     report = pipeline_module.ingest(paths)
     assert report.skipped == 1

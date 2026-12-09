@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from hive_planner.voice_acp import DEFER
 from hive_planner.voice_task import VoiceTaskRunner
 from voice_turn_support import make_repo, make_runner, wait_for, wait_task_state, wait_task_terminal
 
@@ -133,6 +134,110 @@ def test_plan_and_question_kinds_are_distinct_approvals(runner):
     assert task.approvals[-1]["detail"] == "the second one"
     assert "the second one" in task.evidence.written_result
     assert '"outcome": "selected"' in task.evidence.written_result
+
+
+def _manual_approval_task(r: VoiceTaskRunner):
+    """A task with no provider prompt behind it, so the test drives the permission handler directly."""
+    with r._lock:
+        return r._new_task(text="manual", file_path="", mode="ask", client_request_id="", queue_id=None)
+
+
+def _spy_provider_reply(r: VoiceTaskRunner) -> list:
+    """Record each reply the runner sends back to the provider for the pending approval."""
+    sent: list = []
+    client = r._pending_approval["client"]
+    client.reply = lambda _server_request_id, payload: sent.append(payload)
+    return sent
+
+
+def test_approve_never_selects_allow_always_when_allow_once_is_offered(repo):
+    r = make_runner(repo)
+    try:
+        out = r.submit("hello", client_request_id="warm-d1")
+        assert wait_task_terminal(r, out["task_id"]) == "completed"
+        task = _manual_approval_task(r)
+        r._transition(task, "running", "test_running")
+        result = r._on_permission({
+            "toolCall": {"title": "edit src/app.py", "kind": "edit"},
+            "options": [
+                {"optionId": "always", "kind": "allow_always"},
+                {"optionId": "once", "kind": "allow_once"},
+            ],
+        })
+        assert result is DEFER
+        sent = _spy_provider_reply(r)
+        reply = r.reply_approval("approve edit src/app.py")
+        assert reply["status"] == "approved"
+        assert task.approvals[-1]["status"] == "approved"
+        assert sent == [{"outcome": {"outcome": "selected", "optionId": "once"}}]
+    finally:
+        r.close()
+
+
+def test_approve_with_only_allow_always_offered_is_denied_not_granted(repo):
+    r = make_runner(repo)
+    try:
+        out = r.submit("hello", client_request_id="warm-d1b")
+        assert wait_task_terminal(r, out["task_id"]) == "completed"
+        task = _manual_approval_task(r)
+        r._transition(task, "running", "test_running")
+        result = r._on_permission({
+            "toolCall": {"title": "edit src/app.py", "kind": "edit"},
+            "options": [{"optionId": "always", "kind": "allow_always"}],
+        })
+        assert result is DEFER
+        sent = _spy_provider_reply(r)
+        reply = r.reply_approval("approve edit src/app.py")
+        assert reply["status"] == "denied"
+        assert task.approvals[-1]["status"] == "denied"
+        assert task.approvals[-1]["detail"] == "no_allow_option"
+        assert sent == [{"outcome": {"outcome": "cancelled"}}]
+    finally:
+        r.close()
+
+
+@pytest.mark.parametrize("tool_kind", ["edit", "execute", "delete"])
+def test_question_label_on_a_write_tool_still_needs_write_approval(repo, tool_kind):
+    """D2: a provider `question` label cannot bypass write approval on a file or command tool."""
+    r = make_runner(repo)
+    try:
+        out = r.submit("hello", client_request_id=f"d2-{tool_kind}")
+        assert wait_task_terminal(r, out["task_id"]) == "completed"
+        task = _manual_approval_task(r)
+        r._transition(task, "running", "test_running")
+        result = r._on_permission({
+            "kind": "question",
+            "toolCall": {"title": "run it", "kind": tool_kind, "toolCallId": f"tc-{tool_kind}"},
+            "options": [{"optionId": "once", "kind": "allow_once"}],
+        })
+        assert result is DEFER
+        assert r._pending_approval["kind"] == "write_or_command"
+        sent = _spy_provider_reply(r)
+        # An answer is not an approval: the write stays unapproved and nothing is selected.
+        assert r.reply_approval("the second one")["status"] == "reprompt"
+        assert sent == []
+        assert r.reply_approval("deny run it")["status"] == "denied"
+        assert sent == [{"outcome": {"outcome": "cancelled"}}]
+    finally:
+        r.close()
+
+
+def test_question_label_on_a_read_tool_is_still_a_question(repo):
+    r = make_runner(repo)
+    try:
+        out = r.submit("hello", client_request_id="d2-read")
+        assert wait_task_terminal(r, out["task_id"]) == "completed"
+        task = _manual_approval_task(r)
+        r._transition(task, "running", "test_running")
+        r._on_permission({
+            "kind": "question",
+            "toolCall": {"title": "which file", "kind": "read"},
+            "options": [{"optionId": "once", "kind": "allow_once"}],
+        })
+        assert r._pending_approval["kind"] == "question"
+        assert r.reply_approval("the second one")["status"] == "answered"
+    finally:
+        r.close()
 
 
 def test_pending_approval_holds_queued_follow_ups(runner):

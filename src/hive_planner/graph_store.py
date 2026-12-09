@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from hive_planner.config import RepoPaths
+from hive_planner.text_files import decode_text_flagged as _decode_store_bytes
 
 SCHEMA_VERSION = "shared-graph.v1"
 
@@ -151,24 +152,6 @@ def validate_edge(obj: dict[str, Any], *, default_status: str = "staging") -> di
 def _jsonl_path(paths: RepoPaths, tier: Tier, kind: Literal["nodes", "edges"]) -> Path:
     base = paths.shared_memory_staging if tier == "staging" else paths.shared_memory_permanent
     return base / f"{kind}.jsonl"
-
-
-def _decode_store_bytes(raw: bytes) -> tuple[str, bool]:
-    """Return the store text and whether it was UTF-16 and must be rewritten.
-
-    UTF-16 LE without a byte-order mark is still valid UTF-8, because the
-    extra bytes are NULs. Appending a UTF-8 row onto that file drops the
-    rows already stored.
-    """
-    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return raw.decode("utf-16"), True
-    text = raw.decode("utf-8-sig")
-    if b"\x00" not in raw:
-        return text, False
-    try:
-        return raw.decode("utf-16-le"), True
-    except UnicodeDecodeError:
-        return text, False
 
 
 def _read_json_text(path: Path) -> str:

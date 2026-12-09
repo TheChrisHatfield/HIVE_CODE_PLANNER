@@ -4,6 +4,7 @@ import ast
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 SRC = (
@@ -72,6 +73,8 @@ def test_importing_the_module_does_not_start_main() -> None:
 
 
 def test_cuda_warmup_synchronizes_the_model_device(monkeypatch) -> None:
+    if (not torch.cuda.is_available()) or torch.cuda.device_count() < 2:
+        pytest.skip("cuda:1 is not present")
     called: list[object] = []
     monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: called.append(device))
     _warmup()(_state("cuda:1"))

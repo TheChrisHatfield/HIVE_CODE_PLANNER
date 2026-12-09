@@ -131,9 +131,16 @@ def test_unlabelled_tool_kind_with_write_command_fails_closed(kind):
 
 
 @_pytest.mark.parametrize("kind", ["read", "search", "fetch", "think"])
-def test_read_only_kinds_are_never_writes(kind):
-    # A search query that merely contains a `>` is not a file write.
-    assert _Runner._is_write_call(kind, "find a > b") is False
+def test_read_only_kinds_without_a_command_are_not_writes(kind):
+    # A read/search tool carries no shell command, so it cannot write a file.
+    assert _Runner._is_write_call(kind, None) is False
+
+
+@_pytest.mark.parametrize("kind", ["read", "search", "fetch", "think", "switch_mode"])
+def test_read_only_kind_with_shell_write_command_is_a_write(kind):
+    # D3: a shell write mislabelled as a read kind must still be counted as a write.
+    assert _Runner._is_write_call(kind, "echo changed > src/app.py") is True
+    assert _Runner._is_write_call(kind, "find a > b") is True  # `find ... > b` writes file b
 
 
 def test_plain_read_command_under_unlabelled_kind_is_not_a_write():

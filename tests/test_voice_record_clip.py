@@ -89,6 +89,28 @@ def test_clip_stats_reports_peak_and_flags_silence(tmp_path: Path) -> None:
     assert stats_loud["sample_rate"] == 16000
 
 
+def test_two_clips_saved_on_the_same_clock_tick_are_both_kept(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The Windows clock moves in steps of about a millisecond. The second clip overwrote the first."""
+    from datetime import datetime as real_datetime
+
+    class FrozenClock:
+        @staticmethod
+        def now() -> real_datetime:
+            return real_datetime(2026, 12, 7, 15, 0, 0, 123456)
+
+    monkeypatch.setattr(clip, "datetime", FrozenClock)
+
+    paths = [clip.save_clip(bytes([n]) * 4, tmp_path) for n in (1, 2, 3)]
+
+    assert [p.name for p in paths] == [
+        "clip-20261207-150000-123456.wav",
+        "clip-20261207-150000-123456-2.wav",
+        "clip-20261207-150000-123456-3.wav",
+    ]
+    assert [p.read_bytes() for p in paths] == [bytes([n]) * 4 for n in (1, 2, 3)]
+    assert sorted(tmp_path.glob("clip-*.wav")) == sorted(paths)
+
+
 def test_main_returns_2_on_silent_clip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
     _patch_recorder(monkeypatch, FakeSoundDevice([_tone_block(0)]))
 

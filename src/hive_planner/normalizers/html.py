@@ -4,6 +4,7 @@ from pathlib import Path
 
 from hive_planner.models import NormalizeResult
 from hive_planner.normalizers import EmptySourceError, MissingDependencyError
+from hive_planner.text_files import read_text_lf as _read_text
 
 _BLOCK_TAGS = ("h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "table")
 
@@ -32,16 +33,6 @@ def _should_skip_element(element) -> bool:
     if element.find_parent(["td", "th", "table"]):
         return True
     return False
-
-
-def _read_text(path: Path) -> str:
-    try:
-        return path.read_text(encoding="utf-8-sig")
-    except UnicodeDecodeError:
-        raw = path.read_bytes()
-        if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
-            return raw.decode("utf-16")
-        raise
 
 
 def normalize_html(file_path: Path) -> NormalizeResult:

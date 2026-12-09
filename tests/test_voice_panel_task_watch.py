@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 import tkinter as tk
@@ -10,8 +11,21 @@ from pathlib import Path
 import pytest
 
 from hive_planner.launcher import voice_panel, voice_panel_controller as vpc
-from hive_planner.launcher.voice_panel import GREETING, LISTENING_GREETING, VoicePanel
+from hive_planner.launcher.voice_panel import CONNECTING_GREETING, GREETING, LISTENING_GREETING, VoicePanel
 from hive_planner.launcher.voice_panel_controller import VoicePanelController
+from hive_planner.voice_stt import STT_PIN_PROVIDER
+
+
+class _FakeMicIO:
+    # The controller opens the mic before the listen gate (UX-1); a bare object() lacks open().
+    def open(self):
+        return None
+
+    def close(self):
+        return None
+
+    def set_muted(self, _muted):
+        return None
 
 
 class _Post:
@@ -267,6 +281,123 @@ def test_refusal_message_is_not_overwritten_while_label_is_unchanged(root) -> No
     root.update()
 
 
+def test_gate_refusal_reaches_panel_message_and_clears_listening(root, tmp_path: Path) -> None:
+    # D17: the Moshi gate runs on the worker thread, so its refusal arrives after the mic click returned.
+    # The panel must show that refusal and drop the "listening" label.
+    cfg_dir = tmp_path / ".hive" / "voice-bot"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "config.json").write_text(
+        json.dumps({"voice_layer": "moshi", "stt_provider": STT_PIN_PROVIDER}), encoding="utf-8"
+    )
+    ctrl = VoicePanelController(
+        lambda: tmp_path,
+        talk_fn=lambda *a, **k: {},
+        io_factory=lambda device: _FakeMicIO(),
+        listen_gate=lambda cfg: "moshi_unreachable",
+    )
+    panel = VoicePanel(root, on_mic=ctrl.on_mic, task_text=ctrl.task_text, notice_feed=ctrl.notice_feed)
+    panel._toggle_listening()
+    _wait_for(lambda: bool(ctrl.call_notices) and ctrl.mic_active is False)
+    panel._animate()
+    labels = _labels(panel)
+    assert any(t == vpc.moshi_mic_gate_notice("moshi_unreachable") for t in labels)
+    assert panel.listening is False
+    assert LISTENING_GREETING not in labels
+    panel.destroy()
+    root.update()
+
+
+def _write_moshi_config(tmp_path: Path) -> None:
+    cfg_dir = tmp_path / ".hive" / "voice-bot"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "config.json").write_text(
+        json.dumps({"voice_layer": "moshi", "stt_provider": STT_PIN_PROVIDER}), encoding="utf-8"
+    )
+
+
+def test_mic_shows_connecting_until_refused_gate_answers(root, tmp_path: Path) -> None:
+    # UX-1: a dead Moshi server used to flash "Listening..." for about 2 s. The panel now shows
+    # "Connecting..." while the gate probes, and only the refusal notice ends it.
+    _write_moshi_config(tmp_path)
+    release = threading.Event()
+
+    def slow_refusal(cfg):
+        release.wait(5.0)
+        return "moshi_unreachable"
+
+    ctrl = VoicePanelController(
+        lambda: tmp_path,
+        talk_fn=lambda *a, **k: {},
+        io_factory=lambda device: _FakeMicIO(),
+        listen_gate=slow_refusal,
+    )
+    panel = VoicePanel(
+        root,
+        on_mic=ctrl.on_mic,
+        task_text=ctrl.task_text,
+        notice_feed=ctrl.notice_feed,
+        mic_connecting=lambda: ctrl.mic_connecting,
+    )
+    panel._toggle_listening()
+    panel._animate()
+    labels = _labels(panel)
+    assert CONNECTING_GREETING in labels
+    assert LISTENING_GREETING not in labels
+
+    release.set()
+    _wait_for(lambda: ctrl.mic_connecting is False and bool(ctrl.call_notices))
+    panel._animate()
+    labels = _labels(panel)
+    assert CONNECTING_GREETING not in labels
+    assert LISTENING_GREETING not in labels
+    assert any(t == vpc.moshi_mic_gate_notice("moshi_unreachable") for t in labels)
+    assert panel.listening is False
+    panel.destroy()
+    root.update()
+
+
+def test_accepted_gate_swaps_connecting_for_listening(root, tmp_path: Path) -> None:
+    _write_moshi_config(tmp_path)
+    release = threading.Event()
+
+    def slow_ok(cfg):
+        release.wait(5.0)
+        return None
+
+    def hold_call(*_a, stop, **_k):
+        stop.wait(5.0)  # keep the call open until the panel hangs up
+        return {}
+
+    ctrl = VoicePanelController(
+        lambda: tmp_path,
+        talk_fn=hold_call,
+        io_factory=lambda device: _FakeMicIO(),
+        listen_gate=slow_ok,
+    )
+    panel = VoicePanel(
+        root,
+        on_mic=ctrl.on_mic,
+        task_text=ctrl.task_text,
+        notice_feed=ctrl.notice_feed,
+        mic_connecting=lambda: ctrl.mic_connecting,
+    )
+    panel._toggle_listening()
+    panel._animate()
+    assert CONNECTING_GREETING in _labels(panel)
+
+    release.set()
+    _wait_for(lambda: ctrl.mic_connecting is False)
+    panel._animate()
+    labels = _labels(panel)
+    assert LISTENING_GREETING in labels
+    assert CONNECTING_GREETING not in labels
+    assert panel.listening is True
+
+    panel._toggle_listening()  # mic off: stops the held call (joins the worker)
+    panel.destroy()
+    root.update()
+
+
 def test_app_passes_task_label_getter_to_panel() -> None:
     import inspect
 
@@ -274,4 +405,7 @@ def test_app_passes_task_label_getter_to_panel() -> None:
 
     source = inspect.getsource(launcher_app.HivePlannerApp)
     assert "task_text=self.voice_controller.task_text" in source
+    assert "notice_feed=self.voice_controller.notice_feed" in source  # D17 wiring
+    assert "mic_connecting=lambda: self.voice_controller.mic_connecting" in source  # UX-1 wiring
+    assert "connecting_percent=self.voice_controller.connecting_percent" in source
     assert voice_panel.VoicePanel is launcher_app.VoicePanel

@@ -264,6 +264,18 @@ def test_encoder_packages_ported_into_working_copy():
     assert "squeeze(0)" in src
 
 
+def test_working_copy_loaders_resolve_local_encoder_paths(tmp_path: Path):
+    with _working_moshi():
+        from moshi.models import loaders
+
+        cfg = tmp_path / "config.json"
+        cfg.write_text("{}", encoding="utf-8")
+        assert loaders.hf_get(str(cfg)) == cfg
+        assert loaders.hf_get(cfg) == cfg
+        assert hasattr(loaders, "get_conditioner_provider")
+        assert hasattr(loaders, "get_condition_fuser")
+
+
 def test_pp_t3_rag_context_from_duplex_text_tokens_not_stt():
     with _working_moshi():
         from moshi.inference_utils import turn_manager as tm_mod
@@ -546,6 +558,78 @@ def test_pp_t6_rule_b_taskgroup_wait_steps_zero():
                         last_user_line="",
                     )
                     assert skipped is False
+            assert seen == ["ref-line"]
+
+        asyncio.run(_run())
+
+
+def test_pp_t6_live_loop_labels_user_tokens_and_fires_rule_b():
+    """opus_loop must not force speaker=model; prefixes plus continuation still hand back."""
+    import asyncio
+    import ast
+
+    from hive_planner.voice_moshi_generation import install_duplex_text_speaker
+
+    server_src = (_MOSHI_ROOT / "moshi" / "server.py").read_text(encoding="utf-8")
+    tree = ast.parse(server_src)
+    forced_model = False
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        name = ""
+        if isinstance(func, ast.Attribute):
+            name = func.attr
+        if name != "feed_token":
+            continue
+        for kw in node.keywords:
+            if kw.arg == "speaker" and isinstance(kw.value, ast.Constant) and kw.value.value == "model":
+                forced_model = True
+    assert forced_model is False
+
+    launcher = (Path(__file__).resolve().parents[1] / "scripts" / "personaplex_server.py").read_text(
+        encoding="utf-8"
+    )
+    assert "install_duplex_text_speaker(TurnManager, speaker_from_piece)" in launcher
+
+    with _working_moshi():
+        from moshi.inference_utils.rag_manager import RAGManager
+        from moshi.inference_utils.session_rag import maybe_trigger_rule_b
+        from moshi.inference_utils.turn_manager import TurnManager, speaker_from_piece
+
+        class _StubGen:
+            async def generate_reference_text(self, context, history, **kwargs):
+                return context, "ref-line", 1, "stub"
+
+        seen: list[str] = []
+
+        async def _handle(text, label=""):
+            seen.append(text)
+
+        class LiveTM(TurnManager):
+            pass
+
+        tm = LiveTM()
+        install_duplex_text_speaker(LiveTM, speaker_from_piece)
+        # Live pieces: role prefix then body; a buggy speaker="model" would drop the user line.
+        assert tm.feed_token(42, "user:", speaker="model") is False
+        assert tm.feed_token(43, " what is X", speaker="model") is False
+        handed = tm.feed_token(44, "moshi:", speaker="model")
+        assert handed is True
+        assert tm.last_user_line() == "what is X"
+
+        async def _run():
+            async with RAGManager(_StubGen(), rag_timeout=1.5) as rag:
+                async with asyncio.TaskGroup() as tg:
+                    started = await maybe_trigger_rule_b(
+                        handed,
+                        rag=rag,
+                        task_group=tg,
+                        context_provider=tm.get_context,
+                        handle_reference_fn=_handle,
+                        last_user_line=tm.last_user_line(),
+                    )
+                    assert started is True
             assert seen == ["ref-line"]
 
         asyncio.run(_run())

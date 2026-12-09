@@ -38,10 +38,211 @@ def _controller(root: Path | None, post=None) -> VoicePanelController:
     return VoicePanelController(lambda: root, post=post)
 
 
-def test_mic_start_refused_without_project() -> None:
-    ctrl = _controller(None)
+@pytest.fixture(autouse=True)
+def _isolate_default_hive_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Panel tests must not pick up this machine's Hive checkout PersonaPlex config."""
+    empty = tmp_path / "_isolated_hive_root"
+    empty.mkdir(exist_ok=True)
+    monkeypatch.setattr("hive_planner.runtime_paths.default_hive_root", lambda: empty)
+
+
+def test_portable_hive_root_reads_checkout_voice_config(tmp_path: Path, monkeypatch) -> None:
+    checkout = tmp_path / "HIVE"
+    portable = checkout / "dist" / "HivePlannerPortable"
+    portable.mkdir(parents=True)
+    _write_config(checkout, stt_provider="faster-whisper")
+    monkeypatch.setattr("hive_planner.runtime_paths.default_hive_root", lambda: portable)
+    ctrl = VoicePanelController(lambda: None)
+    cfg, err = ctrl._listen_config_state()
+    assert err is None
+    assert cfg is not None
+    assert cfg.stt_provider == "faster-whisper"
+
+
+def test_linked_project_without_voice_config_uses_hive_personaplex(tmp_path: Path, monkeypatch) -> None:
+    hive = tmp_path / "HIVE"
+    hive.mkdir()
+    project = tmp_path / "proj"
+    project.mkdir()
+    _write_config(
+        hive,
+        speech_child="personaplex",
+        personaplex_src="C:/src",
+        personaplex_weights="C:/w.safetensors",
+        personaplex_mimi="C:/m.safetensors",
+        personaplex_tokenizer="C:/t.model",
+        voice_layer="moshi",
+    )
+    monkeypatch.setattr("hive_planner.runtime_paths.default_hive_root", lambda: hive)
+    ctrl = VoicePanelController(lambda: project)
+    cfg, err = ctrl._listen_config_state()
+    assert err is None
+    assert cfg is not None
+    assert cfg.speech_child == "personaplex"
+    seed, seed_err = ctrl._config_state()
+    assert seed_err is None
+    assert seed is not None
+    assert seed.speech_child == "personaplex"
+
+
+def test_linked_project_voice_config_wins_over_hive_checkout(tmp_path: Path, monkeypatch) -> None:
+    hive = tmp_path / "HIVE"
+    hive.mkdir()
+    project = tmp_path / "proj"
+    project.mkdir()
+    _write_config(
+        hive,
+        speech_child="personaplex",
+        personaplex_src="C:/src",
+        personaplex_weights="C:/w.safetensors",
+        personaplex_mimi="C:/m.safetensors",
+        personaplex_tokenizer="C:/t.model",
+    )
+    _write_config(project, voice_layer="typed")
+    monkeypatch.setattr("hive_planner.runtime_paths.default_hive_root", lambda: hive)
+    ctrl = VoicePanelController(lambda: project)
+    cfg, err = ctrl._listen_config_state()
+    assert err is None
+    assert cfg is not None
+    assert cfg.voice_layer == "typed"
+    assert cfg.speech_child == "moshi_q8"
+
+
+def test_moshi_mic_starts_without_a_project() -> None:
+    started = threading.Event()
+
+    def fake_talk(url, io, *, stop, **_kw):
+        started.set()
+        stop.wait(5.0)
+        return {"error": "", "sent_frames": 1}
+
+    ctrl = VoicePanelController(
+        lambda: None,
+        post=_Recorder(),
+        talk_fn=fake_talk,
+        io_factory=lambda device: _FakeIO(),
+        listen_gate=lambda cfg: None,
+    )
+    assert ctrl.on_mic(True) is None
+    assert started.wait(2.0)
+    assert ctrl.mic_active is True
+    assert any(vpc.CODE_NO_PROJECT in n for n in ctrl.call_notices)
+    assert ctrl.on_mic(False) is None
+    assert ctrl.mic_active is False
+
+
+def test_mic_off_clears_connecting_while_gate_is_blocked() -> None:
+    release = threading.Event()
+
+    def slow_gate(_cfg):
+        release.wait(5.0)
+        return None
+
+    ctrl = VoicePanelController(
+        lambda: None,
+        post=_Recorder(),
+        talk_fn=lambda *_a, **_k: {},
+        io_factory=lambda device: _FakeIO(),
+        listen_gate=slow_gate,
+    )
+    assert ctrl.on_mic(True) is None
+    time.sleep(0.05)
+    assert ctrl.mic_connecting is True
+    ctrl.on_mic(False)
+    assert ctrl.mic_connecting is False
+    release.set()
+
+
+def test_mic_off_during_gate_does_not_post_timeout_notice() -> None:
+    release = threading.Event()
+
+    def slow_gate(_cfg, abort=None):
+        for _ in range(80):
+            if abort is not None and abort():
+                return "moshi_unreachable"
+            if release.wait(0.05):
+                break
+        return "moshi_server_timeout"
+
+    ctrl = VoicePanelController(
+        lambda: None,
+        post=_Recorder(),
+        talk_fn=lambda *_a, **_k: {},
+        io_factory=lambda device: _FakeIO(),
+        listen_gate=slow_gate,
+    )
+    assert ctrl.on_mic(True) is None
+    time.sleep(0.05)
+    ctrl.on_mic(False)
+    release.set()
+    time.sleep(0.2)
+    assert not any("moshi_server_timeout" in n for n in ctrl.call_notices)
+
+
+def test_hangup_during_connecting_drops_held_handshake(monkeypatch) -> None:
+    dropped = {"n": 0}
+    monkeypatch.setattr(vpc, "drop_held_session", lambda: dropped.__setitem__("n", dropped["n"] + 1))
+    release = threading.Event()
+
+    def slow_gate(_cfg, abort=None):
+        release.wait(5.0)
+        return None
+
+    ctrl = VoicePanelController(
+        lambda: None,
+        post=_Recorder(),
+        talk_fn=lambda *_a, **_k: {},
+        io_factory=lambda device: _FakeIO(),
+        listen_gate=slow_gate,
+    )
+    assert ctrl.on_mic(True) is None
+    time.sleep(0.05)
+    ctrl.on_mic(False)
+    assert dropped["n"] >= 1
+    release.set()
+
+
+def test_end_without_project_ends_a_live_moshi_call() -> None:
+    hold = threading.Event()
+
+    def fake_talk(url, io, *, stop, **_kw):
+        hold.set()
+        stop.wait(5.0)
+        return {"error": ""}
+
+    rec = _Recorder()
+    ctrl = VoicePanelController(
+        lambda: None,
+        post=rec,
+        talk_fn=fake_talk,
+        io_factory=lambda device: _FakeIO(),
+        listen_gate=lambda cfg: None,
+    )
+    assert ctrl.on_mic(True) is None
+    assert hold.wait(2.0)
+    result = ctrl.on_end()
+    assert result.ok is True
+    assert result.code == vpc.CODE_CALL_ENDED
+    assert rec.calls == []
+    assert ctrl.mic_active is False
+
+
+def test_mic_refuses_when_project_config_is_invalid(tmp_path: Path) -> None:
+    cfg_dir = tmp_path / ".hive" / "voice-bot"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "config.json").write_text("{not json", encoding="utf-8")
+    started: list[str] = []
+    ctrl = VoicePanelController(
+        lambda: tmp_path,
+        post=_Recorder(),
+        talk_fn=lambda *a, **k: started.append("talk") or {},
+        io_factory=lambda device: _FakeIO(),
+        listen_gate=lambda cfg: started.append("gate") or None,
+    )
     message = ctrl.on_mic(True)
-    assert message and "project" in message.lower()
+    assert message is not None and "invalid" in message.lower()
+    assert ctrl.mic_active is False
+    assert started == []
 
 
 def test_mic_start_refused_when_stt_not_configured(tmp_path: Path) -> None:
@@ -165,10 +366,23 @@ def test_back_target_is_main_shell() -> None:
 
 @pytest.mark.parametrize("start", [True, False])
 def test_on_mic_without_project_never_raises(start: bool) -> None:
-    _controller(None).on_mic(start)
+    VoicePanelController(
+        lambda: None,
+        post=_Recorder(),
+        talk_fn=lambda *a, **k: {"error": ""},
+        io_factory=lambda device: _FakeIO(),
+        listen_gate=lambda cfg: None,
+    ).on_mic(start)
 
 
 # --- T042 slice 5b: side button typed submit (injected post, no socket) -------
+
+
+def _join_typed_submit() -> None:
+    """D18: the typed-mic WAV submit runs on a worker named typed-mic-submit. Wait for it."""
+    for thread in threading.enumerate():
+        if thread.name == "typed-mic-submit":
+            thread.join(5)
 
 
 def _live(ctrl: VoicePanelController, monkeypatch, live: bool = True) -> None:
@@ -401,6 +615,37 @@ def test_start_bridge_spawns_bridge_cli_for_project(tmp_path: Path, monkeypatch)
     assert cwd == str(tmp_path.resolve())
 
 
+def test_start_bridge_reaps_child_when_process_exits_immediately(tmp_path: Path, monkeypatch) -> None:
+    proc = _FakeProc(exit_code=2)
+    spawn = _Spawner(proc)
+    ctrl = _ctrl_with_spawn(tmp_path, spawn)
+    monkeypatch.setattr(ctrl, "bridge_running", lambda: False)
+    result = ctrl.start_bridge()
+    assert result.ok is False
+    assert result.code == vpc.CODE_BRIDGE_START_FAILED
+    assert "exit code 2" in result.message
+    assert ctrl._bridge_proc is None
+    assert proc.stdin.closed is True
+    assert proc.waited is True
+    assert proc.killed is False
+
+
+def test_start_bridge_uses_hive_cli_flag_when_frozen(tmp_path: Path, monkeypatch) -> None:
+    from hive_planner.runtime_paths import FROZEN_CLI_FLAG
+
+    monkeypatch.setattr("hive_planner.runtime_paths.is_frozen", lambda: True)
+    spawn = _Spawner()
+    ctrl = _ctrl_with_spawn(tmp_path, spawn)
+    _live_sequence(ctrl, monkeypatch, [False, True])
+    result = ctrl.start_bridge()
+    assert result.ok is True
+    argv, _cwd = spawn.calls[0]
+    assert FROZEN_CLI_FLAG in argv
+    assert "-m" not in argv
+    assert argv[-2:] == ["voice-bot", "bridge"]
+    assert "--root" in argv
+
+
 def test_start_bridge_refused_when_bridge_already_live(tmp_path: Path, monkeypatch) -> None:
     spawn = _Spawner()
     ctrl = _ctrl_with_spawn(tmp_path, spawn)
@@ -474,6 +719,26 @@ class _FakeRecorder:
         return self.audio
 
 
+def test_hang_up_during_wav_recording_stops_the_recorder_and_sends_nothing(tmp_path: Path, monkeypatch) -> None:
+    """D15: hang-up while the WAV mic runs must stop the recorder, not leave the capture open.
+
+    The recording is discarded (hang-up is not a submit), so no WAV is written and nothing is posted.
+    """
+    _write_config(tmp_path, stt_provider=STT_PIN_PROVIDER, voice_layer="typed")
+    rec = _Recorder(status=200, payload={"status": "running", "task_id": "t-9"})
+    recorder = _FakeRecorder(audio=b"RIFF-fake-wav")
+    ctrl = VoicePanelController(lambda: tmp_path, post=rec, recorder=recorder)
+    _live(ctrl, monkeypatch)
+    assert ctrl.on_mic(True) is None
+    assert recorder.started is True and ctrl.mic_active is True
+    ctrl.on_end()
+    assert recorder.stopped is True, "hang-up left the WAV recorder running"
+    assert ctrl.mic_active is False
+    assert [route for route, _ in rec.calls] == ["/v1/call/end"], "hang-up must not submit the discarded recording"
+    assert ctrl._pending_audio is None
+    assert not (tmp_path / ".hive" / "voice-bot" / "recordings").exists()
+
+
 def test_mic_record_writes_workspace_wav_and_posts_spoken(tmp_path: Path, monkeypatch) -> None:
     _write_config(tmp_path, stt_provider=STT_PIN_PROVIDER, voice_layer="typed")
     rec = _Recorder(status=200, payload={"status": "running", "task_id": "t-9"})
@@ -486,6 +751,7 @@ def test_mic_record_writes_workspace_wav_and_posts_spoken(tmp_path: Path, monkey
     assert ctrl.on_mic(False) is None
     assert recorder.stopped is True
     assert ctrl.mic_active is False
+    _join_typed_submit()
     assert [route for route, _ in rec.calls] == ["/v1/submit/spoken"]
     body = rec.calls[0][1]
     assert body["workspace"] == str(tmp_path.resolve())
@@ -506,6 +772,7 @@ class _FakeIO:
     def __init__(self) -> None:
         self.opened = False
         self.closed = False
+        self.muted = False
 
     def open(self) -> None:
         self.opened = True
@@ -519,8 +786,154 @@ class _FakeIO:
     def play(self, pcm) -> None:
         return None
 
+    def set_muted(self, muted: bool) -> None:
+        self.muted = bool(muted)
+
     def close(self) -> None:
         self.closed = True
+
+
+def test_on_mute_sets_live_io() -> None:
+    fake = _FakeIO()
+    ctrl = VoicePanelController(lambda: None, post=_Recorder(), io_factory=lambda device: fake)
+    ctrl._talk_io = fake
+    assert ctrl.on_mute(True) is True
+    assert fake.muted is True
+    assert ctrl.on_mute(False) is False
+    assert fake.muted is False
+
+
+def test_moshi_start_applies_mute_flag(tmp_path: Path) -> None:
+    fake = _FakeIO()
+    stop_hit = threading.Event()
+
+    def talk_fn(url, io, *, stop, **_kw):  # noqa: ARG001
+        stop_hit.set()
+        stop.wait(2.0)
+        return {}
+
+    ctrl = VoicePanelController(
+        lambda: tmp_path,
+        post=_Recorder(),
+        io_factory=lambda device: fake,
+        talk_fn=talk_fn,
+        listen_gate=lambda cfg: None,  # noqa: ARG005
+    )
+    ctrl.on_mute(True)
+    assert ctrl.on_mic(True) is None
+    assert fake.muted is True
+    ctrl.on_mic(False)
+    assert ctrl.speaker_muted is False
+
+
+def test_mic_off_mutes_and_closes_live_socket_before_join() -> None:
+    from hive_planner.voice_moshi import MoshiSession, close_live_session, drop_live_session, register_live_session
+
+    class _Ws:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    fake = _FakeIO()
+    sess = MoshiSession(_Ws())
+    register_live_session(sess)
+    ctrl = VoicePanelController(lambda: None, post=_Recorder(), io_factory=lambda device: fake)
+    ctrl._talk_io = fake
+    ctrl.mic_active = True
+
+    class _Alive:
+        def is_alive(self) -> bool:
+            return True
+
+        def join(self, timeout=None) -> None:  # noqa: ARG002
+            return None
+
+    ctrl._talk_thread = _Alive()
+    ctrl._talk_stop = threading.Event()
+    try:
+        note = ctrl.on_mic(False)
+        assert note is not None
+        assert fake.muted is True
+        assert sess.closed is True
+        assert ctrl._talk_stop.is_set()
+    finally:
+        drop_live_session(sess)
+        close_live_session()
+
+
+def test_hangup_keeps_mute_while_worker_still_alive() -> None:
+    fake = _FakeIO()
+    ctrl = VoicePanelController(lambda: None, post=_Recorder(), io_factory=lambda device: fake)
+    ctrl._talk_io = fake
+    ctrl.mic_active = True
+    ctrl.on_mute(True)
+
+    class _Alive:
+        def is_alive(self) -> bool:
+            return True
+
+        def join(self, timeout=None) -> None:  # noqa: ARG002
+            return None
+
+    ctrl._talk_thread = _Alive()
+    ctrl._talk_stop = threading.Event()
+    result = ctrl.on_end()
+    assert result.ok is False
+    assert result.code == vpc.CODE_CALL_STILL_SHUTTING_DOWN
+    assert fake.muted is True
+    assert ctrl.speaker_muted is True
+    assert ctrl.mic_active is True
+
+
+def test_hangup_reaps_worker_that_dies_after_join_timeout() -> None:
+    fake = _FakeIO()
+    ctrl = VoicePanelController(lambda: None, post=_Recorder(), io_factory=lambda device: fake)
+    ctrl._talk_io = fake
+    ctrl.mic_active = True
+    ctrl.on_mute(True)
+
+    class _LateDie:
+        def __init__(self) -> None:
+            self._checks = 0
+
+        def is_alive(self) -> bool:
+            self._checks += 1
+            return self._checks < 2
+
+        def join(self, timeout=None) -> None:  # noqa: ARG002
+            return None
+
+    ctrl._talk_thread = _LateDie()
+    ctrl._talk_stop = threading.Event()
+    ctrl.on_end()
+    assert ctrl.mic_active is False
+    assert ctrl.speaker_muted is False
+    assert ctrl._talk_thread is None
+
+
+def test_refused_stop_keeps_mute() -> None:
+    fake = _FakeIO()
+    ctrl = VoicePanelController(lambda: None, post=_Recorder(), io_factory=lambda device: fake)
+    ctrl._talk_io = fake
+    ctrl.mic_active = True
+    ctrl.on_mute(True)
+
+    class _Alive:
+        def is_alive(self) -> bool:
+            return True
+
+        def join(self, timeout=None) -> None:  # noqa: ARG002
+            return None
+
+    ctrl._talk_thread = _Alive()
+    ctrl._talk_stop = threading.Event()
+    note = ctrl.on_mic(False)
+    assert note is not None and "still shutting down" in note
+    assert fake.muted is True
+    assert ctrl.speaker_muted is True
+    assert ctrl.mic_active is True
 
 
 def _moshi_ctrl(root: Path, *, talk_fn, gate_code: str | None = None, recorder=None, post=None):
@@ -534,6 +947,20 @@ def _moshi_ctrl(root: Path, *, talk_fn, gate_code: str | None = None, recorder=N
     )
 
 
+def test_moshi_mic_gate_notice_keeps_the_real_code() -> None:
+    unavailable = vpc.moshi_mic_gate_notice("moshi_unavailable")
+    assert unavailable.endswith("(moshi_unavailable)")
+    assert "not installed" in unavailable
+    assert "not reachable" not in unavailable
+    unreachable = vpc.moshi_mic_gate_notice("moshi_unreachable")
+    assert unreachable.endswith("(moshi_unreachable)")
+    assert "not reachable" in unreachable
+    unknown = vpc.moshi_mic_gate_notice("not_a_real_gate_code")
+    assert "speech child is not available" in unknown
+    assert "Moshi is not available" not in unknown
+    assert unknown.endswith("(not_a_real_gate_code)")
+
+
 def test_moshi_mic_start_refused_when_listen_gate_fails(tmp_path: Path) -> None:
     calls: list[str] = []
     recorder = _FakeRecorder()
@@ -543,9 +970,7 @@ def test_moshi_mic_start_refused_when_listen_gate_fails(tmp_path: Path) -> None:
     # The gate runs on the worker thread (it may start the server), so the refusal arrives as a notice.
     assert ctrl.on_mic(True) is None
     # The start notice (no stt_provider) may come first; the refusal must be among the notices.
-    assert any(
-        n.startswith("Mic off: Moshi is not reachable (moshi_unreachable)") for n in _wait_notices(ctrl)
-    )
+    assert any(n == vpc.moshi_mic_gate_notice("moshi_unreachable") for n in _wait_notices(ctrl))
     assert ctrl.mic_active is False
     assert calls == [] and recorder.started is False
 
@@ -578,10 +1003,40 @@ def _hold_talk(url, io, *, stop, **_kw):
     return {"error": "", "sent_frames": 0}
 
 
+def test_moshi_call_hands_talk_a_bridge_tool_broker_that_forwards_lines(tmp_path: Path) -> None:
+    # ML-T4: the call must carry a tool broker, and a TOOL line must reach the bridge route.
+    seen: dict = {}
+    started = threading.Event()
+
+    def fake_talk(url, io, *, stop, tool_broker=None, **_kw):
+        seen["broker"] = tool_broker
+        started.set()
+        stop.wait(5.0)
+        return {"error": ""}
+
+    posts: list[tuple[str, dict]] = []
+
+    def post(route, body):
+        posts.append((route, body))
+        return 200, {"status": "executed", "tool": "task_status"}
+
+    ctrl = _moshi_ctrl(tmp_path, talk_fn=fake_talk, post=post)
+    assert ctrl.on_mic(True) is None
+    assert started.wait(2.0)
+    line = 'TOOL: task_status {"task_id": "t1"}'
+    row = seen["broker"].offer(line)
+    assert row == {"status": "executed", "tool": "task_status"}
+    assert seen["broker"].pending is None  # the panel never holds approval state; the bridge does
+    route, body = posts[-1]
+    assert route == "/v1/moshi/tool-line"
+    assert body["text"] == line and body["context_snapshot_id"] == ""
+    assert ctrl.on_mic(False) is None
+
+
 def test_moshi_call_without_stt_says_spoken_tasks_are_off_at_start(tmp_path: Path) -> None:
     ctrl = _moshi_ctrl(tmp_path, talk_fn=_hold_talk, recorder=_FakeRecorder())
     assert ctrl.on_mic(True) is None
-    assert any(vpc.CODE_STT_NOT_CONFIGURED in n and "Voice approvals still work" in n for n in ctrl.call_notices)
+    assert any(vpc.CODE_STT_NOT_CONFIGURED in n and "will not become a task or an approval" in n for n in ctrl.call_notices)
     assert ctrl.on_mic(False) is None
 
 
@@ -608,7 +1063,8 @@ def test_moshi_call_error_is_shown_on_stop(tmp_path: Path) -> None:
     ctrl = _moshi_ctrl(tmp_path, talk_fn=fake_talk)
     assert ctrl.on_mic(True) is None
     message = ctrl.on_mic(False)
-    assert message is not None and "moshi_unreachable" in message
+    assert message is None
+    assert any("moshi_unreachable" in n for n in ctrl.call_notices)
 
 
 def test_end_call_stops_moshi_call_even_without_bridge(tmp_path: Path) -> None:
@@ -664,118 +1120,24 @@ def test_moshi_call_runs_real_talk_over_loopback_echo_server(tmp_path: Path) -> 
         thread.join(timeout=5)
 
 
-def test_moshi_call_text_replies_to_pending_approval(tmp_path: Path, monkeypatch) -> None:
+def test_moshi_call_approval_text_never_reaches_the_reply_route(tmp_path: Path, monkeypatch) -> None:
+    """R36 (M3a): Moshi `0x02` approval wording goes to the tool-line proposal route only, never /v1/reply."""
     captured: dict = {}
     started = threading.Event()
 
-    def fake_talk(url, io, *, stop, on_text=None, **_kw):
-        captured["on_text"] = on_text
+    def fake_talk(url, io, *, stop, tool_broker=None, **_kw):
+        captured["broker"] = tool_broker
         started.set()
         stop.wait(5.0)
         return {"error": ""}
 
-    post = _Recorder(status=200, payload={"status": "approved"})
+    post = _Recorder(status=200, payload={"status": "refused", "reason": "no_tool_line"})
     ctrl = _moshi_ctrl(tmp_path, talk_fn=fake_talk, post=post)
-    monkeypatch.setattr(ctrl, "bridge_running", lambda: True)
-    monkeypatch.setattr(
-        ctrl,
-        "_get_from_bridge",
-        lambda route: (200, {
-            "pending": True, "task_id": "t-m", "request_id": "r-m",
-            "kind": "write_or_command", "action": "edit src/app.py",
-        }),
-    )
     assert ctrl.on_mic(True) is None
     assert started.wait(2.0)
-    assert captured["on_text"] is not None
-    assert captured["on_text"]("approve edit src/app.py") is True
-    assert [route for route, _ in post.calls] == ["/v1/reply"]
-    body = post.calls[0][1]
-    assert body["task_id"] == "t-m" and body["request_id"] == "r-m"
-    assert body["text"] == "approve edit src/app.py"
-    assert "wav_path" not in body and "client_request_id" not in body
-    assert ctrl.on_mic(False) is None
-
-
-def test_moshi_call_text_is_not_a_new_task_when_nothing_pending(tmp_path: Path, monkeypatch) -> None:
-    captured: dict = {}
-    started = threading.Event()
-
-    def fake_talk(url, io, *, stop, on_text=None, **_kw):
-        captured["on_text"] = on_text
-        started.set()
-        stop.wait(5.0)
-        return {"error": ""}
-
-    post = _Recorder()
-    ctrl = _moshi_ctrl(tmp_path, talk_fn=fake_talk, post=post)
-    monkeypatch.setattr(ctrl, "bridge_running", lambda: True)
-    monkeypatch.setattr(ctrl, "_get_from_bridge", lambda route: (200, {"pending": False}))
-    assert ctrl.on_mic(True) is None
-    assert started.wait(2.0)
-    assert captured["on_text"]("open the auth file") is False
-    assert post.calls == []
-    assert ctrl.on_mic(False) is None
-
-
-def test_moshi_call_joins_streamed_text_until_the_approval_matches(tmp_path: Path, monkeypatch) -> None:
-    captured: dict = {}
-    started = threading.Event()
-
-    def fake_talk(url, io, *, stop, on_text=None, **_kw):
-        captured["on_text"] = on_text
-        started.set()
-        stop.wait(5.0)
-        return {"error": ""}
-
-    post = _Recorder(status=200, payload={"status": "reprompt"})
-    ctrl = _moshi_ctrl(tmp_path, talk_fn=fake_talk, post=post)
-    monkeypatch.setattr(ctrl, "bridge_running", lambda: True)
-    monkeypatch.setattr(
-        ctrl,
-        "_get_from_bridge",
-        lambda route: (200, {
-            "pending": True, "task_id": "t-m", "request_id": "r-m",
-            "action": "edit src/app.py",
-        }),
-    )
-    assert ctrl.on_mic(True) is None
-    assert started.wait(2.0)
-    assert captured["on_text"]("approve") is True
-    post.payload = {"status": "approved"}
-    assert captured["on_text"]("edit src/app.py") is True
-    assert [route for route, _ in post.calls] == ["/v1/reply", "/v1/reply"]
-    assert post.calls[0][1]["text"] == "approve"
-    assert post.calls[1][1]["text"] == "approve edit src/app.py"
-    assert ctrl._moshi_approval_buf == ""
-    assert ctrl.on_mic(False) is None
-
-
-def test_moshi_unmatched_approval_text_does_not_submit(tmp_path: Path, monkeypatch) -> None:
-    captured: dict = {}
-    started = threading.Event()
-
-    def fake_talk(url, io, *, stop, on_text=None, **_kw):
-        captured["on_text"] = on_text
-        started.set()
-        stop.wait(5.0)
-        return {"error": ""}
-
-    post = _Recorder(status=200, payload={"status": "reprompt", "spoken": "Say approve or deny edit src/app.py."})
-    ctrl = _moshi_ctrl(tmp_path, talk_fn=fake_talk, post=post)
-    monkeypatch.setattr(ctrl, "bridge_running", lambda: True)
-    monkeypatch.setattr(
-        ctrl,
-        "_get_from_bridge",
-        lambda route: (200, {
-            "pending": True, "task_id": "t-m", "request_id": "r-m",
-            "action": "edit src/app.py",
-        }),
-    )
-    assert ctrl.on_mic(True) is None
-    assert started.wait(2.0)
-    assert captured["on_text"]("yeah go ahead") is True
-    assert [route for route, _ in post.calls] == ["/v1/reply"]
+    row = captured["broker"].offer("approve edit src/app.py")
+    assert row["status"] == "refused"
+    assert [route for route, _ in post.calls] == ["/v1/moshi/tool-line"]
     assert ctrl.on_mic(False) is None
 
 
@@ -823,6 +1185,19 @@ def test_moshi_utterance_is_sent_to_spoken_submit_as_a_task(tmp_path: Path, monk
     assert (tmp_path / body["wav_path"]).is_file(), "the utterance is saved in the workspace before submit"
 
 
+def test_moshi_utterance_wav_failure_is_noticed(tmp_path: Path, monkeypatch) -> None:
+    import hive_planner.voice_moshi as vm
+
+    def boom(*_a, **_k):
+        raise RuntimeError("no numpy")
+
+    monkeypatch.setattr(vm, "pcm_to_wav_bytes", boom)
+    ctrl = _utterance_ctrl(tmp_path, monkeypatch, _Recorder())
+    ctrl._on_moshi_utterance(b"x", 24_000)
+    notices = _wait_notices(ctrl)
+    assert any("Utterance was not sent" in n and "no numpy" in n for n in notices)
+
+
 def test_moshi_utterance_refusal_is_recorded_not_dropped(tmp_path: Path, monkeypatch) -> None:
     import numpy as np
 
@@ -835,6 +1210,31 @@ def test_moshi_utterance_refusal_is_recorded_not_dropped(tmp_path: Path, monkeyp
 
 
 # --- review fixes (2026-11-15): stop during gate, dropped call state, pending poll memo ----------
+
+
+def test_mic_opens_during_connecting_gate(tmp_path: Path) -> None:
+    """PersonaPlex 0x00 wait is Connecting: the mic must already be capturing."""
+    gate_started = threading.Event()
+    release_gate = threading.Event()
+    fake = _FakeIO()
+
+    def slow_gate(cfg):  # noqa: ARG001
+        gate_started.set()
+        release_gate.wait(5.0)
+        return None
+
+    ctrl = VoicePanelController(
+        lambda: tmp_path,
+        post=_Recorder(),
+        talk_fn=lambda *a, **k: {},
+        io_factory=lambda device: fake,
+        listen_gate=slow_gate,
+    )
+    assert ctrl.on_mic(True) is None
+    assert gate_started.wait(2.0)
+    assert fake.opened is True
+    release_gate.set()
+    ctrl._talk_thread.join(timeout=3.0)
 
 
 def test_stop_during_listen_gate_never_opens_the_call(tmp_path: Path) -> None:
@@ -877,19 +1277,28 @@ def test_dropped_call_clears_listening_and_reports_the_error(tmp_path: Path) -> 
     assert any("moshi_connection_lost" in note for note in notices)
 
 
-def test_pending_approval_poll_is_memoised_across_text_frames(tmp_path: Path, monkeypatch) -> None:
-    """Moshi text arrives per token; the bridge poll must not run once per frame."""
-    polls: list[str] = []
-    post = _Recorder(status=200, payload={"status": "reprompt"})
-    ctrl = _moshi_ctrl(tmp_path, talk_fn=lambda *a, **k: {}, post=post)
-    monkeypatch.setattr(ctrl, "bridge_running", lambda: True)
+def test_second_mic_start_refused_while_prior_moshi_worker_still_alive(tmp_path: Path) -> None:
+    """D16: a worker that outlives the 5 s join must block a second Moshi call, not run beside it."""
+    release = threading.Event()
+    calls: list[str] = []
+    entered = threading.Event()
 
-    def fake_get(route):
-        polls.append(route)
-        return 200, {"pending": True, "task_id": "task_1", "request_id": "req_1"}
+    def stubborn_talk(url, io, *, stop, **_kw):
+        # Ignores `stop` on purpose: stands in for a worker stuck in device or socket I/O.
+        calls.append("talk")
+        entered.set()
+        release.wait(10.0)
+        return {"error": ""}
 
-    monkeypatch.setattr(ctrl, "_get_from_bridge", fake_get)
-    for fragment in ("approve", "the", "edit"):
-        assert ctrl._on_moshi_text(fragment) is True
-    assert polls == ["/v1/approval"], "one poll covers a burst of text frames"
-    assert len(post.calls) == 3
+    ctrl = _moshi_ctrl(tmp_path, talk_fn=stubborn_talk, recorder=_FakeRecorder())
+    try:
+        assert ctrl.on_mic(True) is None
+        assert entered.wait(2.0)
+        stop_note = ctrl.on_mic(False)  # join times out after 5 s; the worker is still alive
+        assert stop_note is not None and "still shutting down" in stop_note
+        refusal = ctrl.on_mic(True)
+        time.sleep(0.3)  # give a wrongly started second worker time to reach talk_fn
+        assert refusal is not None, "a second start while the prior worker lives must be refused"
+        assert calls == ["talk"], "no second talk_fn call may start while the prior worker is alive"
+    finally:
+        release.set()

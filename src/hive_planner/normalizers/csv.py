@@ -5,16 +5,7 @@ from pathlib import Path
 
 from hive_planner.models import NormalizeResult
 from hive_planner.normalizers import EmptySourceError
-
-
-def _read_text(path: Path) -> str:
-    try:
-        return path.read_text(encoding="utf-8-sig")
-    except UnicodeDecodeError:
-        raw = path.read_bytes()
-        if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
-            return raw.decode("utf-16")
-        raise
+from hive_planner.text_files import read_text_lf as _read_text
 
 
 def normalize_csv(file_path: Path) -> NormalizeResult:

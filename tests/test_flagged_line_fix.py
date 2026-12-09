@@ -1,4 +1,5 @@
 """Line-level fix counts: map current lines through git hunks (no live git)."""
+
 from __future__ import annotations
 
 import importlib.util

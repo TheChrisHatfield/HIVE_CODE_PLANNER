@@ -21,6 +21,16 @@ def test_validate_feature_id_rejects_path_traversal() -> None:
         validate_feature_id("../evil")
 
 
+def test_validate_feature_id_accepts_mixed_case_names() -> None:
+    assert validate_feature_id("Feature Name_v2+@#") == "Feature Name_v2+@#"
+
+
+def test_validate_feature_id_rejects_path_and_windows_separators() -> None:
+    for value in ("feature/name", r"feature\name", "feature:name", "feature*name"):
+        with pytest.raises(ValueError, match="Invalid feature id"):
+            validate_feature_id(value)
+
+
 def test_build_impact_packet_rejects_invalid_feature(tmp_path: Path) -> None:
     paths = RepoPaths(root=tmp_path)
     target = tmp_path / "x.py"

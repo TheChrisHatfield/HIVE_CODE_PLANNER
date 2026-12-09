@@ -9,8 +9,10 @@ it on submit, and these tests make no submit.
 from __future__ import annotations
 
 import json
+import socket
 import subprocess
 import sys
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -139,3 +141,59 @@ def test_unreadable_endpoint_counts_as_stale(repo):
     endpoint.parent.mkdir(parents=True, exist_ok=True)
     endpoint.write_text("{not json", encoding="utf-8")
     assert not bridge_is_live(repo)
+
+
+def _listener(reply: bytes) -> tuple[socket.socket, int]:
+    """A loopback TCP server that answers every connection with `reply`. Stands in for a foreign process."""
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(8)
+    srv.settimeout(5)
+
+    def serve() -> None:
+        try:
+            while True:
+                conn, _ = srv.accept()
+                with conn:
+                    conn.recv(1024)
+                    conn.sendall(reply)
+        except OSError:
+            return
+
+    threading.Thread(target=serve, daemon=True).start()
+    return srv, srv.getsockname()[1]
+
+
+def _write_stale_state(repo: RepoPaths, host: str, port: int) -> None:
+    endpoint = bridge_endpoint_path(repo)
+    endpoint.parent.mkdir(parents=True, exist_ok=True)
+    endpoint.write_text(json.dumps({"host": host, "port": port, "started_at": "old"}), encoding="utf-8")
+    bridge_token_path(repo).write_text("stale-token", encoding="utf-8")
+
+
+def test_foreign_listener_on_the_port_is_not_a_live_bridge(repo):
+    # D11: a TCP accept alone proved nothing; the foreign process must not be treated as our bridge.
+    srv, port = _listener(b"HTTP/1.1 200 OK\r\nServer: nginx\r\nContent-Length: 0\r\n\r\n")
+    try:
+        _write_stale_state(repo, "127.0.0.1", port)
+        assert not bridge_is_live(repo)
+        assert not bridge_endpoint_path(repo).exists()
+        assert not bridge_token_path(repo).exists()
+    finally:
+        srv.close()
+
+
+def test_dead_endpoint_clears_stale_token_and_endpoint(repo):
+    # D11: a dead bridge leaves its token behind; clearing it stops a stale token reaching a new process.
+    _write_stale_state(repo, "127.0.0.1", 9)
+    assert not bridge_is_live(repo)
+    assert not bridge_endpoint_path(repo).exists()
+    assert not bridge_token_path(repo).exists()
+
+
+def test_endpoint_host_is_pinned_to_loopback(repo):
+    # D11: bridge.json naming a non-loopback host is never probed, and it is stale.
+    _write_stale_state(repo, "203.0.113.7", 9)
+    assert not bridge_is_live(repo)
+    assert not bridge_endpoint_path(repo).exists()
+    assert not bridge_token_path(repo).exists()

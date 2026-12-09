@@ -125,8 +125,8 @@ def test_runner_spoken_reply_never_becomes_a_follow_up(repo, runner):
     wait_task_terminal(runner, out["task_id"])
 
 
-def test_moshi_text_resolves_pending_approval_without_stt_or_wav(repo, runner):
-    """Default Moshi call path: 0x02 text -> reply_approval. No WAV, no stt_provider."""
+def test_moshi_text_never_resolves_pending_approval(repo, runner):
+    """R36 (M3a): 0x02 text is transcript only. It leaves the approval open and runs nothing."""
     runner.config = dataclasses.replace(runner.config, stt_provider=None, voice_layer="moshi")
     out = runner.submit("NEEDS_APPROVAL:edit src/app.py", client_request_id="ms-1")
     pending = _pending(runner, out["task_id"])
@@ -137,18 +137,14 @@ def test_moshi_text_resolves_pending_approval_without_stt_or_wav(repo, runner):
         def send_audio(self, _opus):
             raise AssertionError("approval text must not send audio")
 
-    def on_text(text: str) -> bool:
-        view = runner.pending_approval_view()
-        if not view.get("pending"):
-            return False
-        runner.reply_approval(text, request_id=view["request_id"], task_id=view["task_id"])
-        return True
-
-    conv = MoshiConversation(_Sess(), on_text=on_text)
+    conv = MoshiConversation(_Sess())
     conv.handle_frame(KIND_TEXT, b"approve edit src/app.py")
-    assert wait_task_terminal(runner, out["task_id"]) == "completed"
+    assert conv.transcript == ["approve edit src/app.py"]
+    assert runner.state.coding_tasks[out["task_id"]].state == "awaiting_approval"
     assert runner.state.queue == []
     assert pending["request_id"] == runner.state.coding_tasks[out["task_id"]].approval["request_id"]
+    runner.reply_approval("deny edit src/app.py", request_id=pending["request_id"])
+    wait_task_terminal(runner, out["task_id"])
 
 
 def test_moshi_unmatched_text_does_not_become_a_follow_up(repo, runner):
@@ -162,14 +158,7 @@ def test_moshi_unmatched_text_does_not_become_a_follow_up(repo, runner):
         def send_audio(self, _opus):
             raise AssertionError("approval text must not send audio")
 
-    def on_text(text: str) -> bool:
-        view = runner.pending_approval_view()
-        if not view.get("pending"):
-            return False
-        runner.reply_approval(text, request_id=view["request_id"], task_id=view["task_id"])
-        return True
-
-    conv = MoshiConversation(_Sess(), on_text=on_text)
+    conv = MoshiConversation(_Sess())
     conv.handle_frame(KIND_TEXT, b"yeah go ahead")
     assert runner.state.queue == []
     assert runner.state.coding_tasks[out["task_id"]].state == "awaiting_approval"
@@ -265,6 +254,14 @@ class _Recorder:
         return b"RIFF-fake-wav"
 
 
+def join_typed_submit() -> None:
+    """D18: the typed-mic WAV submit runs on a worker named typed-mic-submit. Wait for it."""
+    import threading
+
+    for thread in threading.enumerate():
+        if thread.name == "typed-mic-submit":
+            thread.join(5)
+
 def _panel(tmp_path: Path, monkeypatch, *, pending: dict | None, post: _Post) -> VoicePanelController:
     cfg_dir = tmp_path / ".hive" / "voice-bot"
     cfg_dir.mkdir(parents=True, exist_ok=True)
@@ -285,6 +282,7 @@ def test_panel_routes_recording_to_reply_when_approval_pending(tmp_path, monkeyp
     }, post=post)
     assert ctrl.on_mic(True) is None
     assert ctrl.on_mic(False) is None
+    join_typed_submit()
 
     assert [route for route, _ in post.calls] == ["/v1/reply/spoken"]
     body = post.calls[0][1]
@@ -298,6 +296,7 @@ def test_panel_routes_recording_to_submit_when_nothing_pending(tmp_path, monkeyp
     ctrl = _panel(tmp_path, monkeypatch, pending=None, post=post)
     assert ctrl.on_mic(True) is None
     assert ctrl.on_mic(False) is None
+    join_typed_submit()
     assert [route for route, _ in post.calls] == ["/v1/submit/spoken"]
 
 
@@ -307,5 +306,6 @@ def test_panel_shows_a_refused_approval_reply(tmp_path, monkeypatch):
         "pending": True, "task_id": "t-8", "request_id": "r-8",
     }, post=post)
     ctrl.on_mic(True)
-    message = ctrl.on_mic(False)
-    assert message == "that approval is no longer pending"
+    assert ctrl.on_mic(False) is None  # D18: the refusal arrives as a notice, not a return value
+    join_typed_submit()
+    assert ctrl.notice_feed()[1] == "that approval is no longer pending"

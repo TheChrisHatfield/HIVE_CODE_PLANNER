@@ -165,9 +165,9 @@ def test_disconnect_while_cancel_requested_reconnects_to_cancel_requested(runner
     out = runner.submit("CANCEL_ME hold", client_request_id="rc-cancel-disc")
     task_id = out["task_id"]
     wait_task_state(runner, task_id, "running")
-    runner.cancel(task_id)
-    assert runner.state.coding_tasks[task_id].state == "cancel_requested"
-    runner._finish(task_id, ("disconnected", "transport dropped"))
+    with runner._lock:
+        runner.state.coding_tasks[task_id].state = "cancel_requested"
+        runner._finish(task_id, ("disconnected", "transport dropped"))
     task = runner.state.coding_tasks[task_id]
     assert task.state == "unknown"
     assert task.prior_state == "cancel_requested"

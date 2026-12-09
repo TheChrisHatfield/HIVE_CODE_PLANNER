@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from hive_planner.config import RepoPaths
+from hive_planner.text_files import read_text_lf as _read_text
 
 AGENT_HANDOFF_OFF = "off"
 AGENT_HANDOFF_UNIFIED = "unified"
@@ -179,16 +180,6 @@ def _plugin_tree_present(plugin_root: Path) -> bool:
     )
 
 
-def _read_text(path: Path) -> str:
-    try:
-        return path.read_text(encoding="utf-8-sig")
-    except UnicodeDecodeError:
-        raw = path.read_bytes()
-        if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
-            return raw.decode("utf-16")
-        raise
-
-
 def _is_hive_planner_source(root: Path) -> bool:
     pyproject = root / "pyproject.toml"
     if not pyproject.is_file():
@@ -211,10 +202,10 @@ def scan_legacy_deployment(project_root: Path) -> LegacyDeploymentReport:
 
     findings: list[LegacyDeploymentFinding] = []
 
-    from hive_planner.cl_runtime import requires_cursor_plugin, resolve_cl_runtime
+    from hive_planner.cl_runtime import requires_ide_plugin, resolve_cl_runtime
 
     runtime = resolve_cl_runtime(root)
-    cursor_runtime = requires_cursor_plugin(runtime)
+    cursor_runtime = requires_ide_plugin(runtime)
 
     marketplace_cl = root / MARKETPLACE_CL_REL
     hive_cl = root / CL_OVERLAY_REL
@@ -246,10 +237,10 @@ def scan_legacy_deployment(project_root: Path) -> LegacyDeploymentReport:
                 code="stale_cursor_cl_on_headless",
                 severity="info",
                 detail=(
-                    f"Cursor CL plugin tree still present ({MARKETPLACE_CL_REL}/ or {CL_OVERLAY_REL}/) "
+                    f"IDE CL plugin tree still present ({MARKETPLACE_CL_REL}/ or {CL_OVERLAY_REL}/) "
                     f"but cl_runtime is {runtime!r}."
                 ),
-                repair="Remove stale Cursor plugin directories or run: py -3.11 -m hive_planner cl-runtime set cursor",
+                repair="Remove stale IDE plugin directories or run: py -3.11 -m hive_planner cl-runtime set ide",
             )
         )
 

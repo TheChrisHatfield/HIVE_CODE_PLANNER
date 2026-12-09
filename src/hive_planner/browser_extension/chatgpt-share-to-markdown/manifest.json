@@ -1,0 +1,42 @@
+{
+  "manifest_version": 3,
+  "name": "ChatGPT Share to Markdown",
+  "version": "1.1.3",
+  "description": "Export ChatGPT shared conversations and chat pages to a Markdown file.",
+  "permissions": ["activeTab", "scripting"],
+  "host_permissions": [
+    "https://chatgpt.com/*",
+    "https://chat.openai.com/*"
+  ],
+  "action": {
+    "default_popup": "popup/popup.html",
+    "default_title": "Export chat to Markdown"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://chatgpt.com/share/*",
+        "https://chatgpt.com/c/*",
+        "https://chatgpt.com/g/*/share/*",
+        "https://chatgpt.com/g/*/c/*",
+        "https://chat.openai.com/share/*",
+        "https://chat.openai.com/c/*",
+        "https://chat.openai.com/g/*/share/*",
+        "https://chat.openai.com/g/*/c/*"
+      ],
+      "js": [
+        "content/markdown.js",
+        "content/scroll.js",
+        "content/api.js",
+        "content/content.js"
+      ],
+      "css": ["content/styles.css"],
+      "run_at": "document_idle"
+    }
+  ],
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}

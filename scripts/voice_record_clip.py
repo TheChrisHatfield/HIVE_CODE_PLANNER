@@ -41,11 +41,23 @@ def record_clip(seconds: float, device: str | None, out_dir: Path, *, sounddevic
 
 
 def save_clip(wav_bytes: bytes, out_dir: Path) -> Path:
-    """Write WAV bytes to `out_dir` under a microsecond-stamped name (never overwrites)."""
+    """Write WAV bytes to `out_dir` under a microsecond-stamped name (never overwrites).
+
+    The clock can give two saves the same stamp: on Windows it moves in steps of about a
+    millisecond. The second save then takes the next free name, `clip-<stamp>-2.wav`.
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
-    path = out_dir / f"clip-{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}.wav"
-    path.write_bytes(wav_bytes)
-    return path
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    path = out_dir / f"clip-{stamp}.wav"
+    count = 1
+    while True:
+        try:
+            with path.open("xb") as handle:  # "x" refuses a name that is taken
+                handle.write(wav_bytes)
+            return path
+        except FileExistsError:
+            count += 1
+            path = out_dir / f"clip-{stamp}-{count}.wav"
 
 
 def clip_stats(path: Path) -> dict:

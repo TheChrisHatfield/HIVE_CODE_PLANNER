@@ -749,7 +749,7 @@ def test_migrate_headless_succeeds_despite_cursor_plugin_tree(tmp_path: Path) ->
     assert report.merged_bullets == 1
     assert (project / MARKETPLACE_CL_REL).exists()
     assert (project / ".hive" / "cl-migration.json").is_file()
-    assert any("Cursor plugin tree still present" in warning for warning in report.warnings)
+    assert any("IDE plugin tree still present" in warning for warning in report.warnings)
 
 
 def test_migrate_requires_hive_plugin(tmp_path: Path) -> None:

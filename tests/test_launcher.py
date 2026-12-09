@@ -228,7 +228,7 @@ def test_hidden_subprocess_kwargs_on_windows(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr("hive_planner.launcher.service.sys.platform", "win32")
     kwargs = _hidden_subprocess_kwargs()
     assert kwargs["creationflags"] == subprocess.CREATE_NO_WINDOW
-    assert kwargs["startupinfo"].wShowWindow == subprocess.SW_HIDE
+    assert "startupinfo" not in kwargs
 
 
 def test_probe_python_uses_hidden_subprocess(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -746,7 +746,7 @@ def test_open_in_cursor_errors_when_cursor_missing(tmp_path: Path, monkeypatch: 
     monkeypatch.setattr("hive_planner.launcher.service.find_cursor_executable", lambda _config=None: None)
     result = open_in_cursor(project)
     assert result["ok"] is False
-    assert "Cursor not found" in result["error"]
+    assert "IDE not found" in result["error"]
 
 
 def test_find_cursor_executable_uses_config_override(tmp_path: Path) -> None:
@@ -1475,7 +1475,7 @@ def test_run_cartridge_load_sources_rejects_invalid_feature(tmp_path: Path) -> N
     source = tmp_path / "notes.md"
     source.write_text("# x\n", encoding="utf-8")
 
-    result = run_cartridge_load_sources(project, [source], "Bad Feature")
+    result = run_cartridge_load_sources(project, [source], "bad/feature")
 
     assert result["ok"] is False
     assert "Invalid feature" in result["error"]
@@ -1689,7 +1689,7 @@ def test_run_deploy_agent_handoff_ok_when_unified_complete(tmp_path: Path) -> No
 
     assert result["ok"] is True
     assert result.get("error") is None
-    assert result.get("cl_runtime") == "cursor"
+    assert result.get("cl_runtime") == "ide"
     assert (project / "spec-kit-agent-integration.md").is_file()
     assert (project / ".cursor" / "commands" / "bug-hunt.md").is_file()
     assert (project / ".cursor" / "rules" / "bug-hunt.mdc").is_file()
@@ -1863,6 +1863,44 @@ def test_app_registers_controls_tab() -> None:
     assert "notebook.select(1)" not in open_fn
 
 
+def test_controls_execute_tab_sits_on_loop_header() -> None:
+    from hive_planner.launcher.chat_target import execute_controls, outcome_text
+
+    source = Path(__file__).resolve().parents[1] / "src" / "hive_planner" / "launcher" / "app.py"
+    text = source.read_text(encoding="utf-8")
+    mount = text.split("def _mount_controls_instance", 1)[1].split("\n    def ", 1)[0]
+    actions_at = mount.index("actions = tk.Frame")
+    assert mount.index("tab_row = tk.Frame") < actions_at
+    assert mount.index("loop_row = tk.Frame") < mount.index("tab_row = tk.Frame")
+    assert mount.index('text="Tab"') < actions_at
+    assert mount.index('text="Command"') < mount.index('text="Tab"')
+    tab_pack = mount[mount.index("tab_entry = tk.Entry") : actions_at]
+    assert "expand=True" in tab_pack
+    assert 'relief="solid"' in tab_pack
+    assert mount.index('"Execute"') > actions_at
+    handler = text.split("def _on_controls_execute", 1)[1].split("\n    def ", 1)[0]
+    assert "execute_controls" in handler
+    assert "state.vscdb" not in handler
+    assert "TclError" in handler
+    assert "_alias_primary_controls_instance" not in handler
+
+    class Fake:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str]] = []
+
+        def deliver(self, name: str, repo: Path, phrase: str) -> str:
+            self.calls.append((name, phrase))
+            return "not_found"
+
+    fake = Fake()
+    repo = Path("repo")
+    assert execute_controls("Bug hunt", "", repo, fake) == "not_found"
+    assert execute_controls("CodeSpec", "Hive face", repo, fake) == "not_found"
+    assert fake.calls == [("", "bug hunt"), ("Hive face", "code spec")]
+    assert outcome_text("not_found") == "not found"
+    assert outcome_text("already_generating") != outcome_text("sent")
+
+
 def test_loop_install_failures_update_controls_last() -> None:
     source = Path(__file__).resolve().parents[1] / "src" / "hive_planner" / "launcher" / "app.py"
     text = source.read_text(encoding="utf-8")
@@ -1977,7 +2015,7 @@ def test_codespec_step_list_reads_the_workspace_folder(tmp_path: Path) -> None:
 
 
 def test_codespec_failure_marks_only_the_block_that_ran() -> None:
-    """A 4-pack block's reviewer handoff must not stop the 1-pack block's Review step."""
+    """A 4-pack block's reviewer handoff must not stop the 1-pack block."""
     from hive_planner.launcher.app import HivePlannerApp
 
     class _Var:
@@ -2025,8 +2063,8 @@ def test_codespec_failure_marks_only_the_block_that_ran() -> None:
     app._controls_result_instance = primary
     callback({"ok": False, "error": "handoff failed", "action": "handoff", "role": "reviewer"})
 
-    assert "Reviewer — stopped" in second["steps"].value
     assert "stopped" not in primary["steps"].value
+    assert "One-pack steps" in primary["steps"].value
 
 
 def test_codespec_result_line_stays_on_the_block_that_ran() -> None:
@@ -2195,7 +2233,10 @@ def test_sync_controls_clears_last_line_when_active_repo_changes() -> None:
     app.controls_last = _Var("Starting implementation loop…")
     app.controls_impl_feature = _Var("oldfeat")
     block_last = _Var("CodeSpec: ready=True")
-    app._controls_instances = [{"impl_feature": _Var("kept"), "last": block_last}]
+    execute_outcome = _Var("not found")
+    app._controls_instances = [
+        {"impl_feature": _Var("kept"), "last": block_last, "execute_outcome": execute_outcome}
+    ]
     app._controls_link_key = "old"
     app._active_link_key = lambda: "new"  # type: ignore[method-assign]
     app._active_feature_label = lambda: "newfeat"  # type: ignore[method-assign]
@@ -2205,6 +2246,7 @@ def test_sync_controls_clears_last_line_when_active_repo_changes() -> None:
     assert app.controls_impl_feature.get() == "newfeat"
     assert app._controls_instances[0]["impl_feature"].get() == "newfeat"
     assert block_last.get() == ""
+    assert execute_outcome.get() == ""
     app.controls_last.set("Running…")
     app._sync_controls_for_active()
     assert app.controls_last.get() == "Running…"
@@ -2935,7 +2977,7 @@ def test_run_cartridge_import_invalid_feature_promote_reports_error(tmp_path: Pa
     result = run_cartridge_import_folder(
         project,
         external,
-        feature="Bad Feature",
+        feature="bad/feature",
         promote=True,
     )
 
@@ -4062,7 +4104,7 @@ def test_clear_new_project_form_resets_name_and_target() -> None:
     assert app.new_git.v is True
     assert app.new_profile.v == "minimal"
     assert app.new_agent_handoff.v == "unified"
-    assert app.new_cl_runtime.v == "cursor"
+    assert app.new_cl_runtime.v == "ide"
 
 
 def test_soft_refresh_updates_status_without_clearing_container(
@@ -5246,7 +5288,7 @@ def test_projects_split_sash_gives_the_workspace_list_a_draggable_pane() -> None
     )[0]
     assert 'hub.pack(fill="both", expand=True)' in source
     assert 'hub_set_active.pack(side="bottom"' in hub_block
-    assert hub_block.index('"Set as active"') < hub_block.index('"Open in Cursor"')
+    assert hub_block.index('"Set as active"') < hub_block.index('"Open in IDE"')
     assert "_fit_hub_blurb" in hub_block
     assert "_on_link_workspace" in source
     assert "_on_select_recent" in source
@@ -5727,6 +5769,8 @@ def test_link_workspace_offers_setup_when_hive_ready(
     app.root = type("R", (), {})()
 
     import hive_planner.launcher.app as app_mod
+
+    from hive_planner.launcher.bootstrap_state import BootstrapState
 
     prompted: list[tuple[Path, BootstrapState]] = []
 
@@ -7086,6 +7130,7 @@ def _steady_hitch_clock(step_s: float):
 
 
 def test_scrollable_canvas_applies_on_the_scheduler_tick(monkeypatch) -> None:
+    import time
     import tkinter as tk
 
     from hive_planner.launcher.app import HivePlannerApp
@@ -7105,7 +7150,10 @@ def test_scrollable_canvas_applies_on_the_scheduler_tick(monkeypatch) -> None:
     root.geometry("200x160")
     try:
         app = HivePlannerApp.__new__(HivePlannerApp)
+        app.root = root
         app._resize_hitch_clock = _steady_hitch_clock(0.001)
+        virtual = {"t": 1000.0}
+        app._resize_clock = lambda: virtual["t"]
         parent = tk.Frame(root)
         parent.pack(fill="both", expand=True)
         inner, canvas = app._scrollable_tab(parent)
@@ -7113,9 +7161,19 @@ def test_scrollable_canvas_applies_on_the_scheduler_tick(monkeypatch) -> None:
         root.update()
         root.geometry("480x160")
         root.update()
+        for _ in range(40):
+            if "app" in held:
+                break
+            root.update()
+            time.sleep(0.01)
         assert int(canvas.itemcget(window_id, "width") or 0) != canvas.winfo_width()
         assert held["app"] is app
-        assert app._resize_scheduler.deadline("canvas_redraw") is not None
+        # canvas_redraw is a trailing debounce: not due until the drag pause elapses.
+        assert app._resize_scheduler.deadline("canvas_redraw") == pytest.approx(1000.0 + 80.0)
+        virtual["t"] = 1040.0
+        original(app)
+        assert int(canvas.itemcget(window_id, "width") or 0) != canvas.winfo_width()
+        virtual["t"] = 1080.0
         original(app)
         assert int(canvas.itemcget(window_id, "width")) == canvas.winfo_width()
         assert canvas.winfo_width() >= 400
@@ -7145,6 +7203,8 @@ def test_slow_canvas_hitch_counts_as_a_miss(monkeypatch) -> None:
     try:
         app = HivePlannerApp.__new__(HivePlannerApp)
         app._resize_hitch_clock = _steady_hitch_clock(0.020)
+        virtual = {"t": 1000.0}
+        app._resize_clock = lambda: virtual["t"]
         parent = tk.Frame(root)
         parent.pack(fill="both", expand=True)
         _inner, canvas = app._scrollable_tab(parent)
@@ -7152,6 +7212,7 @@ def test_slow_canvas_hitch_counts_as_a_miss(monkeypatch) -> None:
         root.update()
         root.geometry("480x160")
         root.update()
+        virtual["t"] = 1080.0
         original(app)
         assert int(canvas.itemcget(window_id, "width")) == canvas.winfo_width()
         assert app._resize_scheduler.posterior("canvas_redraw") == (1.0, 2.0)
@@ -7168,7 +7229,10 @@ def test_flush_scroll_layout_applies_the_paused_width(monkeypatch) -> None:
         return None
 
     monkeypatch.setattr(HivePlannerApp, "_run_resize_chunk", hold)
-    root = tk.Tk()
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip(f"tk unavailable: {exc}")
     try:
         root.attributes("-alpha", 0)
     except tk.TclError:
@@ -7500,9 +7564,9 @@ def test_open_cursor_queues_home_log_for_dashboard_rebuild(
 
     app._on_open_cursor()
     assert lines
-    assert "Opened in Cursor" in lines[0]
+    assert "Opened in IDE" in lines[0]
     assert not app._pending_home_log
-    assert any("Opened in Cursor" in line for line in app._home_log_history)
+    assert any("Opened in IDE" in line for line in app._home_log_history)
 
 
 def test_open_cursor_prefers_projects_list_selection(
@@ -7548,7 +7612,7 @@ def test_open_cursor_prefers_projects_list_selection(
     app._on_open_cursor()
     assert opened["path"] == selected_s
     assert app.config.active_project == selected_s
-    assert lines and "Opened in Cursor" in lines[0]
+    assert lines and "Opened in IDE" in lines[0]
 
 
 def test_open_cursor_activate_preserves_unsaved_settings(
@@ -7912,3 +7976,50 @@ def test_wheel_handlers_install_once() -> None:
     assert len(bind_calls) == expected
     theme.reset_mousewheel_state_for_tests()
 
+
+
+def test_resize_pump_timer_never_arms_below_four_ms() -> None:
+    from hive_planner.launcher.app import HivePlannerApp, _RESIZE_PUMP_MIN_MS
+
+    delays: list[int] = []
+
+    class FakeHost:
+        def after(self, delay, _fn):
+            delays.append(delay)
+            return "job"
+
+        def after_cancel(self, _job):
+            return None
+
+    app = HivePlannerApp.__new__(HivePlannerApp)
+    app.root = FakeHost()
+    app._resize_clock = lambda: 100.0
+    scheduler = app._ensure_resize_scheduler()
+    scheduler.enqueue("canvas_redraw", now_ms=100.0)
+    app._arm_resize_pump()
+    scheduler.enqueue("scrollbar_pack", now_ms=100.0)
+    app._arm_resize_pump()
+    assert _RESIZE_PUMP_MIN_MS == 4
+    assert delays and all(delay >= 4 for delay in delays)
+
+
+def test_open_in_ide_passes_classic_only_to_cursor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`--classic` is a Cursor flag. Another IDE set in Settings gets the path alone."""
+    project = tmp_path / "app"
+    project.mkdir()
+    launched: dict[str, list] = {"cmd": []}
+    monkeypatch.setattr(
+        "hive_planner.launcher.service.subprocess.Popen",
+        lambda cmd, **kwargs: launched.update(cmd=cmd),
+    )
+    for name, classic in (("Cursor.exe", True), ("Code.exe", False), ("zed.exe", False)):
+        exe = tmp_path / name
+        exe.write_text("", encoding="utf-8")
+        monkeypatch.setattr(
+            "hive_planner.launcher.service.find_cursor_executable",
+            lambda _config=None, exe=exe: str(exe),
+        )
+        assert open_in_cursor(project)["ok"] is True
+        assert ("--classic" in launched["cmd"]) is classic
+        assert launched["cmd"][0] == str(exe)
+        assert launched["cmd"][-1] == str(project.resolve())

@@ -23,6 +23,14 @@ the pass metadata. Empty learning is multiplied by that confidence; legacy rows
 default to 1.0. Recovery metadata is audit state only and is never a posterior
 vote.
 
+R12 contract adaptation is enabled only for verified findings from the
+contract adapter. It compares supported Python/C# contract rules, ignores
+unresolved or unsupported edges, and may add a zero-signal related production
+file only within the one-hop bounds. A fresh finding is eligible immediately;
+only a prior committed or review-failed finding grants the bounded coverage
+bonus. Coverage is copied from rank-pass to the rank row before queue rewrite,
+is capped at 4 KiB of UTF-8 JSON, and is audit metadata rather than a vote.
+
 A logic error still qualifies. The ranker has no probability floor. Count a wrong boolean, an inverted condition, an off-by-one bound, a caught error reported as success, or a count that drops or double-counts an item. That signal is qualifying.
 
 One row per opened location, written once, after the outcome is known: file, signals, scenario, outcome (`committed`, `skipped`, `empty`, or `review-failed`), findings, and score. The hook appends that row to `.hive/bug-hunt/rank-rows.jsonl` from the `file`, `scenario`, and `outcome` keys on `.hive/bug-hunt/continue.json`, copying findings and score from that file's `.hive/bug-hunt/rank-pass.json` row along with the signals it scored. Do not append the row yourself. A blank file key does not claim the queue head. A stop with no valid outcome still appends one stopped row, and that outcome casts no vote. Do not append a second row for the same location in this run. A later hunt may append a new row for that location. Rows in the open window are votes for the next rebuild. Rows stamped with a closed window id are not. An unopened location is not an empty search. The location model treats `committed` and `review-failed` as pulls toward that file's signals. An `empty` row pulls them away. A `skipped` row casts no vote. The classifier treats `committed` and `review-failed` as a real bug.

@@ -11,6 +11,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from hive_planner.config import RepoPaths
+from hive_planner.fs_links import is_reparse_dir as _is_reparse_dir
+from hive_planner.text_files import read_json_object
+from hive_planner.text_files import read_text_lf as _read_json_text
 
 MANIFEST_SCHEMA = "hive-upstream-pins/v1"
 PROJECT_PINS_REL = ".hive/upstream-pins.json"
@@ -261,14 +264,6 @@ def write_project_pins(target: Path, manifest: dict, *, force: bool = False) -> 
     return dest
 
 
-def _read_json_text(path: Path) -> str:
-    """Read JSON saved as UTF-8 (with or without BOM) or UTF-16."""
-    try:
-        return path.read_text(encoding="utf-8-sig")
-    except UnicodeDecodeError:
-        return path.read_text(encoding="utf-16")
-
-
 def _read_cursor_json_text(path: Path) -> tuple[str, bool]:
     """Return hook JSON text and whether Cursor can load it as UTF-8.
 
@@ -290,14 +285,7 @@ def _read_cursor_json_text(path: Path) -> tuple[str, bool]:
 
 
 def read_project_pins(project_root: Path) -> dict | None:
-    path = project_root.resolve() / PROJECT_PINS_REL
-    if not path.is_file():
-        return None
-    try:
-        data = json.loads(_read_json_text(path))
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        return None
-    return data if isinstance(data, dict) else None
+    return read_json_object(project_root.resolve() / PROJECT_PINS_REL)
 
 
 def _pin_snapshot_for_compare(data: dict) -> dict:
@@ -381,7 +369,7 @@ def _verify_cl_overlay(root: Path, *, manifest: dict | None = None) -> list[str]
         project_hooks_text, project_hooks_utf8 = _read_cursor_json_text(project_hooks)
         if not project_hooks_utf8:
             issues.append(
-                ".cursor/hooks.json is not UTF-8, so Cursor cannot load the continual-learning registration"
+                ".cursor/hooks.json is not UTF-8, so the IDE cannot load the continual-learning registration"
             )
         else:
             if "workspaceOpen" not in project_hooks_text:
@@ -418,12 +406,12 @@ def _verify_headless_cl_artifacts(root: Path, *, runtime: str) -> list[str]:
 
 
 def _verify_unified_overlays(root: Path, *, manifest: dict | None, cl_runtime: str | None = None) -> list[str]:
-    from hive_planner.cl_runtime import requires_cursor_plugin, resolve_cl_runtime
+    from hive_planner.cl_runtime import requires_ide_plugin, resolve_cl_runtime
 
     runtime = cl_runtime or resolve_cl_runtime(root)
     issues: list[str] = []
     issues.extend(_verify_spec_kit_overlay(root, manifest=manifest))
-    if requires_cursor_plugin(runtime):
+    if requires_ide_plugin(runtime):
         issues.extend(_verify_cl_overlay(root, manifest=manifest))
     else:
         issues.extend(_verify_headless_cl_artifacts(root, runtime=runtime))
@@ -432,7 +420,7 @@ def _verify_unified_overlays(root: Path, *, manifest: dict | None, cl_runtime: s
 
 def overlay_issues_as_missing(root: Path, manifest: dict | None) -> list[str]:
     """Map overlay verification issues to artifact paths for handoff validation."""
-    from hive_planner.cl_runtime import requires_cursor_plugin, resolve_cl_runtime
+    from hive_planner.cl_runtime import requires_ide_plugin, resolve_cl_runtime
 
     runtime = resolve_cl_runtime(root)
     missing: list[str] = []
@@ -446,7 +434,7 @@ def overlay_issues_as_missing(root: Path, manifest: dict | None) -> list[str]:
             add(issue.split("spec-kit overlay missing: ", 1)[1])
         elif "spec-kit overlay stale" in issue:
             add(f"{SPEC_KIT_OVERLAY_REL}/{OVERLAY_REV_FILE}")
-    if not requires_cursor_plugin(runtime):
+    if not requires_ide_plugin(runtime):
         return missing
     for issue in _verify_cl_overlay(root, manifest=manifest):
         if issue.startswith("continual-learning overlay missing: "):
@@ -780,20 +768,6 @@ def _write_overlay_patch_rev(target: Path, patch_rev: str) -> None:
     _write_component_overlay_rev(target, SPEC_KIT_OVERLAY_REL, patch_rev)
 
 
-def _is_reparse_dir(path: Path) -> bool:
-    """True for a symlink or a Windows junction.
-
-    A recursive glob follows a junction and copies files that are not in the overlay.
-    """
-    if path.is_symlink():
-        return True
-    try:
-        attrs = path.lstat().st_file_attributes  # type: ignore[attr-defined]
-    except (AttributeError, OSError):
-        return False
-    return bool(attrs & 0x400)
-
-
 def _overlay_files(root: Path) -> list[Path]:
     found: list[Path] = []
 
@@ -1009,14 +983,14 @@ def deploy_unified_vendor_artifacts(
     refresh_stats: dict | None = None,
 ) -> None:
     from hive_planner.cl_runtime import (
-        CL_RUNTIME_CURSOR,
+        CL_RUNTIME_IDE,
         deploy_headless_cl_artifacts,
         normalize_cl_runtime,
-        requires_cursor_plugin,
+        requires_ide_plugin,
         set_project_cl_runtime,
     )
 
-    runtime = normalize_cl_runtime(cl_runtime or CL_RUNTIME_CURSOR)
+    runtime = normalize_cl_runtime(cl_runtime or CL_RUNTIME_IDE)
     if not write_unified_vendor_pins(
         source_root,
         target,
@@ -1036,7 +1010,7 @@ def deploy_unified_vendor_artifacts(
         refresh_changed=refresh_changed,
         refresh_stats=refresh_stats,
     )
-    if requires_cursor_plugin(runtime):
+    if requires_ide_plugin(runtime):
         deploy_continual_learning_overlay(
             source_root,
             target,
@@ -1060,7 +1034,7 @@ def deploy_unified_vendor_artifacts(
 
         if marketplace_plugin_tree_present(target):
             message = (
-                f"Cursor CL plugin tree still present at {MARKETPLACE_CL_REL}/ — "
+                f"IDE CL plugin tree still present at {MARKETPLACE_CL_REL}/ — "
                 "remove manually or switch to cl-runtime cursor and re-deploy."
             )
             if warnings is not None:
@@ -1068,7 +1042,7 @@ def deploy_unified_vendor_artifacts(
         hive_overlay = target / CL_OVERLAY_REL
         if hive_overlay.is_dir():
             message = (
-                f"Cursor hive-continual-learning overlay still present at {CL_OVERLAY_REL}/ — "
+                f"IDE hive-continual-learning overlay still present at {CL_OVERLAY_REL}/ — "
                 "safe to remove for headless runtime."
             )
             if warnings is not None:

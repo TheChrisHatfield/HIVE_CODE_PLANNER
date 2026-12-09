@@ -10,11 +10,12 @@ from hive_planner.cl_migration import ci_cl_install_step
 from hive_planner.cl_runtime import (
     CL_RUNTIME_EXTERNAL,
     CL_RUNTIME_HEADLESS,
+    CL_RUNTIME_IDE,
     HEADLESS_CL_WORKFLOW_REL,
     cl_runtime_launcher_choice,
     deploy_headless_cl_artifacts,
     normalize_cl_runtime,
-    requires_cursor_plugin,
+    requires_ide_plugin,
     resolve_cl_runtime,
     set_project_cl_runtime,
     write_cl_runtime_manifest,
@@ -24,13 +25,19 @@ from hive_planner.project_profile import read_project_profile, write_project_pro
 
 def test_normalize_cl_runtime_aliases() -> None:
     assert normalize_cl_runtime("cli") == CL_RUNTIME_HEADLESS
-    assert normalize_cl_runtime("cursor") == "cursor"
+    assert normalize_cl_runtime("cursor") == "ide"  # the old name still reads
+
+
+def test_ide_is_the_runtime_name_and_cursor_reads_as_ide() -> None:
+    assert CL_RUNTIME_IDE == "ide"
+    assert normalize_cl_runtime("ide") == CL_RUNTIME_IDE
+    assert normalize_cl_runtime("cursor") == CL_RUNTIME_IDE
 
 
 def test_cl_runtime_launcher_choice_maps_external_to_headless() -> None:
     assert cl_runtime_launcher_choice(CL_RUNTIME_EXTERNAL) == CL_RUNTIME_HEADLESS
     assert cl_runtime_launcher_choice(CL_RUNTIME_HEADLESS) == CL_RUNTIME_HEADLESS
-    assert cl_runtime_launcher_choice("cursor") == "cursor"
+    assert cl_runtime_launcher_choice("cursor") == "ide"
 
 
 def test_set_and_resolve_cl_runtime(tmp_path: Path) -> None:
@@ -79,7 +86,7 @@ def test_unreadable_manifest_uses_the_default_runtime(tmp_path: Path) -> None:
     original = b'{"runtime": "h\xe9adless"}'
     path.write_bytes(original)
 
-    assert resolve_cl_runtime(project) == "cursor"
+    assert resolve_cl_runtime(project) == "ide"
     assert path.read_bytes() == original
 
 
@@ -131,7 +138,7 @@ def test_unified_handoff_artifacts_runtime_aware(tmp_path: Path) -> None:
     artifacts = unified_handoff_artifacts(project)
     assert HEADLESS_CL_WORKFLOW_REL in artifacts
     assert ".cursor/plugins/hive-continual-learning/WORKFLOW.md" not in artifacts
-    assert requires_cursor_plugin(resolve_cl_runtime(project)) is False
+    assert requires_ide_plugin(resolve_cl_runtime(project)) is False
 
 
 def test_unified_handoff_artifacts_follow_active_feature(tmp_path: Path) -> None:
@@ -240,7 +247,7 @@ def test_headless_deploy_warns_when_cursor_plugins_remain(tmp_path: Path) -> Non
         cl_runtime=CL_RUNTIME_HEADLESS,
     )
 
-    assert any("Cursor CL plugin tree still present" in item for item in warnings)
+    assert any("IDE CL plugin tree still present" in item for item in warnings)
     assert any("hive-continual-learning overlay still present" in item for item in warnings)
 
 

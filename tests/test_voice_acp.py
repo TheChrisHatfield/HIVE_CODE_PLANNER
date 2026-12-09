@@ -205,6 +205,46 @@ def test_terminate_kills_child_and_fails_pending() -> None:
         c.close()
 
 
+def test_terminate_awaits_the_child_exit(monkeypatch) -> None:
+    """D24: terminate() must reap the child before returning, not just send the kill."""
+    c = AcpClient([sys.executable, str(FAKE_SERVER)])
+    events: list[str] = []
+    real_kill = c._proc.kill
+    real_wait = c._proc.wait
+
+    def rec_kill() -> None:
+        events.append("kill")
+        real_kill()
+
+    def rec_wait(timeout=None):
+        if threading.current_thread() is threading.main_thread():
+            events.append("wait")  # the reader thread also waits; only count the caller
+        return real_wait(timeout=timeout)
+
+    monkeypatch.setattr(c._proc, "kill", rec_kill)
+    monkeypatch.setattr(c._proc, "wait", rec_wait)
+    try:
+        c.terminate()
+        assert events == ["kill", "wait"]
+        assert c._proc.poll() is not None
+    finally:
+        c.close()
+
+
+def test_reaper_terminates_clients_still_open_at_exit() -> None:
+    """D24: ACP children must not outlive the parent when Hive exits with a client still open."""
+    from hive_planner import voice_acp
+
+    c = AcpClient([sys.executable, str(FAKE_SERVER)])
+    try:
+        assert c.request("initialize", {}, timeout=10)["protocolVersion"] == 1
+        voice_acp.reap_live_clients()
+        assert not c.is_connected()
+        assert c._proc.poll() is not None
+    finally:
+        c.close()
+
+
 def test_killed_process_is_detected_on_next_request() -> None:
     c = AcpClient([sys.executable, str(FAKE_SERVER)])
     try:

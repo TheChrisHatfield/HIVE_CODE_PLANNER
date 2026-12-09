@@ -43,6 +43,21 @@ def test_missing_checkpoint_exits_before_safetensors_import(tmp_path: Path):
     assert getattr(launcher, "st", None) is None
 
 
+def test_enable_cuda_tf32_is_a_noop_without_cuda():
+    launcher = _launcher()
+
+    class _Cuda:
+        def is_available(self) -> bool:
+            return False
+
+    class _Torch:
+        cuda = _Cuda()
+        backends = SimpleNamespace()
+
+    launcher.enable_cuda_tf32(_Torch())
+    launcher.enable_cuda_tf32(SimpleNamespace(cuda=SimpleNamespace(is_available=True)))
+
+
 def test_two_sessions_on_one_checkpoint_load_the_lm_once():
     launcher = _launcher()
     loads: list[str] = []

@@ -3,7 +3,8 @@ param(
     [string]$PythonExe = "",
     [switch]$Sign,
     [string]$CertificatePath = "",
-    [SecureString]$CertificatePassword
+    [SecureString]$CertificatePassword,
+    [switch]$ClearOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -28,36 +29,155 @@ function Run-Py {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
+if (-not ("HivePortableCwdFinder" -as [type])) {
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class HivePortableCwdFinder {
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool CloseHandle(IntPtr handle);
+    [DllImport("ntdll.dll")]
+    static extern int NtQueryInformationProcess(IntPtr process, int cls, ref PROCESS_BASIC_INFORMATION pbi, int size, out int returned);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool ReadProcessMemory(IntPtr process, IntPtr address, byte[] buffer, int size, out IntPtr read);
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct PROCESS_BASIC_INFORMATION {
+        public IntPtr Reserved1;
+        public IntPtr PebBaseAddress;
+        public IntPtr Reserved2_0;
+        public IntPtr Reserved2_1;
+        public IntPtr UniqueProcessId;
+        public IntPtr InheritedFromUniqueProcessId;
+    }
+
+    public static string GetCwd(int pid) {
+        IntPtr handle = OpenProcess(0x0410, false, pid);
+        if (handle == IntPtr.Zero) { return null; }
+        try {
+            PROCESS_BASIC_INFORMATION pbi = new PROCESS_BASIC_INFORMATION();
+            int returned;
+            if (NtQueryInformationProcess(handle, 0, ref pbi, Marshal.SizeOf(pbi), out returned) != 0) {
+                return null;
+            }
+            byte[] ptrBuf = new byte[8];
+            IntPtr n;
+            if (!ReadProcessMemory(handle, IntPtr.Add(pbi.PebBaseAddress, 0x20), ptrBuf, 8, out n)) {
+                return null;
+            }
+            IntPtr procParams = (IntPtr)BitConverter.ToInt64(ptrBuf, 0);
+            byte[] us = new byte[16];
+            if (!ReadProcessMemory(handle, IntPtr.Add(procParams, 0x38), us, 16, out n)) {
+                return null;
+            }
+            ushort len = BitConverter.ToUInt16(us, 0);
+            IntPtr buf = (IntPtr)BitConverter.ToInt64(us, 8);
+            if (len == 0 || buf == IntPtr.Zero) { return ""; }
+            byte[] path = new byte[len];
+            if (!ReadProcessMemory(handle, buf, path, len, out n)) { return null; }
+            return Encoding.Unicode.GetString(path);
+        } finally {
+            CloseHandle(handle);
+        }
+    }
+}
+"@
+}
+
+function Test-PathUnderDist {
+    param([string]$Candidate, [string]$DistPath)
+    if (-not $Candidate) { return $false }
+    $left = $Candidate.TrimEnd('\')
+    $root = $DistPath.TrimEnd('\')
+    return ($left -ieq $root) -or $left.StartsWith(($root + '\'), [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+function Get-PortableDistLockers {
+    # HivePlanner.exe plus children that keep DistPath as cwd (Moshi encoder pythonw)
+    # or whose executable still lives under the onedir tree.
+    param([Parameter(Mandatory = $true)][string]$DistPath)
+
+    $exePath = Join-Path $DistPath "HivePlanner.exe"
+    $rows = @()
+    Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | ForEach-Object {
+        $procId = $_.ProcessId
+        $name = $_.Name
+        $image = $_.ExecutablePath
+        $cmd = $_.CommandLine
+        $cwd = $null
+        try { $cwd = [HivePortableCwdFinder]::GetCwd([int]$procId) } catch { $cwd = $null }
+        $hitExe = $image -and ((Test-PathUnderDist $image $DistPath) -or ($image -ieq $exePath))
+        $hitCwd = Test-PathUnderDist $cwd $DistPath
+        $hitHive = $name -eq "HivePlanner.exe"
+        if ($hitExe -or $hitCwd -or $hitHive) {
+            $rows += [PSCustomObject]@{
+                ProcessId = $procId
+                Name      = $name
+                Cwd       = $cwd
+                Image     = $image
+                Command   = $cmd
+            }
+        }
+    }
+    return $rows
+}
+
+function Stop-PortableDistLockers {
+    param([Parameter(Mandatory = $true)][string]$DistPath)
+
+    $skip = @(
+        "explorer", "explorer.exe", "System", "Idle", "csrss", "csrss.exe",
+        "dwm", "dwm.exe", "SearchIndexer", "SearchIndexer.exe", "MsMpEng", "MsMpEng.exe",
+        "Cursor", "Cursor.exe"
+    )
+    $lockers = @(Get-PortableDistLockers -DistPath $DistPath)
+    foreach ($row in $lockers) {
+        $base = [IO.Path]::GetFileNameWithoutExtension([string]$row.Name)
+        if ($skip -contains $row.Name -or $skip -contains $base) {
+            Write-Host "Leaving $($row.Name) PID $($row.ProcessId) (cwd=$($row.Cwd)); close it if the rebuild still cannot clear dist."
+            continue
+        }
+        Write-Host "Stopping dist locker $($row.Name) PID $($row.ProcessId) cwd=$($row.Cwd)"
+        Stop-Process -Id $row.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Format-PortableDistLockers {
+    param($Lockers)
+    if (-not $Lockers) { return "(none listed)" }
+    ($Lockers | ForEach-Object {
+        "PID $($_.ProcessId) $($_.Name) cwd=$($_.Cwd) cmd=$($_.Command)"
+    }) -join [Environment]::NewLine
+}
+
 function Clear-PortableDist {
     # PyInstaller COLLECT deletes dist\HivePlannerPortable in place. On Windows that
     # fails with Access Denied when HivePlanner.exe (or another process) still holds
-    # a DLL under _internal. Rename-aside clears the path name so COLLECT can proceed.
+    # a DLL under _internal, or when Moshi's pythonw child keeps cwd under .hive\voice-bot.
+    # Rename-aside clears the path name so COLLECT can proceed.
     param([Parameter(Mandatory = $true)][string]$DistPath)
 
     if (-not (Test-Path -LiteralPath $DistPath)) {
         return
     }
 
-    $exePath = Join-Path $DistPath "HivePlanner.exe"
-    Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
-        Where-Object {
-            $_.Name -eq "HivePlanner.exe" -and
-            $_.ExecutablePath -and
-            ($_.ExecutablePath -ieq $exePath)
-        } |
-        ForEach-Object {
-            Write-Host "Stopping running portable HivePlanner.exe (PID $($_.ProcessId))..."
-            Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
-        }
-    Start-Sleep -Milliseconds 400
+    Stop-PortableDistLockers -DistPath $DistPath
+    Start-Sleep -Milliseconds 600
 
     try {
         Remove-Item -LiteralPath $DistPath -Recurse -Force -ErrorAction Stop
         Write-Host "Cleared previous dist: $DistPath"
         return
     } catch {
-        Write-Host "Could not delete previous dist (file in use). Renaming aside..."
+        Write-Host "Could not delete previous dist (file in use). Stopping lockers and renaming aside..."
     }
+
+    Stop-PortableDistLockers -DistPath $DistPath
+    Start-Sleep -Milliseconds 600
 
     $parent = Split-Path -Parent $DistPath
     $staleName = "HivePlannerPortable_stale_{0}" -f (Get-Date -Format "yyyyMMddHHmmss")
@@ -65,15 +185,27 @@ function Clear-PortableDist {
     try {
         Rename-Item -LiteralPath $DistPath -NewName $staleName -ErrorAction Stop
     } catch {
+        $still = Format-PortableDistLockers (Get-PortableDistLockers -DistPath $DistPath)
         throw @"
 Cannot clear '$DistPath' for rebuild (Access Denied).
 Close HivePlanner.exe if it is running, close Explorer windows on that folder, then retry.
+Stop leftover Moshi children (pythonw -m moshi.server_conditioner / moshi.server) whose cwd is under this folder.
 If Cursor Computer Use is active, end that session or retry after it releases DLLs under _internal.
+Lockers still seen:
+$still
 Original error: $($_.Exception.Message)
 "@
     }
     Write-Host "Moved locked dist aside: $stalePath"
     Write-Host "(Delete that folder later when nothing is using it.)"
+}
+
+$Dist = Join-Path $RepoRoot "dist\HivePlannerPortable"
+Write-Host "Preparing dist folder..."
+Clear-PortableDist -DistPath $Dist
+if ($ClearOnly) {
+    Write-Host "Dist path is clear (ClearOnly). Not running PyInstaller."
+    exit 0
 }
 
 Write-Host "Installing build dependencies..."
@@ -86,10 +218,6 @@ Run-Py @("packaging/gen_version_info.py")
 # dist/_internal/_tcl_data path, which makes PyInstaller skip Tcl/Tk data.
 Remove-Item Env:TCL_LIBRARY -ErrorAction SilentlyContinue
 Remove-Item Env:TK_LIBRARY -ErrorAction SilentlyContinue
-
-$Dist = Join-Path $RepoRoot "dist\HivePlannerPortable"
-Write-Host "Preparing dist folder..."
-Clear-PortableDist -DistPath $Dist
 
 Write-Host "Running PyInstaller (UPX off, Defender-friendly)..."
 Run-Py @("-m", "PyInstaller", "packaging/hive_planner_portable.spec", "--noconfirm", "--clean")
@@ -165,6 +293,22 @@ Get-ChildItem -Path $Dist -File -Recurse | Sort-Object FullName | ForEach-Object
     $hashLines += "$hash  $rel"
 }
 $hashLines | Set-Content -Path (Join-Path $Dist "BUILD-SHA256.txt") -Encoding UTF8
+
+$stampDir = Join-Path $Dist ".hive\launcher"
+New-Item -ItemType Directory -Force -Path $stampDir | Out-Null
+$gitSha = $null
+try {
+    $gitSha = (git -C $RepoRoot rev-parse HEAD 2>$null)
+    if ($LASTEXITCODE -ne 0) { $gitSha = $null }
+} catch {
+    $gitSha = $null
+}
+$stamp = [ordered]@{
+    git_sha      = $gitSha
+    hive_version = "1.3.0"
+    built_at     = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
+}
+$stamp | ConvertTo-Json | Set-Content -Path (Join-Path $stampDir "build-stamp.json") -Encoding UTF8
 
 Write-Host ""
 Write-Host "Portable build ready:"

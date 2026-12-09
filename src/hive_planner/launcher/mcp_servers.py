@@ -146,8 +146,10 @@ def load_mcp_document(root: Path) -> dict[str, Any]:
     elif not isinstance(servers, dict):
         raise McpConfigError("mcpServers must be an object")
     if bom:
+        tmp = path.with_name(path.name + ".tmp")
         try:
-            path.write_text(text, encoding="utf-8", newline="\n")
+            tmp.write_text(text, encoding="utf-8", newline="\n")
+            tmp.replace(path)
         except OSError as exc:
             raise McpConfigError(
                 f"Could not remove the UTF-8 BOM from .cursor/mcp.json: {exc}"
@@ -189,6 +191,18 @@ def list_mcp_servers(doc: dict[str, Any]) -> list[dict[str, Any]]:
         )
     rows.sort(key=lambda row: row["name"].lower())
     return rows
+
+
+def format_mcp_server_summary(rows: list[dict[str, Any]]) -> str:
+    """One status line: name, on/off, command or URL. Env values are never included."""
+    if not rows:
+        return "Servers: none"
+    parts: list[str] = []
+    for row in rows:
+        state = "on" if row.get("enabled") else "off"
+        target = str(row.get("url") or row.get("command") or "").strip() or "(no command)"
+        parts.append(f"{row.get('name')} ({state}) {target}")
+    return "Servers: " + "; ".join(parts)
 
 
 def upsert_mcp_server(
@@ -274,6 +288,8 @@ def set_hive_planner_mcp(
             existing["disabled"] = True
             existing["enabled"] = False
             return doc
+        # Nothing to turn off: do not invent a new hive-planner entry.
+        return doc
     return upsert_mcp_server(
         doc,
         HIVE_PLANNER_MCP_NAME,

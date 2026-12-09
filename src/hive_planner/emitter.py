@@ -10,6 +10,7 @@ from hive_planner.config import RepoPaths, validate_feature_id
 from hive_planner.indexer import load_chunk_index, load_document_index
 from hive_planner.embeddings import embed_query, embedding_lookup, load_embedding_index
 from hive_planner.models import ChunkRecord
+from hive_planner.text_files import read_json_object
 
 MAX_SOURCE_DOCUMENTS = 3
 MAX_SOURCE_EXCERPTS = 8
@@ -142,34 +143,9 @@ def _warn_unembedded_preferred_docs(
             )
 
 
-def _read_json_text(path: Path) -> str:
-    """Read JSON saved as UTF-8 (with or without BOM) or UTF-16.
-
-    UTF-16 LE without a byte-order mark is still the cartridge manifest.
-    Those bytes are valid UTF-8 because the extra bytes are NULs, so emit
-    used to drop the features already listed and write a new manifest.
-    """
-    raw = path.read_bytes()
-    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return raw.decode("utf-16")
-    if b"\x00" not in raw:
-        return raw.decode("utf-8-sig")
-    try:
-        return raw.decode("utf-16-le")
-    except UnicodeDecodeError:
-        return raw.decode("utf-8-sig")
-
-
 def _load_cartridge_manifest(paths: RepoPaths) -> dict:
-    manifest_path = paths.cartridge / "manifest.json"
-    if not manifest_path.is_file():
-        return {}
-    try:
-        data = json.loads(_read_json_text(manifest_path))
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        return {}
     # A JSON array is not a manifest. Merging it crashed emit.
-    return data if isinstance(data, dict) else {}
+    return read_json_object(paths.cartridge / "manifest.json") or {}
 
 
 def _merge_source_context_manifest(existing: dict, patch: dict) -> dict:

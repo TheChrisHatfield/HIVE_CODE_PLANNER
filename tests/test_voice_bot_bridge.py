@@ -18,6 +18,7 @@ from typing import Any
 
 import pytest
 
+from hive_planner.voice_moshi import MoshiConversation
 from hive_planner.voice_bridge import (
     VoiceBridge,
     bridge_endpoint_path,
@@ -594,6 +595,20 @@ def test_close_removes_token_and_endpoint_and_stops_listening(repo, runner):
         second.close()
 
 
+def test_direct_start_refuses_while_a_live_bridge_owns_the_repo(repo, runner, bridge):
+    # D13: VoiceBridge.start() must apply the same live gate as start_bridge(). A second start
+    # must not replace the live bridge's token or endpoint.
+    from hive_planner.voice_bridge import BridgeAlreadyRunning, bridge_is_live
+
+    token_before = bridge_token_path(repo).read_text(encoding="utf-8")
+    other = VoiceBridge(runner)
+    with pytest.raises(BridgeAlreadyRunning):
+        other.start()
+    assert bridge_token_path(repo).read_text(encoding="utf-8") == token_before
+    assert bridge_is_live(repo)
+    assert _call(bridge, "GET", "/v1/approval" + _q(repo), token=bridge.token)[0] != 401
+
+
 # --- T029: R22 live buffer installed at bridge startup -----------------------------
 
 
@@ -701,6 +716,36 @@ def test_oversize_post_body_is_refused_without_resetting_the_socket(repo, runner
     assert runner.state.coding_tasks == {}
     status, approval = _call(bridge, "GET", "/v1/approval" + _q(repo), token=bridge.token)
     assert status == 200 and approval["pending"] is False
+
+
+def test_unauthenticated_large_post_gets_401_without_reading_the_declared_body(repo, runner, bridge):
+    """D14: an unauthenticated POST must not make the bridge read a 2 MB declared body first.
+
+    The client declares 2_000_000 bytes but sends only 1 KiB and then waits. The bridge must answer
+    401 on its own; blocking until the rest of the body arrives would hang this test.
+    """
+    import socket
+
+    request = (
+        "POST /v1/submit HTTP/1.1\r\n"
+        "Host: 127.0.0.1\r\n"
+        "Content-Type: application/json\r\n"
+        "Content-Length: 2000000\r\n"
+        "\r\n"
+    ).encode("ascii") + b"x" * 1024
+    with socket.create_connection(("127.0.0.1", bridge.port), timeout=3) as sock:
+        sock.sendall(request)
+        reply = b""
+        try:
+            while b"\r\n\r\n" not in reply:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                reply += chunk
+        except socket.timeout:
+            pytest.fail("bridge waited for the full declared body before answering 401")
+    assert reply.startswith(b"HTTP/1.1 401") or reply.startswith(b"HTTP/1.0 401"), reply[:120]
+    assert runner.state.coding_tasks == {}
 
 
 def test_live_feed_without_token_records_nothing(repo, runner, bridge):
@@ -844,6 +889,24 @@ def test_cancel_over_http_records_the_request_and_unknown_task_is_404(repo, runn
     assert status == 404 and body["error"] == "unknown_task"
 
 
+def test_queue_full_over_http_is_429_with_spoken(repo, runner, bridge, monkeypatch):
+    # D12: a full follow-up queue is a capacity refusal (429), not a bad request (400).
+    from hive_planner.voice_task import DelegationError
+
+    def full(*args, **kwargs):
+        raise DelegationError(
+            "queue_full", "the follow-up queue is full",
+            spoken="The follow-up queue is full. Nothing was queued.",
+        )
+
+    monkeypatch.setattr(runner, "queue_follow_up", full)
+    status, body = _call(bridge, "POST", "/v1/queue", token=bridge.token,
+                         body={"workspace": str(repo.root), "task_id": "t12-x", "text": "later"})
+    assert status == 429
+    assert body["error"] == "queue_full"
+    assert body["spoken"] == "The follow-up queue is full. Nothing was queued."
+
+
 def test_queue_over_http_queues_behind_the_active_task_and_wrong_task_is_409(repo, runner, bridge):
     blocker = runner.submit("CANCEL_ME hold", client_request_id="t36-queue")
     wait_task_state(runner, blocker["task_id"], "running")
@@ -976,3 +1039,129 @@ def test_reconnect_over_http_refuses_a_task_that_is_not_unknown(repo, runner, br
     assert status == 404 and body["error"] == "unknown_task"
     runner.cancel(blocker["task_id"])
     wait_task_terminal(runner, blocker["task_id"])
+
+
+# --- ML-T4: Moshi tool lines over the live bridge (the broker runs on this runner) ---
+
+def _seed_task_for_tool_line(runner) -> tuple[str, str]:
+    out = runner.invoke_controller_tool(
+        "submit_coding_task", instruction="hello", mode="ask",
+        client_request_id="seed-ml-t4-bridge", workspace=str(runner.paths.root),
+    )
+    wait_task_terminal(runner, out["task_id"])
+    return out["task_id"], runner.state.coding_tasks[out["task_id"]].context_snapshot_id
+
+
+def test_moshi_read_only_tool_line_over_bridge_runs_task_status(repo, runner, bridge):
+    tid, snap = _seed_task_for_tool_line(runner)
+    status, body = _call(bridge, "POST", "/v1/moshi/tool-line", token=bridge.token, body={
+        "workspace": str(repo.root),
+        "text": f'TOOL: task_status {{"task_id": "{tid}"}}',
+        "context_snapshot_id": snap,
+    })
+    assert status == 200
+    assert body["status"] == "executed"
+    assert body["result"]["task_id"] == tid
+    assert len(runner.state.coding_tasks) == 1  # read-only: no new task, no approval opened
+
+
+def test_moshi_write_line_waits_for_approval_and_call_end_drops_it(repo, runner, bridge):
+    _tid, snap = _seed_task_for_tool_line(runner)
+    base = {"workspace": str(repo.root), "context_snapshot_id": snap}
+    submit_line = 'TOOL: submit_coding_task {"instruction": "add a test", "mode": "ask"}'
+
+    status, row = _call(bridge, "POST", "/v1/moshi/tool-line", token=bridge.token,
+                        body={**base, "text": submit_line})
+    assert status == 200 and row["status"] == "pending_approval"
+    assert len(runner.state.coding_tasks) == 1  # nothing runs before the approval reply
+
+    # R36 (M3a): Moshi `0x02` deny text is refused and changes nothing. Only the user's speech denies.
+    status, row = _call(bridge, "POST", "/v1/moshi/tool-line", token=bridge.token,
+                        body={**base, "text": "deny submit coding task"})
+    assert row == {"status": "refused", "reason": "no_tool_line"}
+    assert bridge._moshi_broker.pending is not None
+    assert len(runner.state.coding_tasks) == 1
+
+    denied = bridge.spoken_intent("deny submit coding task")
+    assert denied is not None and denied["status"] == "denied"
+    assert bridge._moshi_broker.pending is None
+
+    status, row = _call(bridge, "POST", "/v1/moshi/tool-line", token=bridge.token,
+                        body={**base, "text": submit_line})
+    assert row["status"] == "pending_approval"
+
+    status, _ = _call(bridge, "POST", "/v1/call/end", token=bridge.token, body={"workspace": str(repo.root)})
+    assert status == 200
+    status, row = _call(bridge, "POST", "/v1/moshi/tool-line", token=bridge.token,
+                        body={**base, "text": "approve submit coding task"})
+    # R25: the call ended, so the pending approval is gone. A fresh broker sees plain speech and refuses it.
+    assert row == {"status": "refused", "reason": "no_tool_line"}
+    assert len(runner.state.coding_tasks) == 1
+
+
+def test_moshi_tool_line_without_token_is_refused_before_the_broker(repo, runner, bridge):
+    status, body = _call(bridge, "POST", "/v1/moshi/tool-line", token=None, body={
+        "workspace": str(repo.root), "text": 'TOOL: task_status {"task_id": "x"}',
+    })
+    assert status == 401 and body["error"] == "unauthorized"
+    assert bridge._moshi_broker is None
+
+
+class _BridgeLineSink:
+    """Stands in for the panel's `_BridgeToolBroker`: each offered line goes to `VoiceBridge` in-process."""
+
+    def __init__(self, bridge, snapshot: str) -> None:
+        self._bridge = bridge
+        self._snapshot = snapshot
+        self.offered: list[str] = []
+        self.pending = None  # the panel side never holds the approval, so the conversation always offers
+
+    def offer(self, text: str) -> dict:
+        self.offered.append(text)
+        return self._bridge.moshi_tool_line(text, self._snapshot)
+
+
+def test_moshi_tool_line_split_across_frames_reaches_bridge_once(repo, runner, bridge):
+    # SC-ML6 / ML1: fragments are joined in MoshiConversation; the bridge only ever sees the whole line.
+    tid, snap = _seed_task_for_tool_line(runner)
+    sink = _BridgeLineSink(bridge, snap)
+    conv = MoshiConversation(None, tool_broker=sink)  # text frames never send audio
+    conv.handle_frame(0x02, b'TOOL: task_status {"task_id": "')
+    conv.handle_frame(0x02, tid.encode("utf-8"))
+    conv.handle_frame(0x02, b'"}')
+    assert sink.offered == [f'TOOL: task_status {{"task_id": "{tid}"}}']
+    assert conv.tool_results[-1]["status"] == "executed"
+    assert conv.tool_results[-1]["result"]["task_id"] == tid
+    assert len(runner.state.coding_tasks) == 1  # read-only: no new task
+
+
+def test_panel_broker_offers_over_http_but_only_speech_approves(repo, runner, bridge):
+    # R36 (M3a) over the socket: the panel broker offers the proposal (opens the approval on the bridge),
+    # `0x02` approval text is refused, and the approval runs only through the R38 speech router.
+    from hive_planner.launcher.voice_panel_controller import _BridgeToolBroker
+
+    _tid, snap = _seed_task_for_tool_line(runner)
+    notices: list[str] = []
+    broker = _BridgeToolBroker(
+        post=lambda route, body: _call(bridge, "POST", route, token=bridge.token, body=body),
+        workspace_body=lambda: {"workspace": str(repo.root)},
+        snapshot=lambda: snap,
+        notify=notices.append,
+    )
+    submit_line = 'TOOL: submit_coding_task {"instruction": "add a test", "mode": "ask"}'
+
+    row = broker.offer(submit_line)
+    assert row["status"] == "pending_approval"
+    assert broker.pending is not None
+    assert len(runner.state.coding_tasks) == 1  # nothing runs before the approval
+
+    # R36: Moshi `0x02` text, even exact approval wording, never approves or runs anything.
+    assert broker.offer("approve submit coding task")["status"] == "refused"
+    assert len(runner.state.coding_tasks) == 1
+
+    # R38: the user's speech (STT transcript through the bridge router) is the only approval route.
+    intent = bridge.spoken_intent("approve submit coding task")
+    assert intent is not None and intent["intent"] == "approval" and intent["status"] == "approved"
+    assert len(runner.state.coding_tasks) == 2  # the approved submit ran on the bridge
+    assert bridge._moshi_broker.pending is None
+    assert len(notices) == 1 and notices[0].startswith("Approval needed"), notices

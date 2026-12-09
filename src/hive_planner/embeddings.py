@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass, field
 
 from hive_planner.discovery import content_hash
 from hive_planner.models import ChunkIndex, ChunkRecord, DocumentIndex
+from hive_planner.text_files import read_text as _read_json_text
 
 BUILTIN_MODEL_ID = "hive-tfidf-v1"
 ST_MODEL_ID = "all-MiniLM-L6-v2"
@@ -103,24 +104,6 @@ def cosine_similarity(a: list[float], b: list[float]) -> float:
     if norm_a == 0 or norm_b == 0:
         return 0.0
     return dot / (norm_a * norm_b)
-
-
-def _read_json_text(path) -> str:
-    """Read an embedding index saved as UTF-8 (with or without BOM) or UTF-16.
-
-    UTF-16 LE without a byte-order mark is still the saved index. Those bytes
-    are valid UTF-8 because the extra bytes are NULs, so a search used to see
-    no vectors.
-    """
-    raw = path.read_bytes()
-    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return raw.decode("utf-16")
-    if b"\x00" not in raw:
-        return raw.decode("utf-8-sig")
-    try:
-        return raw.decode("utf-16-le")
-    except UnicodeDecodeError:
-        return raw.decode("utf-8-sig")
 
 
 def load_embedding_index(path) -> EmbeddingIndex:

@@ -12,24 +12,19 @@ from hive_planner.project_profile import resolve_project_integrations
 from hive_planner.roadmap_status import validate_roadmap
 from hive_planner.runtime_paths import is_frozen, is_portable_runtime
 from hive_planner.spec_drift import check_memory_spec_drift, check_spec_handoff
+from hive_planner.text_files import read_json_object
+from hive_planner.text_files import read_text as _read_text
 
 
-def _read_text(path) -> str:
-    """Read pyproject.toml saved as UTF-8 (with or without BOM) or UTF-16.
+def _loop_feature(paths: RepoPaths) -> str | None:
+    """Feature the implementation loop is working on, or None when no loop state exists.
 
-    UTF-16 LE without a byte-order mark is still the project file. Those
-    bytes are valid UTF-8 because the extra bytes are NULs, so a Hive source
-    tree used to skip its roadmap check.
+    The wiring attestation is per feature. The loop's own commit gate must check the
+    feature it is committing, not whichever lane AGENTS.md lists first.
     """
-    raw = path.read_bytes()
-    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return raw.decode("utf-16")
-    if b"\x00" not in raw:
-        return raw.decode("utf-8-sig")
-    try:
-        return raw.decode("utf-16-le")
-    except UnicodeDecodeError:
-        return raw.decode("utf-8-sig")
+    data = read_json_object(paths.root / ".hive" / "implementation-loop" / "state.json")
+    feature = str(data.get("feature") or "").strip() if data else ""
+    return feature or None
 
 
 def _is_hive_planner_source(paths: RepoPaths) -> bool:
@@ -113,7 +108,7 @@ def run_ci_check(
         from hive_planner.wiring_audit import check_wiring_audit, wiring_audit_enforced
 
         if wiring_audit_enforced(paths):
-            wiring = check_wiring_audit(paths)
+            wiring = check_wiring_audit(paths, feature=_loop_feature(paths))
             report.steps.append(CiStepResult("wiring-audit", wiring.ok, wiring.detail))
         else:
             report.steps.append(CiStepResult("wiring-audit", True, "skipped (wiring audit not enforced)"))

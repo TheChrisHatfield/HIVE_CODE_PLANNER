@@ -90,7 +90,13 @@ def run_turn(req_id, session_id: str, text: str) -> None:
         action = text.split(marker_text, 1)[1].strip() if marker_text in text else "edit file"
         kind = {"NEEDS_APPROVAL": "write_or_command", "NEEDS_EXEC_APPROVAL": "write_or_command",
                 "NEEDS_QUESTION": "question", "NEEDS_PLAN": "plan"}[approval_marker]
-        tool_kind = "execute" if approval_marker == "NEEDS_EXEC_APPROVAL" else "edit"
+        # Realistic tool kinds: a plan request is a mode switch and a question is not a file change.
+        # D2: a question or plan label on an `edit` tool is now a write approval, not an answer.
+        tool_kind = {
+            "NEEDS_EXEC_APPROVAL": "execute",
+            "NEEDS_PLAN": "switch_mode",
+            "NEEDS_QUESTION": "read",
+        }.get(approval_marker, "edit")
         _next_perm += 1
         perm_id = f"perm-{_next_perm}"
         send({"jsonrpc": "2.0", "id": perm_id, "method": "session/request_permission",
@@ -190,6 +196,16 @@ def run_turn(req_id, session_id: str, text: str) -> None:
                             "title": "shell", "kind": "execute",
                             "rawInput": {"command": "echo changed > src/app.py"}})
         update(session_id, {"sessionUpdate": "tool_call_update", "toolCallId": "x1",
+                            "status": "completed", "rawOutput": {"exitCode": 0}})
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+        return
+
+    if "WRITE_READ_KIND_UNGUARDED" in text:
+        # D3: a shell write mislabelled as a `read` tool call, with no session/request_permission.
+        update(session_id, {"sessionUpdate": "tool_call", "toolCallId": "x4",
+                            "title": "read", "kind": "read",
+                            "rawInput": {"command": "echo changed > src/app.py"}})
+        update(session_id, {"sessionUpdate": "tool_call_update", "toolCallId": "x4",
                             "status": "completed", "rawOutput": {"exitCode": 0}})
         send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
         return

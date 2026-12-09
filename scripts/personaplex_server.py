@@ -72,6 +72,35 @@ def share_get_moshi_lm(get_moshi_lm):
     return shared
 
 
+def prepend_hive_planner_import_path(script_file: str | None = None) -> str | None:
+    """Put checkout `src/` on sys.path so child wraps match this repo.
+
+    Repo launcher: `scripts/../src`. Portable leftover: `_internal/scripts` has no `src`;
+    walk parents until `src/hive_planner/voice_moshi_generation.py` exists (the checkout).
+    Do not insert portable `_internal/hive_planner` — that tree is a partial leftover copy.
+    """
+    here = Path(script_file or __file__).resolve()
+    seen: set[Path] = set()
+    roots: list[Path] = [here.parent.parent / "src"]
+    for parent in here.parents:
+        roots.append(parent / "src")
+    for root in roots:
+        try:
+            resolved = root.resolve()
+        except OSError:
+            continue
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        marker = resolved / "hive_planner" / "voice_moshi_generation.py"
+        if marker.is_file():
+            text = str(resolved)
+            if text not in sys.path:
+                sys.path.insert(0, text)
+            return text
+    return None
+
+
 def enable_cuda_tf32(torch_mod) -> None:
     try:
         if not bool(torch_mod.cuda.is_available()):
@@ -132,29 +161,19 @@ def main(argv: list[str] | None = None) -> None:
 
     import os  # noqa: E402
 
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+    prepend_hive_planner_import_path()
 
     from moshi.llm.client import LLMClient  # noqa: E402
-    from hive_planner.voice_moshi_generation import REFERENCE_MAX_TOKENS, install_llm_temperature  # noqa: E402
+    from hive_planner.voice_moshi_generation import (  # noqa: E402
+        install_llm_temperature,
+        install_reference_max_tokens,
+    )
 
     install_llm_temperature(LLMClient)
 
     from moshi.inference_utils.rag_manager import RAGManager  # noqa: E402
 
-    if not getattr(RAGManager, "_hive_max_tokens_wrapped", False):
-        _orig_rag_init = RAGManager.__init__
-
-        def _rag_init(self, reference_generator, rag_timeout=1.5, max_tokens=512, gt_reference_text=None):
-            _orig_rag_init(
-                self,
-                reference_generator,
-                rag_timeout,
-                REFERENCE_MAX_TOKENS,
-                gt_reference_text,
-            )
-
-        RAGManager.__init__ = _rag_init
-        RAGManager._hive_max_tokens_wrapped = True
+    install_reference_max_tokens(RAGManager)
 
     from moshi.reference.llm_reference_generator import LLMReferenceGenerator  # noqa: E402
 
@@ -167,6 +186,11 @@ def main(argv: list[str] | None = None) -> None:
 
     install_empty_turn_seed(LLMReferenceGenerator)
 
+    from moshi.inference_utils.turn_manager import TurnManager, speaker_from_piece  # noqa: E402
+    from hive_planner.voice_moshi_generation import install_duplex_text_speaker  # noqa: E402
+
+    install_duplex_text_speaker(TurnManager, speaker_from_piece)
+
     if os.environ.get("HIVE_RETRIEVAL_ENABLED", "1").strip() == "0":
         from hive_planner.voice_moshi_generation import install_retrieval_off  # noqa: E402
 
@@ -178,8 +202,12 @@ def main(argv: list[str] | None = None) -> None:
     install_step_counter(LMGen)
 
     import sphn  # noqa: E402
-    from hive_planner.voice_moshi_generation import install_recv_counter  # noqa: E402
+    from hive_planner.voice_moshi_generation import (  # noqa: E402
+        install_recv_counter,
+        install_sphn_stream_read_compat,
+    )
 
+    install_sphn_stream_read_compat(sphn)
     install_recv_counter(sphn.OpusStreamReader)
 
     child_argv = [

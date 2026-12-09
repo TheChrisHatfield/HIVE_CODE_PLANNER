@@ -6,10 +6,13 @@ import os
 import hashlib
 import shutil
 import subprocess
+import sys
 import tempfile
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from hive_planner.fs_links import is_reparse_dir as _is_reparse_dir
 
 ocr_pdf_enabled: ContextVar[bool] = ContextVar("ocr_pdf_enabled", default=True)
 
@@ -89,21 +92,6 @@ def _validate_install(exe: Path, source: str) -> TesseractInstall | None:
     if tessdata is None:
         return None
     return TesseractInstall(exe=exe.resolve(), tessdata_dir=tessdata.resolve(), source=source)
-
-
-def _is_reparse_dir(path: Path) -> bool:
-    """True for a symlink or a Windows junction.
-
-    os.walk follows a junction, so a link to another disk would be searched
-    as if those files were on the drive being scanned.
-    """
-    if path.is_symlink():
-        return True
-    try:
-        attrs = path.lstat().st_file_attributes  # type: ignore[attr-defined]
-    except (AttributeError, OSError):
-        return False
-    return bool(attrs & 0x400)
 
 
 def _scan_drive_for_tesseract(drive_root: Path, *, max_depth: int = 4) -> Path | None:
@@ -218,6 +206,17 @@ def ensure_ocr_runtime(*, scan_d_drive: bool | None = None) -> OcrRuntimeStatus:
     return discover_tesseract(scan_d_drive=scan_d_drive, refresh=True)
 
 
+def _hidden_process_kwargs() -> dict:
+    """Keep the console-subsystem tesseract.exe from opening a window per page on Windows.
+
+    The Hive GUI is a windowed app, so every child console process would otherwise
+    get its own visible console. Same flag the launcher uses in service.py.
+    """
+    if sys.platform != "win32":
+        return {}
+    return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+
+
 def _run_tesseract_on_png(install: TesseractInstall, png_path: Path, *, lang: str = DEFAULT_OCR_LANG) -> str:
     env = os.environ.copy()
     env["TESSDATA_PREFIX"] = str(install.tessdata_dir.parent)
@@ -233,8 +232,10 @@ def _run_tesseract_on_png(install: TesseractInstall, png_path: Path, *, lang: st
         ],
         capture_output=True,
         env=env,
+        stdin=subprocess.DEVNULL,
         timeout=180,
         check=False,
+        **_hidden_process_kwargs(),
     )
     if completed.returncode != 0:
         err = completed.stderr or completed.stdout or b""

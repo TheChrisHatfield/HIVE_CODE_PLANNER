@@ -86,23 +86,26 @@ def test_discover_src_modules(tmp_path: Path) -> None:
     assert "src/hive_code_planner/app.py" in modules
 
 
-def test_discover_src_modules_walks_a_cloud_reparse_folder(tmp_path: Path) -> None:
+def test_discover_src_modules_does_not_enter_a_cloud_placeholder_folder(tmp_path: Path) -> None:
+    """Operator decision 2026-12-07 (spec R9): a scan stays on this device."""
     import pytest
 
     paths = RepoPaths(root=tmp_path)
-    _write_src_module(paths, "src/hive_planner/cloud/kept.py", "x = 1\n")
+    _write_src_module(paths, "src/hive_planner/local.py", "x = 1\n")
+    _write_src_module(paths, "src/hive_planner/cloud/remote.py", "x = 1\n")
     monkeypatch = pytest.MonkeyPatch()
-    monkeypatch.setattr(
-        "hive_planner.map_sync._has_reparse_attribute",
-        lambda path: path.name == "cloud",
-    )
-    monkeypatch.setattr("hive_planner.map_sync._reparse_tag", lambda _path: 0x9000001A)
+    monkeypatch.setattr("hive_planner.map_sync._is_reparse_dir", lambda path: path.name == "cloud")
     try:
-        assert discover_src_modules(paths) == ["src/hive_planner/cloud/kept.py"]
-        monkeypatch.setattr("hive_planner.map_sync._reparse_tag", lambda _path: 0xA0000003)
-        assert discover_src_modules(paths) == []
+        assert discover_src_modules(paths) == ["src/hive_planner/local.py"]
     finally:
         monkeypatch.undo()
+    assert discover_src_modules(paths) == ["src/hive_planner/cloud/remote.py", "src/hive_planner/local.py"]
+
+
+def test_map_sync_uses_the_one_shared_link_check() -> None:
+    from hive_planner import fs_links, map_sync
+
+    assert map_sync._is_reparse_dir is fs_links.is_reparse_dir
 
 
 def test_discover_src_modules_does_not_loop_on_a_directory_junction(tmp_path: Path) -> None:

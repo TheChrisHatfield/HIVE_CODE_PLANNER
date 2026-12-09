@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import ast
-import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from hive_planner.config import RepoPaths
+from hive_planner.fs_links import is_reparse_dir as _is_reparse_dir
+from hive_planner.fs_links import walk_files
+from hive_planner.text_files import read_text_lf as _read_text
 
 TABLE_ROW_RE = re.compile(r"^\| `([^`]+)` \| (.+) \|$")
 PROJECT_ROW_RE = re.compile(r"^\| `([^`]+)` \| (.+) \| (.+) \|$")
@@ -32,120 +34,9 @@ class MapSyncReport:
         }
 
 
-def _read_text(path: Path) -> str:
-    """Read a map or source file saved as UTF-8 (with or without BOM) or UTF-16."""
-    try:
-        return path.read_text(encoding="utf-8-sig")
-    except UnicodeDecodeError:
-        raw = path.read_bytes()
-        if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-            return raw.decode("utf-16")
-        raise
-
-
-_REPARSE_ATTRIBUTE = 0x400
-_REPARSE_TAG_MOUNT_POINT = 0xA0000003
-_REPARSE_TAG_SYMLINK = 0xA000000C
-
-
-def _has_reparse_attribute(path: Path) -> bool:
-    try:
-        attrs = path.lstat().st_file_attributes  # type: ignore[attr-defined]
-    except (AttributeError, OSError):
-        return False
-    return bool(attrs & _REPARSE_ATTRIBUTE)
-
-
-def _reparse_tag(path: Path) -> int | None:
-    """Windows reparse tag, or None when it cannot be read."""
-    if os.name != "nt":
-        return None
-    try:
-        import ctypes
-        from ctypes import wintypes
-
-        class _FileTime(ctypes.Structure):
-            _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
-
-        class _FindData(ctypes.Structure):
-            _fields_ = [
-                ("dwFileAttributes", wintypes.DWORD),
-                ("ftCreationTime", _FileTime),
-                ("ftLastAccessTime", _FileTime),
-                ("ftLastWriteTime", _FileTime),
-                ("nFileSizeHigh", wintypes.DWORD),
-                ("nFileSizeLow", wintypes.DWORD),
-                ("dwReserved0", wintypes.DWORD),
-                ("dwReserved1", wintypes.DWORD),
-                ("cFileName", wintypes.WCHAR * 260),
-                ("cAlternateFileName", wintypes.WCHAR * 14),
-            ]
-
-        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-        find_first = kernel.FindFirstFileW
-        find_first.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(_FindData)]
-        find_first.restype = wintypes.HANDLE
-        find_close = kernel.FindClose
-        find_close.argtypes = [wintypes.HANDLE]
-        find_close.restype = wintypes.BOOL
-        data = _FindData()
-        handle = find_first(str(path), ctypes.byref(data))
-        invalid = ctypes.c_void_p(-1).value
-        if handle is None or ctypes.cast(handle, ctypes.c_void_p).value in {None, invalid}:
-            return None
-        try:
-            return int(data.dwReserved0)
-        finally:
-            find_close(handle)
-    except OSError:
-        return None
-
-
-def _is_reparse_dir(path: Path) -> bool:
-    """True for a symlink or a Windows junction.
-
-    Junctions are not symlinks, so walking them lists files that are not
-    under the folder being scanned. A cloud placeholder also has the reparse
-    attribute, and skipping it hid the modules inside that folder.
-    """
-    if path.is_symlink():
-        return True
-    if not _has_reparse_attribute(path):
-        return False
-    tag = _reparse_tag(path)
-    if tag is None:
-        return True
-    return tag in {_REPARSE_TAG_MOUNT_POINT, _REPARSE_TAG_SYMLINK}
-
-
 def _iter_files(root: Path, match) -> list[Path]:
-    """Files under root. A directory junction is not walked."""
-    found: list[Path] = []
-    seen: set[Path] = set()
-
-    def scan(current: Path) -> None:
-        try:
-            key = current.resolve()
-        except OSError:
-            return
-        if key in seen:
-            return
-        seen.add(key)
-        try:
-            entries = list(current.iterdir())
-        except OSError:
-            return
-        for path in entries:
-            if path.is_dir():
-                if _is_reparse_dir(path):
-                    continue
-                scan(path)
-                continue
-            if path.is_file() and match(path):
-                found.append(path)
-
-    scan(root)
-    return sorted(found)
+    """Files under root. A link, a junction, or a cloud placeholder folder is not entered."""
+    return sorted(path for path in walk_files(root, _is_reparse_dir) if match(path))
 
 
 def discover_src_modules(paths: RepoPaths) -> list[str]:

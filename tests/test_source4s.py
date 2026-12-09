@@ -176,24 +176,29 @@ def test_discover_source4s_files_in_folder_non_recursive(tmp_path: Path) -> None
     assert [path.name for path in found] == ["top.txt"]
 
 
-def test_discover_walks_a_cloud_reparse_folder_and_skips_a_junction_tag(
+def test_discover_does_not_enter_a_cloud_placeholder_folder(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Operator decision 2026-12-07 (spec R9): a scan stays on this device."""
     folder = tmp_path / "refs"
     cloud = folder / "cloud"
     cloud.mkdir(parents=True)
-    (cloud / "keep.txt").write_text("keep", encoding="utf-8")
-    monkeypatch.setattr(
-        "hive_planner.source4s._has_reparse_attribute",
-        lambda path: path.name == "cloud",
-    )
+    (folder / "local.txt").write_text("local", encoding="utf-8")
+    (cloud / "remote.txt").write_text("remote", encoding="utf-8")
 
-    monkeypatch.setattr("hive_planner.source4s._reparse_tag", lambda _path: 0x9000001A)
-    found = discover_source4s_files_in_folder(folder)
-    assert [path.name for path in found] == ["keep.txt"]
+    assert sorted(path.name for path in discover_source4s_files_in_folder(folder)) == ["local.txt", "remote.txt"]
 
-    monkeypatch.setattr("hive_planner.source4s._reparse_tag", lambda _path: 0xA0000003)
-    assert discover_source4s_files_in_folder(folder) == []
+    monkeypatch.setattr("hive_planner.source4s._is_reparse_dir", lambda path: path.name == "cloud")
+
+    assert [path.name for path in discover_source4s_files_in_folder(folder)] == ["local.txt"]
+    # The folder the user picked is read even when it is itself a cloud folder.
+    assert [path.name for path in discover_source4s_files_in_folder(cloud)] == ["remote.txt"]
+
+
+def test_source4s_uses_the_one_shared_link_check() -> None:
+    from hive_planner import fs_links, source4s
+
+    assert source4s._is_reparse_dir is fs_links.is_reparse_dir
 
 
 def test_discover_source4s_files_does_not_loop_on_a_directory_junction(tmp_path: Path) -> None:

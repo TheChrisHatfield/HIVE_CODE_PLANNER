@@ -14,6 +14,7 @@ from hive_planner.delta_emit import (
     _should_skip_existing,
     _strip_leading_banner,
 )
+from hive_planner.text_files import read_text_lf as _read_json_text
 
 REQUIRED_PACK_FILES = (
     "manifest.json",
@@ -230,16 +231,6 @@ def emit_rules_seed(
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(f"{RULE_SEED_DRAFT_BANNER}\n\n{body.strip()}\n", encoding="utf-8")
     return status, target, warnings
-
-
-def _read_json_text(path: Path) -> str:
-    try:
-        return path.read_text(encoding="utf-8-sig")
-    except UnicodeDecodeError:
-        raw = path.read_bytes()
-        if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
-            return raw.decode("utf-16")
-        raise
 
 
 def _should_skip_source_map(target: Path, *, force: bool) -> tuple[bool, str]:

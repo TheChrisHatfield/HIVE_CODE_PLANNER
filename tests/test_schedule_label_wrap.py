@@ -142,7 +142,7 @@ def test_resize_handlers_wait_for_virtual_deadlines() -> None:
     assert app._resize_scheduler.posterior("canvas_redraw") == (2.0, 1.0)
     assert app._resize_scheduler.posterior("split_reposition") == (1.0, 1.0)
 
-    app.now = 22
+    app.now = 8
     app.run_pump()
     assert applied == ["canvas", "split"]
     assert app._resize_scheduler.posterior("split_reposition") == (2.0, 1.0)
@@ -167,7 +167,7 @@ def test_pump_waits_until_the_earlier_deadline() -> None:
     ran: list[str] = []
     app._resize_put("split_reposition", "projects", lambda: ran.append("split"))
     app._resize_put("label_rewrap", "hub", lambda: ran.append("label"))
-    assert app.root.delays[-1] == 22
+    assert app.root.delays[-1] == 8  # split deadline 16 * (1 - 0.55) = 7.2, ceil to ms
     app.now = app.root.delays[-1]
     app.run_pump()
     assert ran == ["split"]
@@ -190,6 +190,51 @@ def test_failed_projects_scrollbar_sync_is_a_posterior_miss() -> None:
     assert app._resize_scheduler.posterior("scrollbar_pack") == (1.0, 2.0)
     assert isinstance(app._resize_last_error, tk.TclError)
     assert app._resize_scheduler.deadline("scrollbar_pack") is None
+
+
+def test_projects_sash_stays_bound_so_a_later_resize_places_again() -> None:
+    """sash_place used to unbind Configure, so the height formula never ran again."""
+
+    class _Split:
+        def __init__(self) -> None:
+            self.height = 600
+            self.placed: list[int] = []
+            self.unbinds = 0
+
+        def winfo_height(self) -> int:
+            return self.height
+
+        def sash_coord(self, _index: int):
+            if not self.placed:
+                return (0, 0)
+            return (0, self.placed[-1])
+
+        def unbind(self, _seq: str) -> None:
+            self.unbinds += 1
+
+        def sash_place(self, _index: int, _x: int, y: int) -> None:
+            self.placed.append(int(y))
+
+    app = _Harness()
+    split = _Split()
+    app.projects_split = split
+    HivePlannerApp._apply_projects_split_sash(app)
+    assert split.unbinds == 0
+    assert split.placed == [HivePlannerApp.projects_split_sash_y(600)]
+    HivePlannerApp._apply_projects_split_sash(app)
+    assert split.placed == [HivePlannerApp.projects_split_sash_y(600)]
+    split.height = 1200
+    HivePlannerApp._apply_projects_split_sash(app)
+    assert split.placed[-1] == HivePlannerApp.projects_split_sash_y(1200)
+
+
+def test_sash_configure_during_place_does_not_queue_again() -> None:
+    app = _Harness()
+    app._ensure_resize_scheduler()
+    app.projects_split = object()
+    app._projects_split_placing = True
+    HivePlannerApp._place_projects_split_once(app)
+    assert app._resize_scheduler.deadline("split_reposition") is None
 
 
 def test_failed_recent_scrollbar_sync_is_a_posterior_miss() -> None:

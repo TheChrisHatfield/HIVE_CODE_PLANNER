@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from hive_planner.launcher.config import LauncherConfig, default_hive_root
+from hive_planner.text_files import read_text_strict as _read_guide_text
 
 _FALLBACK_GUIDE = """Hive Planner — quick help
 
@@ -20,15 +21,15 @@ First time?
 
 Daily use:
   Projects → Add link… (or Create project), then Set as active
-  Home → Open in Cursor
+  Home → Open in IDE
   Home → Run health check before you hand the project to someone else
   Home → Loop controls — opens Controls for bug hunt, CodeSpec, and the agnostic loop
   Home → CodeSpec — opens Controls on a CodeSpec block (same tab as Loop controls)
   Controls — each block is one loop. Pick the loop, pick the command, then Run.
   Use + to add another block. The last block stays.
-  Say implementation loop, code spec, or agnostic loop in Cursor chat to start that loop there.
-  Controls → Install CodeSpec installs on the Cursor window in front (folds settings, then Enable).
-  Home → Agent prompt templates — copy a prompt into Cursor chat
+  Say implementation loop, code spec, or agnostic loop in the IDE chat to start that loop there.
+  Controls → Install CodeSpec installs on the IDE window in front (folds settings, then Enable).
+  Home → Agent prompt templates — copy a prompt into the IDE chat
   Home → Rosetta cartridge eject — export a planning pack for Gemini, Perplexity, or ChatGPT
   Home → Verify vendor pins / Scan legacy deployment (or unified-verify from a terminal)
   Home → Deploy agent handoff — copies Spec Kit and Continual Learning files into the project
@@ -43,7 +44,7 @@ def unified_vendor_help_text() -> str:
     return """## Unified vendor path (Spec Kit + Continual Learning)
 
 Hive **unified handoff** ships vendored, Hive-patched copies of GitHub Spec Kit and the
-Cursor Continual Learning plugin — no separate marketplace install.
+IDE Continual Learning plugin — no separate marketplace install.
 
 ### What gets deployed
 
@@ -123,8 +124,8 @@ def implementation_loop_help_text() -> str:
 
 Controls calls this loop **CodeSpec**. Use it after a feature already has `spec.md`, `plan.md`, and `tasks.md`. It codes that task list; it does not write a new spec.
 
-1. **Home → CodeSpec** opens Controls on a CodeSpec block. **Home → Loop controls** opens the same tab. **+** adds another loop block; **−** removes one, and the last block stays. **Install CodeSpec** targets the Cursor window in front, folds settings, then Enable. Compact only hides settings.
-2. On that block, pick a command (**Enable**, **Check pack**, **Status**, **Start**, **Handoff**, **Check**, **Accept**, **Commit**), then **Run**. The block lists the pack's steps and marks the one that is running or stopped. There is no role picker. Type **code spec** in the Loop box or in Cursor chat.
+1. **Home → CodeSpec** opens Controls on a CodeSpec block. **Home → Loop controls** opens the same tab. **+** adds another loop block; **−** removes one, and the last block stays. **Install CodeSpec** targets the IDE window in front, folds settings, then Enable. Compact only hides settings.
+2. On that block, pick a command (**Enable**, **Check pack**, **Status**, **Start**, **Handoff**, **Check**, **Accept**, **Commit**), then **Run**. The block lists the pack's steps and marks the one that is running or stopped. There is no role picker. Type **code spec** in the Loop box or in the IDE chat.
 
 CLI: `py -3.11 -m hive_planner implementation-loop` with `status`, `start`, `handoff`, `check`, `accept`, or `commit`. Init installs the loop only with `--implementation-loop-pack`.
 
@@ -142,7 +143,7 @@ Pause-cycle work chooser (hive-loop-kit). It picks the next slice of work; it is
 2. CLI or `scripts/agnostic_loop.py`: `arm` / `begin` / `review` / `observe` / `choose` / `status`.
 3. Replace `.hive/agnostic-loop/catalog.json` to change reward names and hooks.
 
-CLI: `py -3.11 -m hive_planner agnostic-loop`. Init installs it only with `--agnostic-loop`. Say **agnostic loop** or **hive loop kit** in Cursor chat.
+CLI: `py -3.11 -m hive_planner agnostic-loop`. Init installs it only with `--agnostic-loop`. Say **agnostic loop** or **hive loop kit** in the IDE chat.
 """
 
 
@@ -150,7 +151,9 @@ def agent_mcp_help_text() -> str:
     """Launcher help for Settings Agent MCP (appended if scripts/README.md is stale)."""
     return """## Agent MCP
 
-Settings **Agent MCP → Enable** lets any MCP agent call this Hive Planner. It writes `hive-planner` into that repo's `.cursor/mcp.json` for Cursor. Copy launch command for any other agent. Reload MCP in that agent after you add it.
+Settings **Agent MCP → Enable** lets any MCP agent call this Hive Planner. It writes `hive-planner` into that repo's IDE MCP settings. The card lists every server in that file (on/off and command or URL). Copy launch command for any other agent. Reload MCP in that agent after you add it. Voice Bot **mcp_allowlist** and **mcp_timeout_s** control which of those tools Hive may call and how long each call may take.
+
+After Enable, reload MCP. Tools include loops, diagnostics (wiring audit, spec-drift, roadmap, bug-hunt counts), Voice Bot status/retrieval/allow-list, and memory lint/propose/apply. No push.
 
 CLI: `py -3.11 -m hive_planner mcp-serve` (portable: `HivePlanner.exe --hive-cli mcp-serve`).
 """
@@ -165,25 +168,6 @@ def user_guide_path(config: LauncherConfig | None = None) -> Path:
             return bundled
     root = config.normalized_hive_root() if config else default_hive_root()
     return root.resolve() / "scripts" / "README.md"
-
-
-def _read_guide_text(path: Path) -> str:
-    """Read scripts/README.md saved as UTF-8 (with or without BOM) or UTF-16.
-
-    UTF-16 LE without a byte-order mark decodes as UTF-8 with a null between
-    every character, so Home used to show that garbage instead of the guide.
-    A file that is neither UTF-8 nor UTF-16 still raises so Home can show the
-    built-in help.
-    """
-    raw = path.read_bytes()
-    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return raw.decode("utf-16")
-    if b"\x00" not in raw:
-        return raw.decode("utf-8-sig")
-    text = raw.decode("utf-16-le")
-    if "\x00" in text:
-        raise UnicodeError("guide is not UTF-8 or UTF-16 text")
-    return text
 
 
 def _marker_outside_fences(text: str, marker: str) -> bool:

@@ -128,3 +128,23 @@ def resolve_root(root: Path | None) -> tuple[Path, bool]:
 
 def is_repo_root(path: Path) -> bool:
     return (path / "START_HERE.md").exists() and (path / "docs" / "planning-rosetta-stone.md").exists()
+
+
+def resolve_project_dir(root: Path, error: type[Exception]) -> Path:
+    """Folder that receives installed files. A workspace file resolves to its folder.
+
+    Raises ``error`` when the workspace lists no folder on disk, or the path is not a
+    folder. Each installer passes its own error class, so its callers catch what they
+    always caught.
+    """
+    target = Path(root).resolve()
+    if target.is_file() and target.suffix.lower() == ".code-workspace":
+        from hive_planner.launcher.service import resolve_linked_project_root
+
+        folder = resolve_linked_project_root(target)
+        if folder is None:
+            raise error(f"workspace has no folder on disk: {target}")
+        target = folder
+    if not target.is_dir():
+        raise error(f"repo root is not a directory: {target}")
+    return target

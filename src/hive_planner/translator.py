@@ -9,6 +9,7 @@ from typing import Literal
 
 from hive_planner.chunker import _closes_fence, _open_fence
 from hive_planner.config import RepoPaths, validate_feature_id
+from hive_planner.text_files import read_text_lf as _read_text
 
 Bucket = Literal["holistic", "macro", "micro", "memory", "reject"]
 
@@ -280,16 +281,6 @@ def _write_draft_markdown(path: Path, title: str, bullets: list[str], cartridge_
     body = "\n".join(bullets) if bullets else "- (no segments classified for this bucket)"
     content = f"{DRAFT_BANNER}\n\n# {title}\n\n{body}\n"
     path.write_text(content, encoding="utf-8")
-
-
-def _read_text(path: Path) -> str:
-    try:
-        return path.read_text(encoding="utf-8-sig")
-    except UnicodeDecodeError:
-        raw = path.read_bytes()
-        if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
-            return raw.decode("utf-16")
-        raise
 
 
 def _should_skip_manual_cartridge(path: Path, *, force: bool) -> bool:

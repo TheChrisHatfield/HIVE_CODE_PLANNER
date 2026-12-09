@@ -7,8 +7,17 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from hive_planner.launcher.voice_panel_controller import VoicePanelController
 from hive_planner.voice_stt import STT_PIN_PROVIDER
+
+
+@pytest.fixture(autouse=True)
+def _isolate_default_hive_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    empty = tmp_path / "_isolated_hive_root"
+    empty.mkdir(exist_ok=True)
+    monkeypatch.setattr("hive_planner.runtime_paths.default_hive_root", lambda: empty)
 
 
 def _write_config(root: Path, **fields) -> None:
@@ -38,6 +47,8 @@ def test_card_reflects_loaded_config_values(tmp_path: Path) -> None:
     assert "audio_enabled: on" in text
     assert "edits_enabled (config): on" in text
     assert "Bridge: not running" in text
+    assert "Speech GPU (gpu_index):" in text
+    assert "Moshi GPU (gpu_index):" not in text
 
 
 def test_card_defaults_when_config_missing(tmp_path: Path) -> None:
@@ -65,9 +76,11 @@ def test_card_sits_between_agent_mcp_and_pro_tip() -> None:
 
     source = inspect.getsource(HivePlannerApp._build_settings_tab)
     mcp = source.index('"Agent MCP (control Hive Planner)"')
-    voice = source.index('"HIVE Voice Bot (read-only)"')
+    voice = source.index('"HIVE Voice Bot"')
     tip = source.index('"Pro tip"')
     assert mcp < voice < tip
+    assert "Speech GPU (gpu_index):" in source
+    assert "Moshi GPU (gpu_index):" not in source
 
 
 class _FakeLabel:
@@ -240,12 +253,45 @@ def test_real_tk_settings_tab_dropdown_saves_on_combobox_event(tmp_path: Path) -
         root.destroy()
 
 
+def test_dropdown_choices_list_detected_microphones_and_keep_saved_name(tmp_path: Path) -> None:
+    # T042 UI-1: blank default, then detected mics; a saved name that is not detected stays selectable.
+    _write_config(tmp_path, input_device="Gone Mic")
+    app = _app_with_mic_widgets(tmp_path)
+    app._voice_input_device_names = ["USB Mic", "Laptop Array"]
+    assert app._voice_input_device_choices("") == ["", "USB Mic", "Laptop Array"]
+    assert app._voice_input_device_choices("USB Mic") == ["", "USB Mic", "Laptop Array"]
+    assert app._voice_input_device_choices("Gone Mic") == ["", "USB Mic", "Laptop Array", "Gone Mic"]
+
+
+def test_refresh_list_re_enumerates_and_refreshes_dropdown(tmp_path: Path, monkeypatch) -> None:
+    import hive_planner.launcher.app as app_module
+
+    _write_config(tmp_path, input_device="USB Mic")
+    app = _app_with_mic_widgets(tmp_path)
+    app._voice_input_device_names = []
+    monkeypatch.setattr(app_module, "list_input_devices", lambda: ["USB Mic", "New Headset"])
+    app._refresh_voice_input_device_list()
+    app._refresh_voice_input_device_widgets()
+    assert app.voice_input_device_box.values == ["", "USB Mic", "New Headset"]
+    assert app.voice_input_device_var.get() == "USB Mic"
+
+
+def test_settings_tab_revisit_refreshes_microphone_list_before_card_sync() -> None:
+    from hive_planner.launcher.app import HivePlannerApp
+
+    tab_changed = inspect.getsource(HivePlannerApp._on_dashboard_tab_changed)
+    assert "_refresh_voice_input_device_list()" in tab_changed
+    assert tab_changed.index("_refresh_voice_input_device_list()") < tab_changed.index(
+        "_sync_voice_bot_card_for_active()"
+    )
+
+
 def test_input_device_dropdown_wired_inside_voice_bot_card() -> None:
     # T042c: the dropdown in the Voice Bot card must call _on_voice_input_device_selected.
     from hive_planner.launcher.app import HivePlannerApp
 
     source = inspect.getsource(HivePlannerApp._build_settings_tab)
-    start = source.index('card_title(voice_card, "HIVE Voice Bot (read-only)")')
+    start = source.index('card_title(voice_card, "HIVE Voice Bot")')
     end = source.index('"Pro tip"')
     assert start < end
     card_section = source[start:end]

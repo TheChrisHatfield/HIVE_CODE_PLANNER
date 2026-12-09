@@ -486,6 +486,40 @@ def test_run_tesseract_on_png_tolerates_non_utf8_output(
     assert _run_tesseract_on_png(install, png_path) == "caf\xe9 scan"
 
 
+def test_run_tesseract_on_png_hides_console_window_on_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: each page spawned a visible tesseract console window from the GUI app."""
+    import subprocess
+    import sys
+
+    from hive_planner.ocr_runtime import TesseractInstall, _run_tesseract_on_png
+
+    install = TesseractInstall(
+        exe=tmp_path / "tesseract.exe",
+        tessdata_dir=tmp_path / "tessdata",
+        source="test",
+    )
+    png_path = tmp_path / "page.png"
+    png_path.write_bytes(b"png")
+    captured: dict = {}
+
+    class Completed:
+        returncode = 0
+        stdout = b"text"
+        stderr = b""
+
+    def fake_run(*args, **kwargs):
+        captured.update(kwargs)
+        return Completed()
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr("hive_planner.ocr_runtime.subprocess.run", fake_run)
+    assert _run_tesseract_on_png(install, png_path) == "text"
+    assert captured["creationflags"] == getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    assert captured["stdin"] == subprocess.DEVNULL
+
+
 def test_run_tesseract_on_png_rejects_output_that_is_not_utf8(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

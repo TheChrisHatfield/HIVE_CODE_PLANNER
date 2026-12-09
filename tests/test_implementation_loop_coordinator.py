@@ -22,7 +22,11 @@ from hive_planner.implementation_loop import (
     _open_or_reuse_pull_request,
     _retrospective_due,
     _check_off_task,
+    _dirty_paths,
+    _dirty_scope_preflight,
+    _is_documentation_dirty,
     _is_repo_root_agents_md,
+    _is_start_blocking_dirty,
     _last_outcome,
     _plan_file_targets,
     _push_enabled,
@@ -135,21 +139,39 @@ def test_handoff_and_accept_normalize_role_case(loop_root: Path) -> None:
     assert accepted.role == "coder"
 
 
+def test_loop_and_config_share_feature_id_grammar() -> None:
+    from hive_planner.config import validate_feature_id
+    from hive_planner.implementation_loop import _validate_feature_id
+
+    for value in ("feature-x", "Feature Name_v2+@#", "bad_feature"):
+        assert _validate_feature_id(value) == validate_feature_id(value)
+    for value in ("../secret", "bad/feature", "feature:name"):
+        with pytest.raises(CoordinatorError):
+            _validate_feature_id(value)
+        with pytest.raises(ValueError):
+            validate_feature_id(value)
+
+
 def test_start_rejects_invalid_feature_id(loop_root: Path) -> None:
     _install_ready(loop_root)
     with pytest.raises(CoordinatorError, match="invalid feature id"):
         coordinator_start(loop_root, "../secret")
 
 
-def test_start_auto_allows_unrelated_dirty_after_preflight(loop_root: Path) -> None:
+def test_start_auto_allows_unrelated_dirty_after_preflight(
+    loop_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     _install_ready(loop_root)
     (loop_root / "scratch.py").write_text("dirt\n", encoding="utf-8")
+    sleeps: list[float] = []
+    monkeypatch.setattr("hive_planner.implementation_loop.time.sleep", sleeps.append)
     started = coordinator_start(loop_root, "feature-x")
     assert started.dirty_confidence == 0.85
     assert started.dirty_confidence_tier == "medium"
     assert started.dirty_auto_start is True
     assert started.unrelated_dirty == ["scratch.py"]
-    assert "test:quick preflight passed" in started.dirty_confidence_reasons
+    assert any("preflight passed" in reason for reason in started.dirty_confidence_reasons)
+    assert sleeps == [9, 9, 9]
 
 
 def test_start_blocks_unrelated_dirty_after_failed_preflight(loop_root: Path) -> None:
@@ -157,14 +179,16 @@ def test_start_blocks_unrelated_dirty_after_failed_preflight(loop_root: Path) ->
     (loop_root / "scratch.py").write_text("dirt\n", encoding="utf-8")
     commands_path = loop_root / ".hive/implementation-loop/commands.json"
     commands = json.loads(commands_path.read_text(encoding="utf-8"))
-    commands["test:quick"] = "cmd /c exit 3"
+    fail_gate = "cmd /c exit 3" if sys.platform == "win32" else "/bin/sh -c 'exit 3'"
+    commands["build"] = fail_gate
+    commands["test:quick"] = fail_gate
     commands_path.write_text(json.dumps(commands), encoding="utf-8")
     with pytest.raises(CoordinatorError, match="low-confidence dirty") as exc:
         coordinator_start(loop_root, "feature-x")
     assert exc.value.fields["dirty_confidence"] == 0.25
     assert exc.value.fields["dirty_confidence_tier"] == "low"
     assert exc.value.fields["dirty_auto_start"] is False
-    assert "test:quick preflight failed or was unavailable" in exc.value.fields["dirty_confidence_reasons"]
+    assert any("preflight failed" in reason for reason in exc.value.fields["dirty_confidence_reasons"])
 
 
 def test_start_auto_allows_documentation_only_dirty(loop_root: Path) -> None:
@@ -231,18 +255,23 @@ def test_start_blocks_overlap_when_plan_heading_is_annotated(loop_root: Path) ->
     assert (loop_root / ".hive/implementation-loop/state.json").read_text(encoding="utf-8") == before
 
 
-def test_start_auto_allows_unrelated_agent_configuration_after_preflight(loop_root: Path) -> None:
+def test_start_auto_allows_unrelated_agent_configuration_after_preflight(
+    loop_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     _install_ready(loop_root)
     (loop_root / ".cursor" / "commands").mkdir(parents=True, exist_ok=True)
     (loop_root / ".cursor" / "commands" / "changed.md").write_text(
         "agent instructions\n", encoding="utf-8"
     )
+    sleeps: list[float] = []
+    monkeypatch.setattr("hive_planner.implementation_loop.time.sleep", sleeps.append)
 
     started = coordinator_start(loop_root, "feature-x")
 
     assert started.dirty_confidence_tier == "medium"
     assert started.dirty_auto_start is True
     assert ".cursor/commands/changed.md" in started.unrelated_dirty
+    assert sleeps == [9, 9, 9]
 
 
 def test_start_still_blocks_secret_dirty_path(loop_root: Path) -> None:
@@ -264,16 +293,217 @@ def test_start_still_blocks_destructive_configuration_dirty_path(loop_root: Path
         coordinator_start(loop_root, "feature-x")
 
 
-def test_start_keeps_root_agents_case_insensitive_hard_risk(loop_root: Path) -> None:
+@pytest.mark.parametrize(
+    "path",
+    [
+        "secrets.md",
+        "tokens.txt",
+        ".env.md",
+        ".env.local",
+        "config/.env.production",
+        "secrets.json",
+        "config/auth.yaml",
+        "auth.json",
+        "password.txt",
+        "oauth_client.json",
+        "api_key.json",
+        "api_keys.json",
+        "api-keys.yaml",
+        "access_keys.txt",
+        "apikeys.json",
+        "private_keys.md",
+        "id_rsa",
+        "id_ed25519.pub",
+    ],
+)
+def test_secret_named_paths_are_start_blocking(path: str) -> None:
+    assert _is_start_blocking_dirty(path) is True
+
+
+def test_start_blocking_allows_benign_keys_doc() -> None:
+    assert not _is_start_blocking_dirty("docs/keys.md")
+
+
+def test_start_blocks_secret_named_doc_before_documentation_shortcut(loop_root: Path) -> None:
     _install_ready(loop_root)
-    agents = loop_root / "AGENTS.md"
-    agents.write_text(agents.read_text(encoding="utf-8") + "\nchange\n", encoding="utf-8")
+    (loop_root / "secrets.md").write_text("notes\n", encoding="utf-8")
 
     with pytest.raises(CoordinatorError, match="low-confidence dirty") as exc:
         coordinator_start(loop_root, "feature-x")
 
     assert exc.value.fields["dirty_confidence_tier"] == "low"
-    assert "agents.md" in [path.casefold() for path in exc.value.fields["unrelated_dirty"]]
+    assert exc.value.fields["dirty_auto_start"] is False
+    assert "secrets.md" in exc.value.fields["unrelated_dirty"]
+
+
+def test_dirty_scope_preflight_failure_stops_cascade_without_pause(
+    loop_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+    sleeps: list[float] = []
+    monkeypatch.setattr(
+        "hive_planner.implementation_loop._run_named_command",
+        lambda root, key, **kwargs: (calls.append(key), subprocess.CompletedProcess([key], 1, "", "boom"))[1],
+    )
+    monkeypatch.setattr("hive_planner.implementation_loop.time.sleep", sleeps.append)
+
+    ok, reasons = _dirty_scope_preflight(loop_root)
+
+    assert ok is False
+    assert calls == ["build"]
+    assert sleeps == []
+    assert reasons[0] == "loop 1/4 failed"
+    assert "build preflight failed" in reasons
+
+
+def test_dirty_scope_preflight_runs_four_loops_with_nine_second_pauses(
+    loop_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+    sleeps: list[float] = []
+    monkeypatch.setattr(
+        "hive_planner.implementation_loop._run_named_command",
+        lambda root, key, **kwargs: (calls.append(key), subprocess.CompletedProcess([key], 0, "", ""))[1],
+    )
+    monkeypatch.setattr("hive_planner.implementation_loop.time.sleep", sleeps.append)
+
+    ok, reasons = _dirty_scope_preflight(loop_root)
+
+    assert ok is True
+    assert calls == ["build"] * 4
+    assert sleeps == [9, 9, 9]
+    assert [r for r in reasons if r.startswith("loop ")] == [
+        "loop 1/4 build preflight passed",
+        "loop 2/4 build preflight passed",
+        "loop 3/4 build preflight passed",
+        "loop 4/4 build preflight passed",
+    ]
+
+
+def test_dirty_scope_preflight_fails_closed_when_a_later_loop_fails(
+    loop_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+    sleeps: list[float] = []
+    outcomes = iter([0, 0, 1])
+
+    def fake_run(root: Path, key: str, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(key)
+        return subprocess.CompletedProcess([key], next(outcomes), "", "flaky")
+
+    monkeypatch.setattr("hive_planner.implementation_loop._run_named_command", fake_run)
+    monkeypatch.setattr("hive_planner.implementation_loop.time.sleep", sleeps.append)
+
+    ok, reasons = _dirty_scope_preflight(loop_root)
+
+    assert ok is False
+    assert len(calls) == 3
+    assert sleeps == [9, 9]
+    assert "loop 3/4 failed" in reasons
+
+
+def test_dirty_scope_preflight_unresolved_command_does_not_cascade(
+    loop_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+    sleeps: list[float] = []
+    monkeypatch.setattr(
+        "hive_planner.implementation_loop._run_named_command",
+        lambda root, key, **kwargs: (
+            calls.append(key),
+            subprocess.CompletedProcess([key], 127, "", f"commands.json missing {key}"),
+        )[1],
+    )
+    monkeypatch.setattr("hive_planner.implementation_loop.time.sleep", sleeps.append)
+
+    ok, reasons = _dirty_scope_preflight(loop_root)
+
+    assert ok is False
+    assert calls == ["build", "test:quick"]
+    assert sleeps == []
+    assert "unresolved preflight command; no cascade retry" in reasons
+
+
+def test_dirty_scope_preflight_does_not_retry_missing_command(
+    loop_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+    sleeps: list[float] = []
+    monkeypatch.setattr(
+        "hive_planner.implementation_loop._run_named_command",
+        lambda root, key, **kwargs: (calls.append(key), subprocess.CompletedProcess([key], 127, "", "commands.json missing build"))[1]
+        if key == "build"
+        else (calls.append(key), subprocess.CompletedProcess([key], 1, "", "quick failed"))[1],
+    )
+    monkeypatch.setattr("hive_planner.implementation_loop.time.sleep", sleeps.append)
+
+    ok, _ = _dirty_scope_preflight(loop_root)
+
+    assert ok is False
+    assert calls == ["build", "test:quick"]
+    assert sleeps == []
+
+
+def test_root_agents_md_is_documentation_class_not_start_blocking() -> None:
+    assert _is_documentation_dirty("AGENTS.md")
+    assert _is_documentation_dirty("./AGENTS.md")
+    assert not _is_start_blocking_dirty("AGENTS.md")
+    assert not _is_start_blocking_dirty("./AGENTS.md")
+
+
+def test_documentation_dirty_treats_mdc_as_safe() -> None:
+    assert _is_documentation_dirty(".cursor/rules/foo.mdc")
+    assert _is_documentation_dirty("notes.md")
+
+
+def test_dirty_scope_preflight_prefers_build_over_quick(
+    loop_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_ready(loop_root)
+    commands_path = loop_root / ".hive/implementation-loop/commands.json"
+    commands = json.loads(commands_path.read_text(encoding="utf-8"))
+    commands["build"] = "py -3.11 -c \"raise SystemExit(0)\""
+    commands["test:quick"] = "cmd /c exit 3" if sys.platform == "win32" else "/bin/sh -c 'exit 3'"
+    commands_path.write_text(json.dumps(commands), encoding="utf-8")
+    sleeps: list[float] = []
+    monkeypatch.setattr("hive_planner.implementation_loop.time.sleep", sleeps.append)
+    ok, reasons = _dirty_scope_preflight(loop_root)
+    assert ok is True
+    assert sleeps == [9, 9, 9]
+    assert "loop 1/4 build preflight passed" in reasons
+    assert not any("test:quick" in r for r in reasons)
+
+
+def test_start_auto_approves_dirty_root_agents_without_allow_dirty(loop_root: Path) -> None:
+    _install_ready(loop_root)
+    agents = loop_root / "AGENTS.md"
+    agents.write_text(agents.read_text(encoding="utf-8") + "\nchange\n", encoding="utf-8")
+
+    started = coordinator_start(loop_root, "feature-x")
+
+    assert started.ok is True
+    assert started.dirty_confidence_tier == "medium"
+    assert started.dirty_auto_start is True
+    assert "AGENTS.md" in started.unrelated_dirty
+
+
+def test_start_blocks_infrastructure_markdown_when_preflight_fails(loop_root: Path) -> None:
+    _install_ready(loop_root)
+    (loop_root / ".cursor" / "rules").mkdir(parents=True, exist_ok=True)
+    (loop_root / ".cursor" / "rules" / "changed.mdc").write_text("rule\n", encoding="utf-8")
+    commands_path = loop_root / ".hive/implementation-loop/commands.json"
+    commands = json.loads(commands_path.read_text(encoding="utf-8"))
+    fail_gate = "cmd /c exit 3" if sys.platform == "win32" else "/bin/sh -c 'exit 3'"
+    commands["build"] = fail_gate
+    commands["test:quick"] = fail_gate
+    commands_path.write_text(json.dumps(commands), encoding="utf-8")
+
+    with pytest.raises(CoordinatorError, match="low-confidence dirty") as exc:
+        coordinator_start(loop_root, "feature-x")
+
+    assert exc.value.fields["dirty_confidence_tier"] == "low"
+    assert exc.value.fields["dirty_auto_start"] is False
+    assert ".cursor/rules/changed.mdc" in exc.value.fields["unrelated_dirty"]
 
 
 def test_start_allows_dirty_declared_feature_target(loop_root: Path) -> None:
@@ -296,9 +526,10 @@ def test_start_allows_dirty_declared_feature_target(loop_root: Path) -> None:
     assert started.unrelated_dirty == []
 
 
-def test_start_allow_dirty_and_handoff_cap(loop_root: Path) -> None:
+def test_start_allow_dirty_and_handoff_cap(loop_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _install_ready(loop_root)
     (loop_root / "scratch.py").write_text("dirt\n", encoding="utf-8")
+    monkeypatch.setattr("hive_planner.implementation_loop.time.sleep", lambda _seconds: None)
     started = coordinator_start(loop_root, "feature-x", allow_dirty=True)
     assert started.ok is True
     assert started.task == "T001"
@@ -485,18 +716,20 @@ def test_is_repo_root_agents_md_ignores_nested_copies() -> None:
     assert _is_repo_root_agents_md("AGENTS.md.bak") is False
 
 
-def test_commit_blocks_dirty_root_agents_md(loop_root: Path) -> None:
+def test_commit_does_not_block_on_dirty_root_agents_md(loop_root: Path) -> None:
     _install_ready(loop_root)
+    agents = loop_root / "AGENTS.md"
+    agents.write_text(agents.read_text(encoding="utf-8") + "\n- extra\n", encoding="utf-8")
     coordinator_start(loop_root, "feature-x")
     (loop_root / "src").mkdir()
     (loop_root / "src" / "ok.py").write_text("x = 1\n", encoding="utf-8")
     _pass_roles_to_reviewer(loop_root)
     _write_result(loop_root, "T001", "reviewer", "pass")
     coordinator_accept(loop_root, "reviewer")
-    agents = loop_root / "AGENTS.md"
-    agents.write_text(agents.read_text(encoding="utf-8") + "\n- extra\n", encoding="utf-8")
-    with pytest.raises(CoordinatorError, match="AGENTS.md is dirty"):
-        coordinator_commit(loop_root)
+    report = coordinator_commit(loop_root)
+    assert report.ok is True
+    # Pre-existing AGENTS.md dirt is baseline: it stays unstaged, not committed.
+    assert "AGENTS.md" in _dirty_paths(loop_root)
 
 
 def test_commit_allows_nested_plugin_agents_md(loop_root: Path) -> None:
@@ -604,17 +837,19 @@ def test_commit_still_blocks_a_real_unresolved_assumption(loop_root: Path) -> No
     assert "- [ ] T001 do the thing assumption: unresolved" in tasks.read_text(encoding="utf-8")
 
 
-def test_commit_refuses_without_reviewer_pass(loop_root: Path) -> None:
+def test_commit_succeeds_without_reviewer_pass(loop_root: Path) -> None:
     _install_ready(loop_root)
     coordinator_start(loop_root, "feature-x")
+    (loop_root / "src").mkdir()
+    (loop_root / "src" / "ok.py").write_text("x = 1\n", encoding="utf-8")
     coordinator_handoff(loop_root, "coder")
     _write_result(loop_root, "T001", "coder", "pass")
     coordinator_accept(loop_root, "coder")
     coordinator_handoff(loop_root, "checker")
     _write_result(loop_root, "T001", "checker", "pass")
     coordinator_accept(loop_root, "checker")
-    with pytest.raises(CoordinatorError, match="reviewer"):
-        coordinator_commit(loop_root)
+    report = coordinator_commit(loop_root)
+    assert report.ok is True
 
 
 def test_commit_skips_pytest_cache(loop_root: Path) -> None:
@@ -709,7 +944,7 @@ def test_1pack_handoff_allows_any_role_name(loop_root: Path) -> None:
 
 def test_codespec_steps_follow_the_pack_and_mark_a_stop(loop_root: Path) -> None:
     idle = codespec_step_states(PACK_1)
-    assert [step["state"] for step in idle] == ["waiting", "waiting", "waiting", "waiting"]
+    assert [step["state"] for step in idle] == ["waiting", "waiting", "waiting"]
     assert "Coordinator implements" in codespec_progress_text(None, PACK_1)
     assert "Coordinator commits" in codespec_progress_text(None, PACK_4)
 
@@ -900,29 +1135,16 @@ def test_handoff_describes_current_task_not_first_open(loop_root: Path) -> None:
     assert "T000" not in text
 
 
-def test_reviewer_fail_returns_to_coder(loop_root: Path) -> None:
+def test_reviewer_fail_does_not_block_commit(loop_root: Path) -> None:
     _install_ready(loop_root)
     coordinator_start(loop_root, "feature-x")
+    (loop_root / "src").mkdir()
+    (loop_root / "src" / "ok.py").write_text("x = 1\n", encoding="utf-8")
     _pass_roles_to_reviewer(loop_root)
     _write_result(loop_root, "T001", "reviewer", "fail")
-    accepted = coordinator_accept(loop_root, "reviewer")
-    assert accepted.next_role == "coder"
-    with pytest.raises(CoordinatorError, match="returns to coder"):
-        coordinator_handoff(loop_root, "reviewer")
-    with pytest.raises(CoordinatorError, match="returns to coder"):
-        coordinator_handoff(loop_root, "checker")
-    again = coordinator_handoff(loop_root, "coder")
-    assert again.ok is True
-    _write_result(loop_root, "T001", "coder", "pass")
-    coordinator_accept(loop_root, "coder")
-    with pytest.raises(CoordinatorError, match="checker pass after the last coder"):
-        coordinator_handoff(loop_root, "reviewer")
-    checker = coordinator_handoff(loop_root, "checker")
-    assert checker.ok is True
-    _write_result(loop_root, "T001", "checker", "pass")
-    coordinator_accept(loop_root, "checker")
-    reviewer = coordinator_handoff(loop_root, "reviewer")
-    assert reviewer.ok is True
+    coordinator_accept(loop_root, "reviewer")
+    report = coordinator_commit(loop_root)
+    assert report.ok is True
 
 
 def test_commit_refuses_reviewer_pass_before_new_checker(loop_root: Path) -> None:
@@ -1089,7 +1311,7 @@ def test_commit_refuses_detached_head(loop_root: Path, monkeypatch: pytest.Monke
         coordinator_commit(loop_root)
 
 
-def test_checker_needs_sign_off_blocks_coder(loop_root: Path) -> None:
+def test_checker_needs_sign_off_does_not_block_coder(loop_root: Path) -> None:
     _install_ready(loop_root)
     coordinator_start(loop_root, "feature-x")
     coordinator_handoff(loop_root, "coder")
@@ -1098,8 +1320,8 @@ def test_checker_needs_sign_off_blocks_coder(loop_root: Path) -> None:
     coordinator_handoff(loop_root, "checker")
     _write_result(loop_root, "T001", "checker", "needs-sign-off")
     coordinator_accept(loop_root, "checker")
-    with pytest.raises(CoordinatorError, match="needs-sign-off"):
-        coordinator_handoff(loop_root, "coder")
+    handed = coordinator_handoff(loop_root, "coder")
+    assert handed.ok is True
 
 
 def test_missing_test_full_binary_blocks_without_crash(loop_root: Path) -> None:
@@ -1231,9 +1453,11 @@ def test_missing_gh_leaves_pr_url_empty(tmp_path: Path, monkeypatch: pytest.Monk
     assert _open_or_reuse_pull_request(tmp_path, state, "feature-x") == ""
 
 
-def test_needs_sign_off_blocks_commit_and_coder(loop_root: Path) -> None:
+def test_needs_sign_off_does_not_block_commit_or_coder(loop_root: Path) -> None:
     _install_ready(loop_root)
     coordinator_start(loop_root, "feature-x")
+    (loop_root / "src").mkdir()
+    (loop_root / "src" / "ok.py").write_text("x = 1\n", encoding="utf-8")
     coordinator_handoff(loop_root, "coder")
     _write_result(loop_root, "T001", "coder", "pass")
     coordinator_accept(loop_root, "coder")
@@ -1244,10 +1468,8 @@ def test_needs_sign_off_blocks_commit_and_coder(loop_root: Path) -> None:
     _write_result(loop_root, "T001", "reviewer", "needs-sign-off")
     accepted = coordinator_accept(loop_root, "reviewer")
     assert accepted.blocked_reason == "needs-sign-off"
-    with pytest.raises(CoordinatorError, match="needs-sign-off"):
-        coordinator_commit(loop_root)
-    with pytest.raises(CoordinatorError, match="needs-sign-off"):
-        coordinator_handoff(loop_root, "coder")
+    report = coordinator_commit(loop_root)
+    assert report.ok is True
 
 
 def test_check_requires_coder_pass(loop_root: Path) -> None:
@@ -1522,7 +1744,8 @@ def test_installed_text_calls_python_gates() -> None:
     assert "implementation-loop commit" in coordinator
     assert "Do not `git commit`" in command or "Do not `git commit`" in coordinator
     assert "bug hunt" in command.lower()
-    assert "then checker, then reviewer" in coordinator
+    assert "then checker" in coordinator
+    assert "Review and sign-off are not loop gates" in coordinator
 
 
 def test_utf16_result_still_shows_the_coder_pass(loop_root: Path) -> None:

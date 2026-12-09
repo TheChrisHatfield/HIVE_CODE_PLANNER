@@ -35,7 +35,10 @@ Endpoints (127.0.0.1 only). Query parameters for GET, JSON body for POST:
 - `POST /v1/playback/interrupt` `{"workspace"}` -> `VoiceTaskRunner.interrupt_playback()` result
   (session `interrupted`; task state unchanged, T031/R7).
 - `POST /v1/call/end` `{"workspace"}` -> `VoiceTaskRunner.end_call()` result (session `ended`; active
-  task keeps running; queued/held follow-ups discarded, T031/R5/R25).
+  task keeps running; queued/held follow-ups discarded, T031/R5/R25). Also drops any pending Moshi approval.
+- `POST /v1/moshi/tool-line` `{"workspace", "text", "context_snapshot_id"?}` -> the `MoshiToolBroker` row for one
+  Moshi `0x02` line (ML-T4): `executed` / `pending_approval` / `approved` / `denied` / `refused` / `reprompt`.
+  Routes to the approval reply when a Moshi approval is pending, else parses a `TOOL:` proposal.
 - `POST /v1/cancel`   `{"workspace", "task_id"}` -> `VoiceTaskRunner.cancel()` result (T036, Patch B).
   404 `unknown_task`; 409 `task_already_terminal` or `session_not_active`.
 - `POST /v1/queue`    `{"workspace", "task_id", "text"}` -> `VoiceTaskRunner.queue_follow_up()` result
@@ -71,20 +74,26 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlencode
 
 from hive_planner.config import RepoPaths
-from hive_planner.voice_bot import TERMINAL_TASK_STATES, VOICE_BOT_DIR, VoiceBotError, same_workspace
+from hive_planner.voice_bot import TERMINAL_TASK_STATES, VOICE_BOT_DIR, VoiceBotError, _utc_now, same_workspace
+from hive_planner.voice_intent import KIND_APPROVAL, KIND_NONE, KIND_REPROMPT, parse_user_intent
+from hive_planner.voice_moshi import drop_held_session
+from hive_planner.voice_moshi_lane import READ_ONLY_TOOLS, MoshiToolBroker
+from hive_planner.voice_moshi_server import SERVER
 from hive_planner.voice_task import DelegationError, VoiceTaskRunner
 
 TOKEN_FILE = "bridge-token"
 ENDPOINT_FILE = "bridge.json"
 HOST = "127.0.0.1"
 MAX_BODY_BYTES = 16 * 1024
+# D14: unauthenticated POSTs are answered first; at most this many bytes are read after the reply.
+UNAUTH_DRAIN_CAP_BYTES = 64 * 1024
+UNAUTH_DRAIN_SECONDS = 0.2
 TOKEN_BYTES = 32
 # file_content, selection.text, and diagnostics are each capped at snapshot_max_bytes (R21).
 EDITOR_SNAPSHOT_FIELDS = 3
@@ -151,6 +160,8 @@ TOOL_SCHEMAS: dict[str, dict[str, tuple[bool, str]]] = {
     },
     "playback_interrupt": {"workspace": (True, "workspace")},
     "call_end": {"workspace": (True, "workspace")},
+    # GPU-X1: Settings saved a new `gpu_index`; this bridge's own Moshi child must restart on the new card.
+    "moshi_server_stop": {"workspace": (True, "workspace")},
     "cancel": {"workspace": (True, "workspace"), "task_id": (True, "id")},
     "queue": {
         "workspace": (True, "workspace"),
@@ -165,6 +176,12 @@ TOOL_SCHEMAS: dict[str, dict[str, tuple[bool, str]]] = {
         "context_snapshot_id": (True, "id"),
     },
     "reconnect": {"workspace": (True, "workspace"), "task_id": (True, "id")},
+    # ML-T4: one Moshi `0x02` text line. The bridge owns the broker; Moshi text never reaches the runner directly.
+    "moshi_tool_line": {
+        "workspace": (True, "workspace"),
+        "text": (True, "text"),
+        "context_snapshot_id": (False, "id"),
+    },
 }
 
 
@@ -176,8 +193,21 @@ class ToolArgError(Exception):
         self.code = code
 
 
-def _utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+def _spoken_for_row(row: dict[str, Any]) -> str:
+    """Plain words for a broker row that carries no `spoken` of its own (R38 router reply)."""
+    status = str(row.get("status") or "")
+    if status == "executed":
+        return f"Ran {row.get('tool', 'the action')}."
+    if status == "refused":
+        return f"That action was refused ({row.get('reason', 'refused')}). Nothing ran."
+    if status == "approved":
+        execution = row.get("execution") if isinstance(row.get("execution"), dict) else {}
+        return f"Approved. Result: {execution.get('status', 'unknown')}."
+    if status == "timed_out":
+        return "Approval timed out. Nothing ran."
+    if status == "no_pending_approval":
+        return "Nothing is waiting for approval."
+    return "Done."
 
 
 def bridge_token_path(paths: RepoPaths) -> Path:
@@ -318,6 +348,92 @@ class VoiceBridge:
         # R22 live buffer: file path (relative to the workspace) -> (document_version, dirty).
         self._live: dict[str, tuple[int, bool]] = {}
         self._live_lock = threading.Lock()
+        # ML-T4: one Moshi tool broker per live call, owned here so it runs on the same runner.
+        self._moshi_broker: MoshiToolBroker | None = None
+        self._moshi_lock = threading.Lock()
+
+    def _broker_for(self, context_snapshot_id: str = "") -> MoshiToolBroker:
+        """The live call's broker, created on first use. A non-empty snapshot id rebinds it."""
+        with self._moshi_lock:
+            if self._moshi_broker is None:
+                self._moshi_broker = MoshiToolBroker(
+                    self.runner, workspace=str(self.paths.root), context_snapshot_id=context_snapshot_id,
+                )
+            broker = self._moshi_broker
+        if context_snapshot_id:
+            broker.set_snapshot(context_snapshot_id)
+        return broker
+
+    def moshi_tool_line(self, text: str, context_snapshot_id: str = "") -> dict[str, Any]:
+        """Route one Moshi `0x02` text line. It is a proposal only, never an approval (R36, M3a).
+
+        Plain text while an approval is pending is refused by the parser (`no_tool_line`); a `TOOL:`
+        line while one is pending is refused (`approval_already_pending`). Approve and deny come
+        only from the user's speech through `spoken_intent` (R38).
+
+        Kept self-contained (no `_broker_for` call): the panel tests bind this method to a stand-in object.
+        """
+        with self._moshi_lock:
+            if self._moshi_broker is None:
+                self._moshi_broker = MoshiToolBroker(
+                    self.runner, workspace=str(self.paths.root), context_snapshot_id=context_snapshot_id,
+                )
+            broker = self._moshi_broker
+        if context_snapshot_id:
+            broker.set_snapshot(context_snapshot_id)
+        return broker.offer(text)
+
+    def spoken_intent(self, transcript: str) -> dict[str, Any] | None:
+        """R38 router (M3): one final user transcript, before any task is created.
+
+        Returns None when the speech is not tool intent, so the runner submits it as a task as before.
+        Otherwise returns one reply row (approval result, tool proposal or result, or a re-prompt).
+        Moshi `0x02` text never reaches this path.
+        """
+        with self._moshi_lock:
+            broker = self._moshi_broker
+        pending = broker.pending if broker is not None else None
+        intent = parse_user_intent(transcript, pending_label=pending["label"] if pending else None)
+        if intent.kind == KIND_NONE:
+            return None
+        if intent.kind == KIND_REPROMPT:
+            spoken = (
+                f"Say approve or deny {pending['label']}." if pending
+                else "I did not catch a complete command. Say it again or type it."
+            )
+            return {"status": "reprompt", "intent": KIND_REPROMPT, "spoken": spoken, "reason": intent.reason}
+        broker = self._broker_for(self._latest_snapshot_id())
+        if intent.kind == KIND_APPROVAL:
+            row = broker.decide(str(intent.decision), label=pending["label"])
+        else:
+            row = broker.propose(
+                str(intent.tool), intent.args, requires_approval=str(intent.tool) not in READ_ONLY_TOOLS,
+            )
+        row.setdefault("spoken", _spoken_for_row(row))
+        return {**row, "intent": intent.kind}
+
+    def _latest_snapshot_id(self) -> str:
+        """Snapshot of the newest task, so a spoken read-only tool binds a real snapshot (R18)."""
+        tasks = list(self.runner.state.coding_tasks.values())
+        return tasks[-1].context_snapshot_id if tasks else ""
+
+    def end_moshi_calls(self) -> None:
+        """R25: a call ended, so any pending Moshi approval is dropped and nothing runs after it."""
+        with self._moshi_lock:
+            broker, self._moshi_broker = self._moshi_broker, None
+        if broker is not None:
+            broker.close()
+
+    def stop_moshi_server(self) -> dict[str, Any]:
+        """GPU-X1: stop the Moshi child this bridge started, and drop any handshake held for it.
+
+        The next spoken gate then starts a fresh child that reads the saved `gpu_index`. A child
+        owned by another process is not touched here; the launcher stops its own server.
+        """
+        drop_held_session()
+        was_running = SERVER.running
+        SERVER.stop()
+        return {"status": "stopped" if was_running else "not_running"}
 
     def record_live_buffer(self, file_path: str, document_version: int, dirty: bool) -> None:
         """Record the editor's current buffer state for one file (fed by the extension poll)."""
@@ -350,6 +466,12 @@ class VoiceBridge:
     def start(self) -> None:
         if self._server is not None:
             raise RuntimeError("bridge already started")
+        # D13: the live gate lives here so every entry point applies it. It runs before
+        # issue_token, which would otherwise replace the live bridge's token.
+        if bridge_is_live(self.paths):
+            raise BridgeAlreadyRunning(
+                "a voice bridge is already running for this repo (see .hive/voice-bot/bridge.json)"
+            )
         self._token = issue_token(self.paths)
         # Install the R22 live lookup at startup so submit and reply can enforce it.
         self.runner.set_live_buffer(self.live_buffer_for)
@@ -366,6 +488,7 @@ class VoiceBridge:
 
     def close(self) -> None:
         server, self._server = self._server, None
+        self.end_moshi_calls()
         if self.runner.live_buffer_lookup() == self.live_buffer_for:  # bound methods: compare with ==
             self.runner.set_live_buffer(None)
         if server is not None:
@@ -387,36 +510,66 @@ class BridgeUnavailable(VoiceBotError):
     """`bridge.json` names a listener that could not be reached during a delegated call."""
 
 
-def bridge_is_live(paths: RepoPaths) -> bool:
-    """True only when `bridge.json` names a listener that still accepts connections.
+_PROBE_REQUEST = b"GET /v1/approval HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+_SERVER_HEADER = b"server: hivevoicebridge/"
 
-    A missing, unreadable, or dead endpoint is stale and does not block a new start.
+
+def _probe_bridge(port: int) -> bool:
+    """Minimal HTTP probe on loopback: an unauthenticated GET must get 401 with our Server header.
+
+    A bare TCP accept proves nothing: any process may hold the port. The bridge refuses an
+    unauthenticated request before it touches the runner, so the probe has no side effects.
+    """
+    try:
+        with socket.create_connection((HOST, port), timeout=0.5) as sock:
+            sock.settimeout(0.5)
+            sock.sendall(_PROBE_REQUEST)
+            head = b""
+            while b"\r\n\r\n" not in head and len(head) < 4096:
+                chunk = sock.recv(1024)
+                if not chunk:
+                    break
+                head += chunk
+    except OSError:
+        return False
+    lines = head.split(b"\r\n")
+    status_parts = lines[0].split() if lines else []
+    if len(status_parts) < 2 or not status_parts[0].startswith(b"HTTP/1.") or status_parts[1] != b"401":
+        return False
+    return any(line.lower().startswith(_SERVER_HEADER) for line in lines[1:])
+
+
+def bridge_is_live(paths: RepoPaths) -> bool:
+    """True only when `bridge.json` names our loopback bridge and the bridge answers the probe.
+
+    A non-loopback host, a dead port, or a foreign listener is stale. When the endpoint file
+    exists but is not live, `bridge.json` and the token are removed so a stale token cannot
+    be presented to whatever process later holds that port. A missing endpoint is left alone,
+    because a bridge that is starting writes the token before the endpoint.
     """
     endpoint = bridge_endpoint_path(paths)
     if not endpoint.exists():
         return False
+    live = False
     try:
         data = json.loads(endpoint.read_text(encoding="utf-8"))
         host, port = str(data["host"]), int(data["port"])
+        live = host == HOST and _probe_bridge(port)
     except (OSError, ValueError, KeyError, TypeError):
-        return False
-    try:
-        with socket.create_connection((host, port), timeout=0.5):
-            return True
-    except OSError:
-        return False
+        live = False
+    if not live:
+        for path in (bridge_token_path(paths), endpoint):
+            path.unlink(missing_ok=True)
+    return live
 
 
 def start_bridge(runner: VoiceTaskRunner) -> VoiceBridge:
     """Start the bridge for `runner`, refusing when another live bridge owns this repo.
 
     The runner already holds the cross-process runner lock (see `voice_lock.py`), so no other
-    process can be writing state while this bridge serves requests.
+    process can be writing state while this bridge serves requests. The live gate itself is in
+    `VoiceBridge.start()`, so this function is a thin wrapper over the single entry point.
     """
-    if bridge_is_live(runner.paths):
-        raise BridgeAlreadyRunning(
-            "a voice bridge is already running for this repo (see .hive/voice-bot/bridge.json)"
-        )
     bridge = VoiceBridge(runner)
     bridge.start()
     return bridge
@@ -443,6 +596,8 @@ _POST_ROUTES = {
     "/v1/cancel": "cancel",
     "/v1/queue": "queue",
     "/v1/reconnect": "reconnect",
+    "/v1/moshi/tool-line": "moshi_tool_line",
+    "/v1/moshi/server/stop": "moshi_server_stop",
 }
 
 # Runner refusals that are state conflicts (409); unknown ids are 404; anything else is 400.
@@ -511,7 +666,14 @@ def _make_handler(bridge: VoiceBridge) -> type[BaseHTTPRequestHandler]:
             self._send(400, {"error": exc.code, "message": str(exc)})
 
         def _runner_refusal(self, exc: DelegationError) -> None:
-            status = 404 if exc.code == "unknown_task" else (409 if exc.code in _CONFLICT_CODES else 400)
+            if exc.code == "unknown_task":
+                status = 404
+            elif exc.code == "queue_full":
+                status = 429  # capacity, not a bad request; same mapping as _submit / _spoken
+            elif exc.code in _CONFLICT_CODES:
+                status = 409
+            else:
+                status = 400
             payload: dict[str, Any] = {"error": exc.code, "message": str(exc)}
             if exc.spoken:
                 payload["spoken"] = exc.spoken
@@ -584,18 +746,36 @@ def _make_handler(bridge: VoiceBridge) -> type[BaseHTTPRequestHandler]:
             if length > cap:
                 self.close_connection = True
 
+        def _reject_unauthenticated(self, status: int, payload: dict[str, Any]) -> None:
+            """Reply to an unauthenticated POST without trusting its body (D14).
+
+            The reply goes out first, so a declared multi-MB body never delays it. Then a short,
+            byte-capped drain lets a well-behaved client finish sending instead of seeing a reset.
+            """
+            self._send(status, payload)
+            self.close_connection = True
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                return
+            if length <= 0:
+                return
+            try:
+                self.connection.settimeout(UNAUTH_DRAIN_SECONDS)
+                self.rfile.read(min(length, UNAUTH_DRAIN_CAP_BYTES))
+            except OSError:
+                pass
+
         def do_POST(self) -> None:  # noqa: N802 - stdlib name
             route, _, _ = self.path.partition("?")
             if len(route) > 1:
                 route = route.rstrip("/")
             tool = _POST_ROUTES.get(route)
             if tool is None:
-                self._drain_body()
-                self._send(404, {"error": "not_found"})
+                self._reject_unauthenticated(404, {"error": "not_found"})
                 return
             if not self._authorized():
-                self._drain_body()
-                self._send(401, {"error": "unauthorized"})
+                self._reject_unauthenticated(401, {"error": "unauthorized"})
                 return
             data = self._read_json_body()
             if data is None:
@@ -619,7 +799,12 @@ def _make_handler(bridge: VoiceBridge) -> type[BaseHTTPRequestHandler]:
             elif tool == "playback_interrupt":
                 self._send(200, bridge.runner.interrupt_playback())
             elif tool == "call_end":
+                bridge.end_moshi_calls()
                 self._send(200, bridge.runner.end_call())
+            elif tool == "moshi_tool_line":
+                self._send(200, bridge.moshi_tool_line(args["text"], args.get("context_snapshot_id", "")))
+            elif tool == "moshi_server_stop":
+                self._send(200, bridge.stop_moshi_server())
             elif tool in ("cancel", "queue", "reconnect", "show_diff", "navigate"):
                 self._runner_control(tool, args)
             elif tool == "submit_spoken":
@@ -702,6 +887,7 @@ def _make_handler(bridge: VoiceBridge) -> type[BaseHTTPRequestHandler]:
                     file_path=args.get("file_path", ""),
                     editor_snapshot=args.get("editor_snapshot") or None,
                     moshi_live_call=bool(args.get("moshi_live_call", False)),
+                    intent_router=bridge.spoken_intent,
                 )
             except DelegationError as exc:
                 status = 429 if exc.code == "queue_full" else 400

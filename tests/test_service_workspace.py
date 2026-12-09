@@ -128,10 +128,10 @@ def test_update_linked_repo_compares_files_instead_of_forcing_a_full_copy(monkey
     monkeypatch.setattr(service, "run_deploy_agent_handoff", _fake)
     project = tmp_path / "app"
     hive = tmp_path / "hive"
-    result = service.run_update_linked_repo(project, hive_planner_root=hive, cl_runtime="cursor")
+    result = service.run_update_linked_repo(project, hive_planner_root=hive, cl_runtime="ide")
     assert result["ok"] is True
     assert captured["force"] is False
     assert captured["refresh_changed"] is True
     assert captured["project_root"] == project
     assert captured["hive_planner_root"] == hive
-    assert captured["cl_runtime"] == "cursor"
+    assert captured["cl_runtime"] == "ide"

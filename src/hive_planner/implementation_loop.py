@@ -4,6 +4,7 @@ Adapted from microsoft/agentic-loops (MIT, copyright Mr. Das, 2026).
 """
 
 from __future__ import annotations
+from hive_planner.pid_check import pid_alive as _pid_is_running
 
 import json
 import os
@@ -18,6 +19,9 @@ from pathlib import Path
 from typing import Any
 
 from hive_planner.chunker import _closes_fence, _open_fence
+from hive_planner.config import FEATURE_ID_RE
+from hive_planner.text_files import read_json_object as _read_json
+from hive_planner.text_files import read_text as _read_text
 
 PACK_1 = "1-pack"
 PACK_4 = "4-pack"
@@ -57,7 +61,11 @@ RETROSPECTIVE_HEADER = "# implementation-loop retrospective log — count only d
 ROUND_TRIP_CAP = 10
 DIRTY_AUTO_START_THRESHOLD = 0.8
 DIRTY_PREFLIGHT_TIMEOUT_SECONDS = 300
-COMMIT_ROLES = ("checker", "reviewer")
+# Dirty-scope preflight is a cascade of four loops (neurons). Each loop runs the
+# bounded check and fires the next loop only on pass. Nine seconds separate loops.
+DIRTY_PREFLIGHT_LOOP_COUNT = 4
+DIRTY_PREFLIGHT_PAUSE_SECONDS = 9
+COMMIT_ROLES = ("checker",)
 BLOCKER_REPAIR_CYCLE_LIMIT = 4
 BLOCKER_PAUSE_SECONDS = 9
 MAX_BLOCKER_PAUSE_SECONDS = 300
@@ -186,7 +194,7 @@ def _coerce_round_trips(value: Any) -> int:
 
 def _validate_feature_id(feature: str, action: str = "start") -> str:
     name = (feature or "").strip()
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", name):
+    if not FEATURE_ID_RE.fullmatch(name):
         raise CoordinatorError("invalid feature id", action=action, feature=name)
     return name
 
@@ -215,34 +223,6 @@ class ReadinessReport:
             "pr_url": self.pr_url,
             "state_status": self.state_status,
         }
-
-
-def _read_text(path: Path) -> str:
-    """Read a loop file saved as UTF-8 (with or without BOM) or UTF-16.
-
-    UTF-16 LE without a byte-order mark decodes as UTF-8 with a null between
-    every character, so a plan table read that way used to look empty.
-    """
-    raw = path.read_bytes()
-    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return raw.decode("utf-16")
-    text = raw.decode("utf-8-sig")
-    if "\x00" not in text:
-        return text
-    try:
-        return raw.decode("utf-16-le")
-    except UnicodeError:
-        return text
-
-
-def _read_json(path: Path) -> dict[str, Any] | None:
-    if not path.is_file():
-        return None
-    try:
-        data = json.loads(_read_text(path))
-    except Exception:
-        return None
-    return data if isinstance(data, dict) else None
 
 
 def _read_existing_json_object(path: Path, label: str) -> dict[str, Any] | None:
@@ -372,7 +352,7 @@ def _is_wiring_checklist_line(stripped: str) -> bool:
     body = _checkbox_body(stripped)
     if body is None:
         return False
-    return re.match(r"T\d+\b", body, re.IGNORECASE) is None
+    return not _leading_task_id(body)
 
 
 def _without_wiring_audit_section(text: str) -> str:
@@ -547,9 +527,11 @@ py -3.11 -m hive_planner implementation-loop accept --role <role>
 py -3.11 -m hive_planner implementation-loop commit
 ```
 
-If this is a {pack}, the coordinator {'performs implement, then Python check, then review, then commit' if pack == PACK_1 else 'delegates coder and reviewer as separate Cursor passes; Python runs check (build / test:quick / wiring audit)'}.
+If this is a {pack}, the coordinator {'performs implement, then Python check, then commit' if pack == PACK_1 else 'delegates the coder; Python runs check (build / test:quick / wiring audit); commit after a passing check'}. Review and sign-off are not loop gates.
 
 If a bug hunt is already in progress, finish or pause it before starting this loop.
+
+On checker fail or stall the stop hook pings this chat. Continue the current task. After a passing commit, if open tasks remain, the stop hook pings for the next task. Do not wait for the human to say continue.
 
 Do not merge, push to trunk, force-push, or deploy.
 """
@@ -584,11 +566,11 @@ def render_role_coordinator(pack: str) -> str:
         "",
         "Python checks `round_trips` on each `handoff`, including a re-handoff after a human answer. At 10, `handoff` exits 2 unless the human passed `--continue-after-cap`. The count resets to `0` on `commit`.",
         "",
-        f"A role `fail` with `question` set: ask the human, then re-hand the same role (one round trip). Checker or reviewer `fail` without a question returns to the {repair_role}, then checker, then reviewer. Repairable checker blockers are limited to four cycles and enforce a nine-second independent-pass pause. `needs-sign-off` pauses; do not start the {repair_role}.",
+        f"A role `fail` with `question` set: ask the human, then re-hand the same role (one round trip). Checker `fail` without a question returns to the {repair_role}, then checker. Repairable checker blockers are limited to four cycles and enforce a nine-second independent-pass pause. Review and sign-off are not loop gates; a passing check advances the task.",
         "",
         "## Git",
         "",
-        "Run `implementation-loop commit` only after `accept` for checker and reviewer is `pass`. Do not `git commit` yourself. Python commits product files, `tasks.md`, and any `plan.md` edit, leaves `.hive/` unstaged, and uses a message with the feature id and task id or a 6–10 word slug.",
+        "Run `implementation-loop commit` after the checker outcome is `pass`. Do not wait for reviewer or sign-off. Do not `git commit` yourself. Python commits product files, `tasks.md`, and any `plan.md` edit, leaves `.hive/` unstaged, and uses a message with the feature id and task id or a 6–10 word slug.",
         "",
         "Do not merge, push to trunk, force-push, or deploy.",
         "",
@@ -600,7 +582,7 @@ def render_role_coordinator(pack: str) -> str:
         "",
         "At the end of a slice run `test:full` from `commands.json`. On failure, set `status` to `blocked`, keep the commits, add no repair task, and ask the human.",
         "",
-        "Continue to the next task when the reviewer passed and no assumption is unresolved. Pause when the reviewer marked `needs-sign-off`, or when a task line still has `Assumption: unresolved`.",
+        "Continue to the next task when the checker passed and no assumption is unresolved. After `commit`, Python writes continue.json `next-task` when open tasks remain; the stop hook pings this chat. Do not wait for the human. Pause only when a task line still has `Assumption: unresolved`.",
         "",
         "## Retrospective",
         "",
@@ -615,14 +597,14 @@ def render_role_coordinator(pack: str) -> str:
             "",
             "## 1-pack duties",
             "",
-            "You implement and review yourself. You do not delegate to coder, checker, or reviewer files. Call `implementation-loop check` for the checker result, write the reviewer `result.md` entry, then run `implementation-loop commit`.",
+            "You implement yourself. You do not delegate to coder, checker, or reviewer files. Call `implementation-loop check` for the checker result, then run `implementation-loop commit`. Do not wait for reviewer or sign-off.",
         ])
     else:
         lines.extend([
             "",
             "## 4-pack duties",
             "",
-            "Delegate to `coder.md` and `reviewer.md` as separate Cursor passes. Do not implement or review yourself. After the coder, run `implementation-loop check` (Python checker infrastructure). Call `handoff`, then `accept`, then `commit`.",
+            "Delegate to `coder.md`. Do not implement yourself. After the coder, run `implementation-loop check` (Python checker infrastructure). Call `handoff`, then `accept --role checker`, then `commit`. Review is outside the loop.",
         ])
     return "\n".join(lines) + "\n"
 
@@ -946,6 +928,151 @@ def _loop_dir(root: Path) -> Path:
     return root / LOOP_DIR
 
 
+DIRTY_OVERRIDE_MODES = ("block", "allow")
+
+
+def _settings_path(root: Path) -> Path:
+    return _loop_dir(root) / "settings.json"
+
+
+def read_dirty_override(root: Path) -> str:
+    """Return the persistent dirty override: 'block' (default) or 'allow'.
+
+    Missing or unreadable settings fail closed to 'block'.
+    """
+    path = _settings_path(root)
+    if not path.exists():
+        return "block"
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "block"
+    mode = str(raw.get("dirty_override", "block")).strip().lower() if isinstance(raw, dict) else "block"
+    return mode if mode in DIRTY_OVERRIDE_MODES else "block"
+
+
+CONTINUE_REL = LOOP_DIR / "continue.json"
+CHECK_PID_REL = LOOP_DIR / "check.pid"
+CODESPEC_FOLLOWUP = (
+    "CodeSpec is still running. The checker failed or stalled. "
+    "Read .cursor/commands/implementation-loop.md and continue the current task. "
+    "Repair the blocker if repairable, then run implementation-loop check. "
+    "Do not ask whether to continue. Do not start a different feature."
+)
+
+CODESPEC_NEXT_TASK_FOLLOWUP = (
+    "CodeSpec is still running. Read .cursor/commands/implementation-loop.md and "
+    "implement current_task from .hive/implementation-loop/state.json. "
+    "Handoff, implement, check, accept checker, commit. Do not ask whether to continue. "
+    "Do not start a different feature."
+)
+
+
+def _continue_path(root: Path) -> Path:
+    return root / CONTINUE_REL
+
+
+def _check_pid_path(root: Path) -> Path:
+    return root / CHECK_PID_REL
+
+
+def write_codespec_continue(
+    root: Path,
+    *,
+    active: bool,
+    reason: str,
+    pause_seconds: int | None = None,
+) -> None:
+    """Runtime ping file for the stop hook. Not a product commit."""
+    path = _continue_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pause = BLOCKER_PAUSE_SECONDS if pause_seconds is None else int(pause_seconds)
+    payload = {
+        "active": bool(active),
+        "reason": str(reason),
+        "pause_seconds": pause,
+        "pid": os.getpid(),
+    }
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+
+def codespec_followup_message(root: Path) -> str:
+    """Stop-hook text: next-task after commit, else checker fail/stall."""
+    cont_path = _continue_path(root)
+    if cont_path.is_file():
+        try:
+            raw = json.loads(cont_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw = {}
+        if isinstance(raw, dict) and str(raw.get("reason") or "") == "next-task":
+            return CODESPEC_NEXT_TASK_FOLLOWUP
+    return CODESPEC_FOLLOWUP
+
+
+def _mark_check_started(root: Path) -> None:
+    path = _check_pid_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(str(os.getpid()), encoding="utf-8")
+
+
+def _mark_check_finished(root: Path) -> None:
+    path = _check_pid_path(root)
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return
+
+
+def codespec_should_followup(root: Path) -> bool:
+    """True when the stop hook should ping the agent (checker fail or stall)."""
+    try:
+        state = _load_state(root)
+    except Exception:
+        return False
+    if state.status != "running" or not state.feature:
+        return False
+    pid_path = _check_pid_path(root)
+    if pid_path.is_file():
+        try:
+            pid = int(pid_path.read_text(encoding="utf-8").strip() or "0")
+        except ValueError:
+            pid = 0
+        if _pid_is_running(pid) or pid == 0:
+            return True
+        return True
+    cont_path = _continue_path(root)
+    if not cont_path.is_file():
+        return False
+    try:
+        raw = json.loads(cont_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(raw, dict) or not raw.get("active"):
+        return False
+    blocker = _load_blocker(root, feature=state.feature, task=state.current_task)
+    if blocker:
+        try:
+            if int(blocker.get("attempt", 0)) >= int(blocker.get("max_attempts", BLOCKER_REPAIR_CYCLE_LIMIT)):
+                return False
+        except (TypeError, ValueError):
+            return False
+    return True
+
+
+def set_dirty_override(root: Path, mode: str) -> str:
+    """Persist the dirty override preference and return the stored mode."""
+    mode = (mode or "").strip().lower()
+    if mode not in DIRTY_OVERRIDE_MODES:
+        raise CoordinatorError(
+            "dirty_override must be block or allow",
+            action="settings",
+        )
+    path = _settings_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"dirty_override": mode}, indent=2) + "\n", encoding="utf-8")
+    return mode
+
+
 def _read_feature_tasks(root: Path, feature: str, action: str) -> str:
     path = root / f"docs/specs/{feature}/tasks.md"
     if not path.is_file():
@@ -1072,19 +1199,67 @@ def _feature_related_dirty(root: Path, feature: str, paths: list[str]) -> tuple[
 def _is_documentation_dirty(path: str) -> bool:
     """Return whether a dirty path is safe to auto-start around."""
     normalized = path.replace("\\", "/").casefold()
-    if normalized == "agents.md" or normalized == "start_here.md" or normalized.startswith(
-        (".cursor/", ".github/")
-    ):
+    if normalized == "start_here.md":
         return False
     suffix = Path(normalized).suffix
-    return suffix in {".md", ".mdx", ".rst", ".txt", ".adoc", ".log"}
+    return suffix in {".md", ".mdx", ".mdc", ".rst", ".txt", ".adoc", ".log"}
 
 
-def _is_hard_risk_dirty(path: str) -> bool:
-    """Return whether a dirty path must remain human-approved."""
+_REVIEWABLE_MANIFEST_NAMES = frozenset(
+    {
+        "pyproject.toml",
+        "package.json",
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "uv.lock",
+        "poetry.lock",
+        "pdm.lock",
+        "cargo.toml",
+        "cargo.lock",
+        "go.mod",
+        "go.sum",
+    }
+)
+
+
+def _is_reviewable_infrastructure_dirty(path: str) -> bool:
+    """Workspace tooling paths that may auto-start after a passing preflight."""
     normalized = path.replace("\\", "/").casefold()
-    if normalized == "agents.md":
+    if normalized.startswith((".cursor/", ".github/")):
         return True
+    name = Path(normalized).name
+    return name in _REVIEWABLE_MANIFEST_NAMES
+
+
+_SECRET_NAME_TOKENS = frozenset(
+    {
+        "env",
+        "secret",
+        "secrets",
+        "credential",
+        "credentials",
+        "token",
+        "tokens",
+        "private",
+        "auth",
+        "oauth",
+        "password",
+        "passwd",
+        "passphrase",
+        "apikey",
+    }
+)
+_SSH_KEY_PREFIXES = ("id_rsa", "id_ed25519", "id_ecdsa", "id_dsa")
+
+
+def _is_start_blocking_dirty(path: str) -> bool:
+    """Return whether unrelated dirt must block start without human `--allow-dirty`.
+
+    Root AGENTS.md is documentation-class (decision 2026-11-09), so it is not
+    start-blocking. Secrets and destructive config remain fail-closed.
+    """
+    normalized = path.replace("\\", "/").casefold()
     name_parts = set(normalized.split("/"))
     hard_names = {
         ".env",
@@ -1099,12 +1274,85 @@ def _is_hard_risk_dirty(path: str) -> bool:
     }
     if bool(name_parts & hard_names) or normalized.endswith((".pem", ".key", ".p12", ".pfx")):
         return True
+    basename = Path(normalized).name
+    basename_tokens = set(re.split(r"[-_.]+", basename))
+    if basename_tokens & _SECRET_NAME_TOKENS:
+        return True
+    if basename_tokens & {"apikey", "apikeys"}:
+        return True
+    if (
+        basename_tokens & {"api", "access", "private", "secret"}
+        and basename_tokens & {"key", "keys"}
+    ) or basename.startswith(_SSH_KEY_PREFIXES):
+        return True
     config_suffixes = (".cfg", ".conf", ".ini", ".json", ".tf", ".tfvars", ".toml", ".yml", ".yaml")
     destructive_names = {"deploy", "deployment", "prod", "production", "terraform"}
     stem_parts = set(re.split(r"[-_.]", Path(normalized).stem.casefold()))
     return Path(normalized).suffix in config_suffixes and bool(
         (name_parts | stem_parts) & destructive_names
     )
+
+
+def _preflight_loop_once(root: Path) -> tuple[bool, list[str], bool]:
+    """One neuron: a single bounded check of `build`, else `test:quick`.
+
+    Returns (passed, reasons, unresolved). `unresolved` is True when no check
+    command is configured, which is a config error and never retried.
+    """
+    build = _run_named_command(
+        root,
+        "build",
+        timeout_seconds=DIRTY_PREFLIGHT_TIMEOUT_SECONDS,
+    )
+    if build.returncode == 0:
+        return True, ["build preflight passed"], False
+    missing_build = build.returncode == 127 and (
+        "missing build" in (build.stderr or "") or "commands.json missing build" in (build.stderr or "")
+    )
+    if not missing_build:
+        reasons = ["build preflight failed"]
+        if (build.stderr or "").strip():
+            reasons.append((build.stderr or "").strip().splitlines()[-1][:240])
+        return False, reasons, False
+    quick = _run_named_command(
+        root,
+        "test:quick",
+        timeout_seconds=DIRTY_PREFLIGHT_TIMEOUT_SECONDS,
+    )
+    if quick.returncode == 0:
+        return True, ["test:quick preflight passed"], False
+    missing_quick = quick.returncode == 127 and (
+        "missing test:quick" in (quick.stderr or "") or "commands.json missing test:quick" in (quick.stderr or "")
+    )
+    reasons = ["test:quick preflight failed or was unavailable"]
+    if (quick.stderr or "").strip():
+        reasons.append((quick.stderr or "").strip().splitlines()[-1][:240])
+    return False, reasons, missing_quick
+
+
+def _dirty_scope_preflight(root: Path) -> tuple[bool, list[str]]:
+    """Cascade of four preflight loops for unrelated dirt.
+
+    Each loop is a neuron: it runs the bounded check (`build`, or `test:quick`
+    when no build command is configured) and fires the next loop only on pass.
+    Nine seconds pause between consecutive loops. Any failure stops the cascade
+    (fail-closed); an unresolved command stops it without pausing. A failure
+    stays low-confidence and needs explicit `--allow-dirty`.
+    """
+    reasons: list[str] = []
+    for index in range(1, DIRTY_PREFLIGHT_LOOP_COUNT + 1):
+        if index > 1:
+            time.sleep(DIRTY_PREFLIGHT_PAUSE_SECONDS)
+        passed, loop_reasons, unresolved = _preflight_loop_once(root)
+        label = f"loop {index}/{DIRTY_PREFLIGHT_LOOP_COUNT}"
+        if not passed:
+            reasons.append(f"{label} failed")
+            reasons.extend(loop_reasons)
+            if unresolved:
+                reasons.append("unresolved preflight command; no cascade retry")
+            return False, reasons
+        reasons.append(f"{label} " + loop_reasons[0])
+    return True, reasons
 
 
 def _assess_dirty_scope(
@@ -1123,8 +1371,17 @@ def _assess_dirty_scope(
             ["all dirty paths are feature-scoped or runtime"],
             confidence >= DIRTY_AUTO_START_THRESHOLD,
         )
-    risky = [path for path in unrelated if not _is_documentation_dirty(path)]
-    if not risky:
+    # Hard-risk check runs before the documentation shortcut so secret-named
+    # docs (for example `secrets.md`) cannot bypass the fail-closed gate.
+    start_blocking = [path for path in unrelated if _is_start_blocking_dirty(path)]
+    # Workspace infrastructure (.cursor/**, .github/**, manifests) is reviewable
+    # risk even when its extension looks like documentation (for example .md).
+    risky = [
+        path
+        for path in unrelated
+        if not _is_documentation_dirty(path) or _is_reviewable_infrastructure_dirty(path)
+    ]
+    if not risky and not start_blocking:
         confidence = 0.85
         return (
             related,
@@ -1134,35 +1391,39 @@ def _assess_dirty_scope(
             ["outside dirty paths are documentation-only", "commit isolation excludes baseline paths"],
             confidence >= DIRTY_AUTO_START_THRESHOLD,
         )
-    hard_risk = [path for path in risky if _is_hard_risk_dirty(path)]
-    if hard_risk:
+    if start_blocking:
         return (
             related,
             unrelated,
             0.25,
             "low",
             [
-                "hard-risk dirty paths require human approval",
-                f"hard-risk paths: {', '.join(hard_risk)}",
+                "start-blocking dirty paths require human approval",
+                "start-blocking paths: "
+                + ", ".join(sorted(start_blocking)[:8])
+                + (" …" if len(start_blocking) > 8 else ""),
             ],
             False,
         )
-    preflight = _run_named_command(
-        root,
-        "test:quick",
-        timeout_seconds=DIRTY_PREFLIGHT_TIMEOUT_SECONDS,
-    )
-    if preflight.returncode == 0:
+    preflight_ok, preflight_reasons = _dirty_scope_preflight(root)
+    reviewable = [path for path in risky if _is_reviewable_infrastructure_dirty(path)]
+    if preflight_ok:
+        reasons = [
+            "unrelated paths are baseline-isolated from this feature",
+            *preflight_reasons,
+            "commit isolation excludes baseline paths",
+        ]
+        if reviewable:
+            reasons.append(
+                "reviewable workspace infrastructure: " + ", ".join(sorted(reviewable)[:8])
+                + (" …" if len(reviewable) > 8 else "")
+            )
         return (
             related,
             unrelated,
             0.85,
             "medium",
-            [
-                "unrelated executable paths have no hard-risk markers",
-                "test:quick preflight passed",
-                "commit isolation excludes baseline paths",
-            ],
+            reasons,
             True,
         )
     confidence = 0.25
@@ -1172,11 +1433,37 @@ def _assess_dirty_scope(
         confidence,
         "low",
         [
-            "test:quick preflight failed or was unavailable",
+            *preflight_reasons,
             "human approval is required",
         ],
         confidence >= DIRTY_AUTO_START_THRESHOLD,
     )
+
+
+_LEADING_TASK_ID_RE = re.compile(r"^\**\s*((?:[A-Za-z][A-Za-z0-9]*-)?T\d+[a-z]?)\b\**", re.IGNORECASE)
+
+
+def _leading_task_id(text: str) -> str:
+    """Task id at the start of a task line or entry: T001, or bold PP-T12 / PP-T10a."""
+    match = _LEADING_TASK_ID_RE.match((text or "").strip())
+    return match.group(1) if match else ""
+
+
+def _checkbox_indent(line: str) -> int:
+    return len(line) - len(line.lstrip(" \t"))
+
+
+def _is_container_task_line(lines: list[str], index: int) -> bool:
+    """A parent open box whose indented open sub-boxes follow is a container, not a task."""
+    parent_indent = _checkbox_indent(lines[index])
+    for line in lines[index + 1 :]:
+        if not line.strip():
+            continue
+        if _checkbox_indent(line) <= parent_indent:
+            return False
+        if re.match(r"^[ \t]*- \[ \] ", line):
+            return True
+    return False
 
 
 def _parse_open_task_line(line: str, heading: str) -> tuple[str, str, str] | None:
@@ -1184,18 +1471,18 @@ def _parse_open_task_line(line: str, heading: str) -> tuple[str, str, str] | Non
     if not match:
         return None
     body = match.group(1).strip()
-    id_match = re.match(r"^(T\d+)\b", body, re.IGNORECASE)
-    task_id = id_match.group(1) if id_match else ""
+    task_id = _leading_task_id(body)
     return task_id, heading, body
 
 
 def _first_open_task(text: str) -> tuple[str, str, str]:
     heading = ""
-    for line in _without_wiring_audit_section(text).splitlines():
+    lines = _without_wiring_audit_section(text).splitlines()
+    for index, line in enumerate(lines):
         if line.startswith("## "):
             heading = line[3:].strip()
         parsed = _parse_open_task_line(line, heading)
-        if parsed:
+        if parsed and not _is_container_task_line(lines, index):
             return parsed
     return "", "", ""
 
@@ -1203,11 +1490,16 @@ def _first_open_task(text: str) -> tuple[str, str, str]:
 def _open_task_for_current(text: str, current: str, *, action: str) -> tuple[str, str, str]:
     heading = ""
     if current:
-        for line in _without_wiring_audit_section(text).splitlines():
+        lines = _without_wiring_audit_section(text).splitlines()
+        for index, line in enumerate(lines):
             if line.startswith("## "):
                 heading = line[3:].strip()
             parsed = _parse_open_task_line(line, heading)
-            if parsed and _task_token_matches(parsed[2], current, current):
+            if (
+                parsed
+                and _task_token_matches(parsed[2], current, current)
+                and not _is_container_task_line(lines, index)
+            ):
                 return parsed
         raise CoordinatorError(
             "current task is not an open checkbox",
@@ -1231,8 +1523,8 @@ def _task_token_matches(rest: str, task_id: str, body: str) -> bool:
         return True
     if not task_id:
         return False
-    token = rest.split()[0] if rest else ""
-    return token == task_id
+    token = _leading_task_id(rest) or (rest.split()[0] if rest else "")
+    return token == (_leading_task_id(task_id) or task_id)
 
 
 def _check_off_task(text: str, task_id: str, body: str) -> str:
@@ -1703,13 +1995,11 @@ CODESPEC_SEQUENCE = {
     PACK_1: (
         ("implement", "Coordinator implements"),
         ("check", "Check runs tests"),
-        ("review", "Review"),
         ("commit", "Commit"),
     ),
     PACK_4: (
         ("coder", "Coder"),
         ("check", "Check"),
-        ("reviewer", "Reviewer"),
         ("commit", "Coordinator commits"),
     ),
 }
@@ -1774,12 +2064,9 @@ def _codespec_cursor_one_pack(
     entries: list[dict[str, str]],
 ) -> tuple[str | None, str | None, set[str]]:
     checker_entry = _last_entry(entries, task, "checker")
-    reviewer_entry = _last_entry(entries, task, "reviewer")
     checker = checker_entry.get("outcome") if checker_entry else None
-    reviewer = reviewer_entry.get("outcome") if reviewer_entry else None
     checker_q = str(checker_entry.get("question") or "").strip() if checker_entry else ""
-    reviewer_q = str(reviewer_entry.get("question") or "").strip() if reviewer_entry else ""
-    started = status in {"running", "blocked"} or round_trips > 0 or checker is not None or reviewer is not None
+    started = status in {"running", "blocked"} or round_trips > 0 or checker is not None
     if not started:
         return None, None, set()
     done: set[str] = set()
@@ -1787,23 +2074,12 @@ def _codespec_cursor_one_pack(
     stopped: str | None = None
     if checker == "pass":
         done.update({"implement", "check"})
-        current = "review"
+        current = "commit"
+        stopped = None
     elif checker == "fail":
         done.add("implement")
         stopped = "check"
         current = None if checker_q else "implement"
-    if reviewer == "pass" and checker == "pass":
-        done.update({"implement", "check", "review"})
-        current = "commit"
-        stopped = None
-    elif reviewer == "fail" and checker == "pass":
-        done.update({"implement", "check"})
-        stopped = "review"
-        current = None if reviewer_q else "implement"
-    elif reviewer == "needs-sign-off" and checker == "pass":
-        done.update({"implement", "check"})
-        stopped = "review"
-        current = None
     if status == "blocked" and current == "commit":
         stopped = "commit"
         current = None
@@ -1817,38 +2093,21 @@ def _codespec_cursor_four_pack(
 ) -> tuple[str | None, str | None, set[str]]:
     coder_entry = _last_entry(entries, task, "coder")
     checker_entry = _last_entry(entries, task, "checker")
-    reviewer_entry = _last_entry(entries, task, "reviewer")
     coder = coder_entry.get("outcome") if coder_entry else None
     checker = checker_entry.get("outcome") if checker_entry else None
-    reviewer = reviewer_entry.get("outcome") if reviewer_entry else None
     checker_q = str(checker_entry.get("question") or "").strip() if checker_entry else ""
-    reviewer_q = str(reviewer_entry.get("question") or "").strip() if reviewer_entry else ""
-    started = status in {"running", "blocked"} or coder is not None or checker is not None or reviewer is not None
+    started = status in {"running", "blocked"} or coder is not None or checker is not None
     if not started:
         return None, None, set()
     back_checker = _force_coder_after_fail(entries, task, "checker")
-    back_reviewer = _force_coder_after_fail(entries, task, "reviewer")
-    coder_pass = coder == "pass" and not back_checker and not back_reviewer
-    checker_pass = _checker_pass_after_coder(entries, task) and not back_checker and not back_reviewer
-    reviewer_pass = (
-        reviewer == "pass"
-        and checker_pass
-        and _role_pass_after(entries, task, "reviewer", "checker")
-    )
+    coder_pass = coder == "pass" and not back_checker
+    checker_pass = _checker_pass_after_coder(entries, task) and not back_checker
     done: set[str] = set()
     current: str | None = "coder"
     stopped: str | None = None
-    if reviewer_pass:
-        done.update({"coder", "check", "reviewer"})
-        current = "commit"
-    elif checker_pass:
+    if checker_pass:
         done.update({"coder", "check"})
-        current = "reviewer"
-        if reviewer in {"fail", "needs-sign-off"}:
-            stopped = "reviewer"
-            current = None if reviewer == "needs-sign-off" or reviewer_q else "reviewer"
-            if reviewer == "fail" and not reviewer_q:
-                current = None
+        current = "commit"
     elif coder_pass:
         done.add("coder")
         current = "check"
@@ -1857,9 +2116,6 @@ def _codespec_cursor_four_pack(
             current = None
     elif back_checker:
         stopped = "check"
-        current = "coder"
-    elif back_reviewer:
-        stopped = "reviewer"
         current = "coder"
     elif coder == "fail":
         stopped = "coder"
@@ -2151,6 +2407,9 @@ def coordinator_start(
         root, feature
     )
     dirty = related + [path for path in unrelated if path not in related]
+    if not auto_start and not allow_dirty and read_dirty_override(root) == "allow":
+        # Persistent preference (settings.json) stands in for the per-run flag.
+        allow_dirty = True
     if not auto_start and not allow_dirty:
         raise CoordinatorError(
             "low-confidence dirty paths block start",
@@ -2255,26 +2514,6 @@ def coordinator_handoff(
         if pause_seconds > 0:
             time.sleep(pause_seconds)
     if pack == PACK_4:
-        last_reviewer = _last_outcome(entries, task, "reviewer")
-        last_checker = _last_outcome(entries, task, "checker")
-        if role == "coder" and (
-            last_reviewer == "needs-sign-off" or last_checker == "needs-sign-off"
-        ):
-            raise CoordinatorError(
-                "needs-sign-off pauses; do not start the coder",
-                action="handoff",
-                feature=state.feature,
-                task=task,
-                role=role,
-            )
-        if _force_coder_after_fail(entries, task, "reviewer") and role != "coder":
-            raise CoordinatorError(
-                "reviewer fail returns to coder",
-                action="handoff",
-                feature=state.feature,
-                task=task,
-                role=role,
-            )
         if _force_coder_after_fail(entries, task, "checker") and role != "coder":
             raise CoordinatorError(
                 "checker fail returns to coder",
@@ -2336,14 +2575,6 @@ def coordinator_check(root: Path) -> CoordinatorReport:
     entries = parse_result_entries(_read_result_text(root, "check"))
     task = state.current_task
     if pack == PACK_4:
-        if _force_coder_after_fail(entries, task, "reviewer"):
-            raise CoordinatorError(
-                "reviewer fail returns to coder",
-                action="check",
-                feature=state.feature,
-                task=task,
-                role="checker",
-            )
         if _force_coder_after_fail(entries, task, "checker"):
             raise CoordinatorError(
                 "checker fail returns to coder",
@@ -2360,46 +2591,43 @@ def coordinator_check(root: Path) -> CoordinatorReport:
                 task=task,
                 role="checker",
             )
-        if _last_outcome(entries, task, "reviewer") == "needs-sign-off" or _last_outcome(
-            entries, task, "checker"
-        ) == "needs-sign-off":
-            raise CoordinatorError(
-                "needs-sign-off pauses; do not start the checker",
-                action="check",
-                feature=state.feature,
-                task=task,
-                role="checker",
-            )
 
     steps: list[str] = []
     outcome = "pass"
     blocker: dict[str, Any] = {}
-    for key in ("build", "test:quick"):
-        proc = _run_named_command(root, key)
-        steps.append(_evidence_line(key, proc))
-        if proc.returncode != 0:
-            outcome = "fail"
-            raw_evidence = "\n".join((proc.stdout or "", proc.stderr or ""))
-            diagnosis = diagnose_checker_blocker(raw_evidence)
-            blocker = _save_blocker(root, state, diagnosis, raw_evidence)
-            steps.append(
-                "blocker="
-                + f"{blocker['class']} confidence={blocker['confidence']} "
-                + f"repairable={str(blocker['repairable']).lower()} "
-                + f"attempt={blocker['attempt']}/{blocker['max_attempts']}"
-            )
-            break
-    if outcome == "pass":
-        wiring = _checker_wiring_audit_step(root, state.feature)
-        if wiring is not None:
-            line, ok = wiring
-            steps.append(line)
-            if not ok:
+    _mark_check_started(root)
+    try:
+        for key in ("build", "test:quick"):
+            proc = _run_named_command(root, key)
+            steps.append(_evidence_line(key, proc))
+            if proc.returncode != 0:
                 outcome = "fail"
-                diagnosis = diagnose_checker_blocker(line)
-                blocker = _save_blocker(root, state, diagnosis, line)
-    if outcome == "pass":
-        _clear_blocker(root)
+                raw_evidence = "\n".join((proc.stdout or "", proc.stderr or ""))
+                diagnosis = diagnose_checker_blocker(raw_evidence)
+                blocker = _save_blocker(root, state, diagnosis, raw_evidence)
+                steps.append(
+                    "blocker="
+                    + f"{blocker['class']} confidence={blocker['confidence']} "
+                    + f"repairable={str(blocker['repairable']).lower()} "
+                    + f"attempt={blocker['attempt']}/{blocker['max_attempts']}"
+                )
+                break
+        if outcome == "pass":
+            wiring = _checker_wiring_audit_step(root, state.feature)
+            if wiring is not None:
+                line, ok = wiring
+                steps.append(line)
+                if not ok:
+                    outcome = "fail"
+                    diagnosis = diagnose_checker_blocker(line)
+                    blocker = _save_blocker(root, state, diagnosis, line)
+        if outcome == "pass":
+            _clear_blocker(root)
+            write_codespec_continue(root, active=False, reason="checker-pass")
+        else:
+            write_codespec_continue(root, active=True, reason="checker-fail")
+    finally:
+        _mark_check_finished(root)
 
     _append_result_entry(root, task, "checker", outcome, "; ".join(steps), action="check")
     failed = outcome == "fail"
@@ -2414,7 +2642,7 @@ def coordinator_check(root: Path) -> CoordinatorReport:
         next_role=(
             ("coordinator" if pack == PACK_1 else "coder")
             if failed
-            else "checker"
+            else "coordinator"
         ),
         blocker=blocker,
     )
@@ -2562,9 +2790,6 @@ def coordinator_commit(root: Path) -> CoordinatorReport:
         )
 
     entries = parse_result_entries(_read_result_text(root, "commit"))
-    reviewer_outcome = _last_outcome(entries, current, "reviewer")
-    if reviewer_outcome == "needs-sign-off" or state.slice_signoff == "needs-sign-off":
-        raise CoordinatorError("needs-sign-off blocks commit", action="commit", feature=feature, task=current)
     for role in COMMIT_ROLES:
         if _last_outcome(entries, current, role) != "pass":
             raise CoordinatorError(
@@ -2581,17 +2806,6 @@ def coordinator_commit(root: Path) -> CoordinatorReport:
                 feature=feature,
                 task=current,
             )
-        if not _role_pass_after(entries, current, "reviewer", "checker"):
-            raise CoordinatorError(
-                "commit requires reviewer pass after the last checker",
-                action="commit",
-                feature=feature,
-                task=current,
-            )
-
-    dirty = _dirty_paths(root)
-    if any(_is_repo_root_agents_md(p) for p in dirty):
-        raise CoordinatorError("AGENTS.md is dirty — commit blocked", action="commit", feature=feature, task=current)
 
     # Validate commands.json before checking off the task or committing: a parse
     # failure after the git commit would report a false failure and leave the
@@ -2690,6 +2904,7 @@ def coordinator_commit(root: Path) -> CoordinatorReport:
         state.current_task = ""
         completed = _append_retrospective(root, feature)
         blocked_reason = "complete"
+        write_codespec_continue(root, active=False, reason="complete", pause_seconds=0)
         if _retrospective_due(completed, state.last_retrospective_n):
             _ensure_proposal_stub(root)
             state.last_retrospective_n = completed
@@ -2700,6 +2915,7 @@ def coordinator_commit(root: Path) -> CoordinatorReport:
         state.current_task = next_id or next_body
         _reset_result(root, state.current_task)
         next_role = "coordinator" if state.pack == PACK_1 else "coder"
+        write_codespec_continue(root, active=True, reason="next-task", pause_seconds=0)
 
     _save_state(root, state)
     return CoordinatorReport(

@@ -1,0 +1,4 @@
+{
+  "src/UiValidator.cs": {"bug": true},
+  "src/ImplementationValidator.cs": {"bug": true}
+}

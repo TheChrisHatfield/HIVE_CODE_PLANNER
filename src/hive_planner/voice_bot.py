@@ -17,7 +17,7 @@ import uuid
 import zipfile
 from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Literal
 
 from hive_planner.config import RepoPaths, validate_feature_id
@@ -66,6 +66,7 @@ VOICE_CONTROLLER_TOOLS: frozenset[str] = frozenset(
         "get_context_snapshot",
         "show_diff",
         "navigate_to",
+        "call_mcp_tool",  # R39 (M4b): allow-listed MCP call, R6 approval per call
     }
 )
 
@@ -99,8 +100,35 @@ class VoiceBotError(Exception):
 
 # R36 / R37 (T051): the listen and converse layer. "moshi" is the default; "typed" keeps input typed.
 VOICE_LAYERS = ("moshi", "typed")
+SPEECH_CHILDREN = ("moshi_q8", "personaplex")
 MOSHI_DEFAULT_URL = "ws://127.0.0.1:8998/api/chat"
+
+
+def speech_child_inspect(cfg: Any | None) -> dict[str, str]:
+    """Inspector labels for the duplex speech child. Encoder and Qwen stay named separately."""
+    child = str(getattr(cfg, "speech_child", "moshi_q8") or "moshi_q8") if cfg is not None else "moshi_q8"
+    if child == "personaplex":
+        return {
+            "speech_child": "personaplex",
+            "speech_label": "PersonaPlex",
+            "speech_launcher": "scripts/personaplex_server.py",
+        }
+    return {
+        "speech_child": "moshi_q8",
+        "speech_label": "Moshi-RAG q8",
+        "speech_launcher": "scripts/moshi_q8_server.py",
+    }
+
+
 MOSHI_Q8_KEYS = ("moshi_q8_weights", "moshi_mimi_weights", "moshi_tokenizer", "moshi_model_config")
+PERSONAPLEX_KEYS = ("personaplex_weights", "personaplex_mimi", "personaplex_tokenizer")
+ENCODER_PATH_KEYS = ("encoder_config", "encoder_weights")
+# E (2026-11-15): names the optional `moshi_rag_env` config object may set on the q8 child.
+MOSHI_RAG_ENV_NAMES = (
+    "REFERENCE_ENCODER_URL", "LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL_NAME",
+    "PYTHONPATH", "NO_TORCH_COMPILE", "NO_CUDA_GRAPH", "HIVE_STT_WORKER", "HIVE_STT_INT8", "HIVE_STT_DEVICE",
+    "HIVE_STT_NO_GRAPH",  # STT worker only: turns CUDA graphs off for the worker, not the LM
+)
 
 _R24_FIELDS = (
     "latency_target_ms",
@@ -139,6 +167,9 @@ class VoiceBotConfig:
     stt_provider: str | None = None
     # Settings microphone device (name string). Null means the system default input.
     input_device: str | None = None
+    # GPU for the local Moshi server (index as `nvidia-smi` lists it). Null keeps the CUDA default
+    # (device 0). Set, the child gets CUDA_VISIBLE_DEVICES=<index>. Applies at the next server start.
+    gpu_index: int | None = None
     # T042 slice 4 / S1: absent or false keeps speech no-audio. True lets _say pick PipecatVoiceAdapter
     # when Pipecat is importable; its payload still says audio false until playback is pinned (T034).
     audio_enabled: bool = False
@@ -155,15 +186,94 @@ class VoiceBotConfig:
     moshi_mimi_weights: str | None = None
     moshi_tokenizer: str | None = None
     moshi_model_config: str | None = None
+    # PP-T8/T11: literal default stays moshi_q8 while PP13 gates fail closed (see voice_personaplex_cutover).
+    speech_child: str = "moshi_q8"
+    personaplex_src: str | None = None
+    personaplex_weights: str | None = None
+    personaplex_mimi: str | None = None
+    personaplex_tokenizer: str | None = None
+    personaplex_text_prompt: str = ""
+    personaplex_voice_prompt: str = ""
+    # E: env the q8 child needs (RAG endpoints, PYTHONPATH). Null keeps only the inherited environment.
+    moshi_rag_env: dict[str, str] | None = None
+    # D1 (2026-11-18): Hive starts the loopback reference encoder. GPU 1 only (`encoder_cuda_device` not 0).
+    encoder_autostart: bool = True
+    encoder_config: str | None = None
+    encoder_weights: str | None = None
+    encoder_cuda_device: int = 1
+    # R53a (2026-12-08): Hive starts the loopback RAG LLM when it does not answer, with the operator's
+    # LLAMA_SERVER_EXE and LLAMA_GGUF_PATH. False keeps the LLM operator-run (the R41 rule before that date).
+    llm_autostart: bool = True
+    # R39 (M4a): MCP servers and tools Hive may call. Empty map means no MCP calls.
+    # Each server must also exist in the project `.cursor/mcp.json` (see voice_mcp_gate).
+    mcp_allowlist: dict[str, list[str]] = field(default_factory=dict)
+    # R39 (M4b): seconds per MCP JSON-RPC request (initialize, tools/list, tools/call). Read by voice_mcp_client.
+    mcp_timeout_s: float = 30.0
+    # R40: read-only retrieval sources for Moshi-RAG and coding (voice_retrieval). Empty means none.
+    retrieval_sources: list[dict[str, Any]] = field(default_factory=list)
+    # A/B switch for the upstream Moshi-RAG reference LLM. False blocks reference generation and the
+    # greeting seed in the q8 child (`HIVE_RETRIEVAL_ENABLED=0`). Default true keeps current behavior.
+    retrieval_enabled: bool = True
 
     def __post_init__(self) -> None:
         for f in fields(self):
             value = getattr(self, f.name)
-            if f.name in MOSHI_Q8_KEYS:
+            if f.name == "mcp_timeout_s":
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or not (0 < value <= 600):
+                    raise VoiceBotError("voice_bot config 'mcp_timeout_s' must be a number of seconds from 0 to 600")
+                continue
+            if f.name == "retrieval_sources":
+                from hive_planner.voice_retrieval import RetrievalError, validate_sources
+
+                try:
+                    validate_sources(value)
+                except RetrievalError as exc:
+                    raise VoiceBotError(f"voice_bot config 'retrieval_sources': {exc}") from exc
+                continue
+            if f.name == "mcp_allowlist":
+                if not isinstance(value, dict):
+                    raise VoiceBotError("voice_bot config 'mcp_allowlist' must be an object of server to tool list")
+                for server, tools in value.items():
+                    if not isinstance(server, str) or not server.strip():
+                        raise VoiceBotError("voice_bot config 'mcp_allowlist' server names must be non-empty strings")
+                    if not isinstance(tools, list) or not tools or not all(
+                        isinstance(t, str) and t.strip() for t in tools
+                    ):
+                        raise VoiceBotError(
+                            f"voice_bot config 'mcp_allowlist.{server}' must be a non-empty list of tool names"
+                        )
+                continue
+            if f.name == "moshi_rag_env":
+                if value is None:
+                    continue
+                if not isinstance(value, dict):
+                    raise VoiceBotError("voice_bot config 'moshi_rag_env' must be null or an object")
+                unknown_env = sorted(set(value) - set(MOSHI_RAG_ENV_NAMES))
+                if unknown_env:
+                    raise VoiceBotError(f"voice_bot config 'moshi_rag_env' has unknown names: {', '.join(unknown_env)}")
+                for name, item in value.items():
+                    if not isinstance(item, str):
+                        raise VoiceBotError(f"voice_bot config 'moshi_rag_env.{name}' must be a string")
+                continue
+            if f.name in MOSHI_Q8_KEYS or f.name in ENCODER_PATH_KEYS or f.name in PERSONAPLEX_KEYS or f.name == "personaplex_src":
                 if value is not None and (not isinstance(value, str) or not value.strip()):
                     raise VoiceBotError(f"voice_bot config '{f.name}' must be null or a non-empty path string")
                 continue
-            if f.name in ("edits_enabled", "audio_enabled", "moshi_autostart"):
+            if f.name in ("personaplex_text_prompt", "personaplex_voice_prompt"):
+                if not isinstance(value, str):
+                    raise VoiceBotError(f"voice_bot config '{f.name}' must be a string")
+                continue
+            if f.name == "speech_child":
+                if value not in SPEECH_CHILDREN:
+                    raise VoiceBotError("voice_bot config 'speech_child' must be one of: moshi_q8, personaplex")
+                continue
+            if f.name == "encoder_cuda_device":
+                if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                    raise VoiceBotError("voice_bot config 'encoder_cuda_device' must be a GPU index of 1 or more")
+                continue
+            if f.name in (
+                "edits_enabled", "audio_enabled", "moshi_autostart", "encoder_autostart", "llm_autostart", "retrieval_enabled"
+            ):
                 if not isinstance(value, bool):
                     raise VoiceBotError(f"voice_bot config '{f.name}' must be a boolean")
                 continue
@@ -178,6 +288,10 @@ class VoiceBotConfig:
             if f.name == "input_device":
                 if value is not None and (not isinstance(value, str) or not value.strip()):
                     raise VoiceBotError("voice_bot config 'input_device' must be null or a non-empty string")
+                continue
+            if f.name == "gpu_index":
+                if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 0):
+                    raise VoiceBotError("voice_bot config 'gpu_index' must be null or a GPU index of 0 or more")
                 continue
             if f.name == "stt_provider":
                 if value is not None and value not in PINNED_STT_PROVIDERS:
@@ -195,6 +309,23 @@ class VoiceBotConfig:
             raise VoiceBotError(
                 "voice_bot config moshi_q8_weights, moshi_mimi_weights, moshi_tokenizer, "
                 "moshi_model_config must all be set together or all be null"
+            )
+        pp_set = [name for name in PERSONAPLEX_KEYS if getattr(self, name) is not None]
+        if pp_set and len(pp_set) != len(PERSONAPLEX_KEYS):
+            raise VoiceBotError(
+                "voice_bot config personaplex_weights, personaplex_mimi, "
+                "personaplex_tokenizer must all be set together or all be null"
+            )
+        if self.speech_child == "personaplex":
+            if len(pp_set) != len(PERSONAPLEX_KEYS) or not self.personaplex_src:
+                raise VoiceBotError(
+                    "voice_bot config speech_child=personaplex requires personaplex_src and "
+                    "personaplex_weights, personaplex_mimi, personaplex_tokenizer"
+                )
+        enc_set = [name for name in ENCODER_PATH_KEYS if getattr(self, name) is not None]
+        if enc_set and len(enc_set) != len(ENCODER_PATH_KEYS):
+            raise VoiceBotError(
+                "voice_bot config encoder_config and encoder_weights must all be set together or all be null"
             )
 
     @classmethod
@@ -553,6 +684,55 @@ def voice_bot_config_path(paths: RepoPaths) -> Path:
     return paths.root / VOICE_BOT_DIR / CONFIG_FILE
 
 
+def resolve_voice_bot_config_root(start: Path) -> Path:
+    """Use *start* when it has config.json; else walk parents for a Hive checkout copy.
+
+    Portable `default_hive_root()` is `dist/HivePlannerPortable`, which does not ship
+    operator `.hive/voice-bot/config.json`. The checkout one level or two up is the
+    file the mic must read (2026-11-17: Hive checkout, else R21 defaults).
+    """
+    cur = Path(start).resolve()
+    if voice_bot_config_path(RepoPaths(root=cur)).is_file():
+        return cur
+    for _ in range(6):
+        parent = cur.parent
+        if parent == cur:
+            break
+        if voice_bot_config_path(RepoPaths(root=parent)).is_file():
+            return parent
+        cur = parent
+    return Path(start).resolve()
+
+
+def voice_bot_config_search_root(start: Path | None) -> Path | None:
+    """Directory that actually has `.hive/voice-bot/config.json`.
+
+    Prefer *start* (and its parents, portable walk). If that tree has no file, use the
+    Hive checkout via `default_hive_root()` so Listen/MCP/status match PersonaPlex.
+    """
+    from hive_planner.runtime_paths import default_hive_root
+
+    if start is not None:
+        walked = resolve_voice_bot_config_root(Path(start))
+        if voice_bot_config_path(RepoPaths(root=walked)).is_file():
+            return walked
+    hive = default_hive_root()
+    if hive.is_dir():
+        walked = resolve_voice_bot_config_root(hive)
+        if voice_bot_config_path(RepoPaths(root=walked)).is_file():
+            return walked
+    return None
+
+
+def load_voice_bot_config_for_speech(paths: RepoPaths | None = None) -> VoiceBotConfig:
+    """Same file Listen uses: project voice config, else Hive checkout, else R21 defaults."""
+    start = paths.root if paths is not None else None
+    root = voice_bot_config_search_root(start)
+    if root is None:
+        return DEFAULT_VOICE_BOT_CONFIG
+    return load_voice_bot_config(RepoPaths(root=root))
+
+
 def load_voice_bot_config(paths: RepoPaths) -> VoiceBotConfig:
     """Load `.hive/voice-bot/config.json` overrides; missing file means R21 defaults."""
     path = voice_bot_config_path(paths)
@@ -575,6 +755,17 @@ def save_voice_bot_config(paths: RepoPaths, config: VoiceBotConfig) -> Path:
     return path
 
 
+def _file_path_is_not_relative(file_path: str) -> bool:
+    """D9: True for NUL bytes, UNC, root-anchored, drive-letter, or drive-relative paths."""
+    if "\x00" in file_path:
+        return True
+    norm = file_path.replace("\\", "/")
+    if norm.startswith("/"):
+        return True
+    win = PureWindowsPath(file_path)
+    return bool(win.drive or win.root or PurePosixPath(norm).is_absolute())
+
+
 def validate_context_snapshot(
     snapshot: ContextSnapshot,
     config: VoiceBotConfig | None = None,
@@ -588,6 +779,9 @@ def validate_context_snapshot(
         raise VoiceBotError("instruction exceeds configured limit")
     # Refuse only a real ".." path segment. A substring check also rejected legal names like "a..b.py".
     if ".." in snapshot.file_path.replace("\\", "/").split("/"):
+        raise VoiceBotError("file_path must stay inside the workspace")
+    # D9: the contract is a workspace-relative path. NUL, UNC, root-anchored, and drive paths escape it.
+    if _file_path_is_not_relative(snapshot.file_path):
         raise VoiceBotError("file_path must stay inside the workspace")
     if len(snapshot.selection_text.encode("utf-8")) > cfg.snapshot_max_bytes:
         raise VoiceBotError("selection_text exceeds configured limit")
@@ -748,7 +942,7 @@ _VSIX_EXTRA_MIME = {
     "vsixmanifest": "text/xml",
 }
 
-_VOICE_INSTALL_PS1 = """# Installs the HIVE Voice_Bot editor adapter (the VSIX next to this script) into VS Code or Cursor.
+_VOICE_INSTALL_PS1 = """# Installs the HIVE Voice_Bot editor adapter (the VSIX next to this script) into VS Code or another IDE.
 [CmdletBinding()]
 param(
     [string]$Cli = ""
@@ -775,7 +969,7 @@ foreach ($name in $candidates) {
     break
 }
 if (-not $used) {
-    Write-Error "Neither 'code' nor 'cursor' is on PATH. Open VS Code or Cursor, run 'Shell Command: Install code command in PATH', then re-run this script (or pass -Cli <path>)."
+    Write-Error "Neither 'code' nor 'cursor' is on PATH. Open VS Code or your IDE, run 'Shell Command: Install code command in PATH', then re-run this script (or pass -Cli <path>)."
     exit 1
 }
 Write-Host "Installed __EXTENSION_ID__ via $used."
@@ -914,7 +1108,7 @@ def _voice_pack_install_md(
         "",
         "**Order matters.** The `pip install -e` line installs Hive plus the whole `[voice]` extra, which includes STT pins. "
         "`ensure-runtime --install` then adds only what is still missing: `moshi` and `pipecat-ai` (the speech path). "
-        "`--install-agent` adds the Cursor `agent` CLI.",
+        "`--install-agent` adds the `agent` CLI.",
         "",
         "**STT is optional.** `[voice]` pins `faster-whisper==1.2.1` and `ctranslate2==4.9.0`, but `ensure-runtime` "
         "does not install them. STT runs only when `stt_provider` is set in config (default off). "
@@ -951,7 +1145,7 @@ def _voice_pack_install_md(
             "",
             f"Pack folder: `{rel_pack}`",
             "",
-            "Cursor `agent` is not a PyPI wheel; use `ensure-runtime --install --install-agent` on first setup.",
+            "The `agent` CLI is not a PyPI wheel; use `ensure-runtime --install --install-agent` on first setup.",
             "Editor adapter: step 1 above (`install-voice-bot.ps1` installs the VSIX in this folder).",
         ]
     )
@@ -1135,8 +1329,9 @@ def _clear_snapshot_payload(snapshot: ContextSnapshot) -> None:
 
 
 def _is_hive_internal(file_path: str) -> bool:
+    """D10: any `.hive` segment counts, not only the first. Payloads from there are never sent."""
     parts = [p for p in str(file_path).replace("\\", "/").split("/") if p and p != "."]
-    return bool(parts) and parts[0].casefold() == ".hive"
+    return any(p.casefold() == ".hive" for p in parts)
 
 
 def apply_snapshot_exclusions(snapshot: ContextSnapshot, *, content: str | None = None) -> ContextSnapshot:
@@ -1217,8 +1412,11 @@ class VoiceAdapter:
     def transcribe(self, audio: bytes) -> str:
         raise VoiceBotError("stt_unavailable")
 
-    def speak(self, text: str) -> dict[str, Any]:
-        """Play or record a spoken update. Typed path must not emit audio (R32)."""
+    def speak(self, text: str, *, evidence: bool = False) -> dict[str, Any]:
+        """Play or record a spoken update. Typed path must not emit audio (R32).
+
+        `evidence=True` marks text built from R8/R14 evidence. Only that text may be synthesized.
+        """
         raise VoiceBotError("tts_unavailable")
 
 
@@ -1228,7 +1426,7 @@ class TypedInstructionAdapter(VoiceAdapter):
     def transcribe(self, audio: bytes) -> str:
         raise VoiceBotError("stt_unavailable")
 
-    def speak(self, text: str) -> dict[str, Any]:
+    def speak(self, text: str, *, evidence: bool = False) -> dict[str, Any]:
         return {"played": False, "audio": False, "text": str(text or ""), "path": "typed"}
 
 
@@ -1238,7 +1436,7 @@ class SecondStubAdapter(VoiceAdapter):
     def transcribe(self, audio: bytes) -> str:
         raise VoiceBotError("stt_unavailable")
 
-    def speak(self, text: str) -> dict[str, Any]:
+    def speak(self, text: str, *, evidence: bool = False) -> dict[str, Any]:
         return {"played": False, "audio": False, "text": str(text or ""), "path": "stub2"}
 
 
@@ -1248,11 +1446,13 @@ class PipecatVoiceAdapter(VoiceAdapter):
     name = "pipecat"
     cancel_on_interruption = False
 
-    def speak(self, text: str) -> dict[str, Any]:
+    def speak(self, text: str, *, evidence: bool = False) -> dict[str, Any]:
         """Synthesize with the Pipecat TTS service and play it (R32). Raises VoiceBotError on failure.
 
-        Empty text plays nothing. A failed synth or playback raises so the caller falls back to the
-        typed path; it never reports `played: true` without audio having started.
+        Empty text plays nothing. Text without `evidence=True` (canned status lines, prompts) is
+        recorded as no-audio and never reaches the synthesizer (R14, R32). A failed synth or playback
+        raises so the caller falls back to the typed path; it never reports `played: true` without
+        audio having started.
         """
         if not _module_installed("pipecat"):
             raise VoiceBotError("pipecat_unavailable")
@@ -1265,6 +1465,8 @@ class PipecatVoiceAdapter(VoiceAdapter):
         }
         if not clean.strip():
             return {**base, "played": False, "audio": False}
+        if not evidence:
+            return {**base, "played": False, "audio": False, "reason": "not_evidence"}
         from hive_planner.voice_tts import speak_via_pipecat  # lazy: keeps voice_bot import-light
 
         return {**base, **speak_via_pipecat(clean), "audio": True}
@@ -1292,8 +1494,9 @@ def speech_adapter(config: VoiceBotConfig | None = None) -> VoiceAdapter:
     cfg = config or DEFAULT_VOICE_BOT_CONFIG
     if cfg.voice_layer == "moshi":
         from hive_planner.voice_moshi import MoshiVoiceAdapter  # lazy: keeps voice_bot import-light
+        from hive_planner.voice_moshi_server import moshi_session_url
 
-        return MoshiVoiceAdapter(speech_out=speech_out_adapter(cfg), url=cfg.moshi_url)
+        return MoshiVoiceAdapter(speech_out=speech_out_adapter(cfg), url=moshi_session_url(cfg.moshi_url, cfg))
     return speech_out_adapter(cfg)
 
 
@@ -1507,6 +1710,28 @@ def init_voice_session(paths: RepoPaths, feature: str, *, provider_voice: str = 
     return state
 
 
+def _read_bounded_for_snapshot(path: Path, cap_bytes: int) -> tuple[bytes, bool, bool]:
+    """Stream a file in chunks (D6). Returns (first cap_bytes, has_nul anywhere, larger_than_cap).
+
+    Memory stays at one chunk plus the capped prefix, so a huge file never loads whole.
+    The NUL scan still covers the entire file, so binary files stay excluded.
+    """
+    prefix = bytearray()
+    total = 0
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(64 * 1024)
+            if not chunk:
+                break
+            if b"\x00" in chunk:
+                return b"", True, False
+            total += len(chunk)
+            room = cap_bytes - len(prefix)
+            if room > 0:
+                prefix.extend(chunk[:room])
+    return bytes(prefix), False, total > cap_bytes
+
+
 def create_context_snapshot(
     paths: RepoPaths,
     state: VoiceBotState,
@@ -1532,21 +1757,24 @@ def create_context_snapshot(
         else:
             if not rel.parts or rel.parts[0].casefold() == ".hive":
                 candidate = None
-        if candidate is not None and candidate.is_file():
+        if candidate is not None and candidate.is_file() and secret_filename(candidate.name):
+            # D7: a symlink can hide a secret target behind an innocent requested name.
+            # The requested basename passed the check, so judge the resolved target's name too.
+            snapshot.excluded = snapshot.excluded or "secret"
+            snapshot.file_content = ""
+        elif candidate is not None and candidate.is_file():
             try:
-                raw_file = candidate.read_bytes()
+                prefix, has_nul, over_cap = _read_bounded_for_snapshot(candidate, cfg.snapshot_max_bytes)
             except OSError:
-                raw_file = b""
-            if b"\x00" in raw_file:
+                prefix, has_nul, over_cap = b"", False, False
+            if has_nul:
                 snapshot.file_content = ""
                 snapshot.excluded = snapshot.excluded or "binary"
+            elif over_cap:
+                snapshot.file_content = prefix.decode("utf-8", errors="ignore")
+                snapshot.truncated = True
             else:
-                text = raw_file.decode("utf-8", errors="replace")
-                if len(raw_file) > cfg.snapshot_max_bytes:
-                    snapshot.file_content = raw_file[: cfg.snapshot_max_bytes].decode("utf-8", errors="ignore")
-                    snapshot.truncated = True
-                else:
-                    snapshot.file_content = text
+                snapshot.file_content = prefix.decode("utf-8", errors="replace")
     apply_snapshot_exclusions(snapshot)
     for field_name in ("selection_text", "file_content"):
         value = getattr(snapshot, field_name)
@@ -1630,7 +1858,7 @@ def acp_probe(
     validate_feature_id(feature)
     path = agent_path or resolve_cursor_agent_cli().get("path")
     if not path:
-        raise VoiceBotError("Cursor Agent CLI not found; install `agent` or pass agent_path")
+        raise VoiceBotError("Agent CLI not found; install `agent` or pass agent_path")
     client = open_agent_acp(path, cwd=str(paths.root))
     pid = client.pid
     try:
@@ -1770,7 +1998,7 @@ def live_prompt(
         return payload
     if not path:
         payload["reason"] = "missing_cli"
-        maybe_record("blocked", "Cursor Agent CLI not found")
+        maybe_record("blocked", "Agent CLI not found")
         return payload
     if not login["logged_in"]:
         payload["reason"] = "not_logged_in"
@@ -1943,6 +2171,9 @@ def _read_workspace_text(root: Path, params: Any, cap_bytes: int) -> dict[str, s
         raise VoiceBotError("fs_read_outside_workspace") from None
     if not rel.parts or rel.parts[0].casefold() == ".hive":
         raise VoiceBotError("fs_read_protected")
+    # D8: check the resolved name, not the requested one, so a symlink to `.env` is refused too.
+    if secret_filename(resolved.name):
+        raise VoiceBotError("fs_read_protected")
     if not resolved.is_file():
         raise VoiceBotError("fs_read_missing")
     # Read at most cap_bytes (R21). read_bytes() loaded the whole file first, so a large file
@@ -2000,7 +2231,7 @@ def live_permission(
         return payload
     if not path:
         payload["reason"] = "missing_cli"
-        maybe_record("blocked", "Cursor Agent CLI not found")
+        maybe_record("blocked", "Agent CLI not found")
         return payload
     if not login["logged_in"]:
         payload["reason"] = "not_logged_in"
