@@ -700,7 +700,7 @@ def _transition_if(root: Path, slot: str, page_id: str, allowed: frozenset, stat
             return None
         if expect_repage is not None and current["repage_count"] != expect_repage:
             return None
-        with _slot_lock(root, WAKE_LOCK) if status == "pending" else nullcontext():
+        with _slot_lock(root, WAKE_LOCK) if status in _WAKE_STATES else nullcontext():
             if guard is not None and not guard():
                 return None
             fields = {k: current.get(k) for k in PAGE_FIELDS}
@@ -722,8 +722,13 @@ def _lookup(root: Path, page_id: str) -> tuple[str, dict]:
 
 
 def _wakes(config: dict, slot: str) -> bool:
-    """True when a page to this slot is a wake: the slot has a wake command and is not the operator (D18)."""
-    return slot != OPERATOR_SLOT and config["slots"].get(slot, {}).get("wake") is not None
+    """True when a page to this slot is a wake: the slot has a wake command or a `session` binding (the W4
+    listener wakes that chat; TL66), and is not the operator (D18)."""
+    body = config["slots"].get(slot, {})
+    return slot != OPERATOR_SLOT and (body.get("wake") is not None or bool(body.get("session")))
+
+
+_WAKE_STATES = frozenset({"pending", "overdue"})  # records that wake: a new page and a re-page (TL66)
 
 
 def _wake_allowed(root: Path, slot: str, timing: dict, now: dt.datetime, wakes: bool = True) -> bool:
@@ -733,12 +738,12 @@ def _wake_allowed(root: Path, slot: str, timing: dict, now: dt.datetime, wakes: 
         return True
     records, _ = read_slot(slot_mailbox(root, slot))
     window_start = now - dt.timedelta(seconds=RATE_WINDOW_S)
-    recent = sum(1 for r in records if r["status"] == "pending" and _parse(r["ts_utc"]) >= window_start)
+    recent = sum(1 for r in records if r["status"] in _WAKE_STATES and _parse(r["ts_utc"]) >= window_start)
     if recent >= timing["wake_rate"]:
         return False
     today = now.date()
     daily = sum(1 for _, r in _all_records(root)
-                if r["status"] == "pending" and _parse(r["ts_utc"]).date() == today)
+                if r["status"] in _WAKE_STATES and _parse(r["ts_utc"]).date() == today)
     return daily < timing["daily_wake_budget"]
 
 
@@ -1155,7 +1160,7 @@ def watch(root: Path, name: str, timeout: float, emit=None) -> int:
     return announced
 
 
-def _serve_slot(root: Path, slot: str, timing: dict, now: dt.datetime, report: dict) -> None:
+def _serve_slot(root: Path, slot: str, timing: dict, now: dt.datetime, report: dict, wakes: bool = False) -> None:
     """Re-page or escalate one slot's overdue pages. Each write re-checks state under the lock (T21j)."""
     records, _ = read_slot(slot_mailbox(root, slot))
     for rec in latest_states(records).values():
@@ -1181,8 +1186,10 @@ def _serve_slot(root: Path, slot: str, timing: dict, now: dt.datetime, report: d
             report["escalated"] += 1
             _log(root, "escalation", id=rec["id"], slot=slot)
         else:
+            # TL66, R49: a re-page is a wake, so it takes the same rate check; over the limit it waits a cycle
             repaged = _transition_if(root, slot, rec["id"], frozenset({"pending", "overdue", "delivered"}),
-                                     "overdue", expect_repage=expect, repage_count=expect + 1)
+                                     "overdue", expect_repage=expect, repage_count=expect + 1,
+                                     guard=lambda: _wake_allowed(root, slot, timing, now, wakes))
             if repaged is None:
                 continue
             _notify(root, slot, repaged["seq"])  # a re-page wakes the agent again (R37)
@@ -1223,7 +1230,7 @@ def serve_once(root: Path, now: dt.datetime | None = None) -> dict:
         _log(root, "daemon_error", stage="promote", error=str(exc))
     for slot in sorted(known - set(RESERVED)):
         try:  # one bad mailbox is logged and skipped; the daemon keeps serving the others
-            _serve_slot(root, slot, timing, now, report)
+            _serve_slot(root, slot, timing, now, report, _wakes(config, slot))
         except PagerError as exc:
             _log(root, "daemon_error", stage="slot", slot=slot, error=str(exc))
     for slot, batch in sorted(report.pop("_escalations", {}).items()):

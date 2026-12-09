@@ -1044,6 +1044,32 @@ def test_mcp_wait_default_timeout_is_the_config_wait_timeout(tmp_path, monkeypat
     assert seen[-1] == float(pager.DEFAULTS["wait_timeout_s"]) == 60.0
 
 
+def _session_slot_root(tmp_path: Path, wake_rate: int) -> Path:
+    (tmp_path / pager.CONFIG_NAME).write_text(
+        f'[timing]\nwake_rate = {wake_rate}\n[slots.w5]\nsession = "s1"\n[slots.b9]\n', encoding="utf-8")
+    return tmp_path
+
+
+def test_session_bound_slot_is_wake_limited(tmp_path):
+    """TL66, R49, D18: the W4 listener wakes a session-bound slot, so its pages take the rate limit."""
+    root = _session_slot_root(tmp_path, wake_rate=2)
+    statuses = [pager.page(root, "w5", "b9", f"p{i}")["status"] for i in range(3)]
+    assert statuses == ["pending", "pending", "queued"]
+    assert pager.page(root, "b9", "w5", "unbound slot")["status"] == "pending"
+
+
+def test_repage_over_the_wake_limit_is_deferred(tmp_path):
+    """TL66, R49: a re-page is a wake; over the rate limit it waits, then fires when the window reopens."""
+    root = _session_slot_root(tmp_path, wake_rate=1)
+    rec = pager.page(root, "w5", "b9", "hello", ack_within=1)
+    soon = pager._parse(rec["ts_utc"]) + dt.timedelta(seconds=5)
+    assert pager.serve_once(root, now=soon)["repaged"] == 0
+    latest = pager.latest_states(pager.read_slot(pager.slot_mailbox(root, "w5"))[0])[rec["id"]]
+    assert latest["repage_count"] == 0
+    later = soon + dt.timedelta(seconds=pager.RATE_WINDOW_S + 1)
+    assert pager.serve_once(root, now=later)["repaged"] == 1
+
+
 def test_status_says_why_a_slot_cannot_be_reached(tmp_path):
     root = _root(tmp_path)
     pager.page(root, "w5", "b9", "waiting for a reader")
