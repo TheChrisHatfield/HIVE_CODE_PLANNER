@@ -6,6 +6,7 @@ import io
 import json
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -127,6 +128,44 @@ def test_listener_then_watch_wakes_once(tmp_path):
     pager.watch(root, "w5", 0, emit=lines.append)
     assert lines == []
     assert [e["path"] for e in _events(root, "wake")] == ["W4"]
+
+
+def _watch_beat(root: Path, age_s: float) -> None:
+    import datetime as dt
+
+    pager.ensure_store(root)
+    when = pager._now() - dt.timedelta(seconds=age_s)
+    pager._write_small(pager._state_file(root, "w5", "heartbeat"), pager._iso(when))
+
+
+def test_killed_watch_beat_does_not_leave_the_chat_uncovered(tmp_path):
+    """R98, D45: a watch killed by the Monitor timeout leaves a fresh-looking beat and prints nothing more.
+    The listener must keep listening and wake the chat for the next page."""
+    root = _root(tmp_path)
+    _watch_beat(root, age_s=1)  # fresh, but no watch is running
+    rec = pager.page(root, "w5", "b9", "after the watch died")
+    out = io.StringIO()
+    assert listen(root, "w5", "s1", seconds=2, out=out, poll=0.05) == 2
+    assert rec["id"] in out.getvalue()
+    assert [(e["path"], e["id"]) for e in _events(root, "wake")] == [("W4", rec["id"])]
+    assert [e["reason"] for e in _events(root, "listen_note")] == ["reader_live"]
+
+
+def test_live_reader_is_noted_once_and_does_not_end_the_listener(tmp_path):
+    root = _root(tmp_path)
+    _watch_beat(root, age_s=1)
+    start = time.monotonic()
+    assert listen(root, "w5", "s1", seconds=0.4, out=io.StringIO(), poll=0.05) == 0
+    assert time.monotonic() - start >= 0.35  # ran to its deadline, did not exit early
+    assert len(_events(root, "listen_note")) == 1
+    assert not _events(root, "listen_end")
+
+
+def test_stale_watch_beat_is_not_noted(tmp_path):
+    root = _root(tmp_path)
+    _watch_beat(root, age_s=pager.HEARTBEAT_STALE_S + 30)
+    assert listen(root, "w5", "s1", seconds=0.2, out=io.StringIO(), poll=0.05) == 0
+    assert not _events(root, "listen_note")
 
 
 def test_daemon_prunes_claims_of_closed_pages_only(tmp_path):

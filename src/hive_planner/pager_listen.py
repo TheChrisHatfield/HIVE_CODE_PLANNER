@@ -45,6 +45,14 @@ def listener_live(root: Path, slot: str) -> bool:
     return time.time() - float(prior.get("at", 0) or 0) < BEAT_STALE_S
 
 
+def reader_live(root: Path, slot: str) -> bool:
+    """True while a `watch` for this slot writes its heartbeat, the same test the daemon uses before an owned
+    wake. Trace only for the listener (R98, D45): it never stops listening because of it. The two heartbeats
+    keep their own formats on purpose (R69): the listener's names its pid so a listener can tell itself from
+    another (15 s window); the watch's is a UTC time that `status` and the daemon read (60 s)."""
+    return pager._fresh(pager._read_beat(root, slot, "heartbeat"), pager._now())
+
+
 def _fresh_unread(root: Path, slot: str, woke_seq: int) -> list[dict]:
     """Unread pages newer than the last page this listener woke for, oldest first."""
     records, _ = pager.read_slot(pager.slot_mailbox(root, slot))
@@ -74,7 +82,13 @@ def listen(root: Path, slot_name: str, session_id: str, *, seconds: float, out: 
     woke = int(_json_read(state).get("woke_seq", 0) or 0)
     deadline = clock() + seconds
     try:
+        noted = False
         while clock() < deadline:
+            # R98, D45: a live watch does not stop the listener (a killed watch leaves a fresh-looking beat for
+            # up to 60 s); the wake claim (R97) gives one wake. The first sighting is noted for the trace only.
+            if not noted and reader_live(root, slot):
+                pager._log(root, "listen_note", slot=slot, session=session_id, reason="reader_live")
+                noted = True
             pager._write_small(beat, json.dumps({"pid": me, "at": time.time()}))
             try:
                 fresh = _fresh_unread(root, slot, woke)
