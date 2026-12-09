@@ -1029,6 +1029,21 @@ def test_mcp_wait_shapes_for_a_held_lock_and_a_refusal(tmp_path):
     assert refused["ok"] is False and "error" in refused and "timeout" not in refused
 
 
+def test_mcp_wait_default_timeout_is_the_config_wait_timeout(tmp_path, monkeypatch):
+    """TL60, R74: with no timeout argument, pager_wait waits wait_timeout_s, like the CLI."""
+    from hive_planner import mcp_server
+    root = _cfg(tmp_path, timing={"wait_timeout_s": 7})
+    (root / "pyproject.toml").write_text('[project]\nname = "scratch"\n', encoding="utf-8")
+    seen = []
+    monkeypatch.setattr(pager, "wait", lambda r, slot, timeout: seen.append(timeout) or [])
+    mcp_server._tool_pager_wait({"root": str(root), "slot": "w5"})
+    mcp_server._tool_pager_wait({"root": str(root), "slot": "w5", "timeout": 0})
+    assert seen == [7.0, 0.0]
+    (root / pager.CONFIG_NAME).write_text("[slots.w5]\n", encoding="utf-8")
+    mcp_server._tool_pager_wait({"root": str(root), "slot": "w5"})
+    assert seen[-1] == float(pager.DEFAULTS["wait_timeout_s"]) == 60.0
+
+
 def test_status_says_why_a_slot_cannot_be_reached(tmp_path):
     root = _root(tmp_path)
     pager.page(root, "w5", "b9", "waiting for a reader")
