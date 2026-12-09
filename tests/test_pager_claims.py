@@ -482,3 +482,22 @@ def test_notify_name_needs_the_agents_listing(tmp_path):
     assert pager_sessions.notify_name(root, "w5", reg) is None
     unlisted = pager_sessions.list_sessions(run=lambda: "[]")
     assert pager_sessions.notify_name(root, "w5", unlisted) is None
+
+
+# --- TL69: wake text under the output cap (R79, R68) ---
+
+def test_wake_text_with_many_pages_stays_short_and_leads_with_the_take_command(tmp_path):
+    from hive_planner import pager_listen
+    (tmp_path / pager.CONFIG_NAME).write_text(
+        '[timing]\nwake_rate = 1000\ndaily_wake_budget = 1000\ndepth_limit = 500\n[slots.w5]\nsession = "s1"\n[slots.b9]\n',
+        encoding="utf-8")
+    for i in range(200):
+        pager.page(tmp_path, "w5", "b9", f"p{i}")
+    out = io.StringIO()
+    assert listen(tmp_path, "w5", "s1", seconds=10, out=out, poll=0.05) == 2
+    text = out.getvalue()
+    lines = text.splitlines()
+    assert len(text) < 2000
+    assert lines[0].startswith("Take them with:") and lines[0].endswith("wait w5")
+    assert sum(line.startswith("PAGE w5 ") for line in lines) == pager_listen.WAKE_LINES
+    assert lines[-1] == f"and {200 - pager_listen.WAKE_LINES} more"

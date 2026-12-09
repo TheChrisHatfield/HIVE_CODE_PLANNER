@@ -25,6 +25,7 @@ from . import pager, pager_claims
 
 BEAT_STALE_S = 15.0  # a heartbeat older than this belongs to a dead listener
 POLL_S = 1.0
+WAKE_LINES = 20  # TL69: PAGE lines in one wake text; the rest are counted
 
 
 def _json_read(path: Path) -> dict:
@@ -117,9 +118,13 @@ def listen(root: Path, slot_name: str, session_id: str, *, seconds: float, out: 
                 # R97: wake only for pages whose claim this listener wins; another path already woke the rest
                 fresh = [rec for rec in fresh if pager_claims.claim(root, slot, rec, "W4", **trace)["won"]]
             if fresh:
-                for rec in fresh:
-                    out.write(f"PAGE {slot} seq={rec['seq']} id={rec['id']} from={rec['from']}\n")
+                # TL69, R79: the take command first, then at most WAKE_LINES page lines, so the wake text stays
+                # far under the hook output cap however many pages wait
                 out.write(f'Take them with: py -3.11 -m hive_planner.pager --root "{root}" wait {slot}\n')
+                for rec in fresh[:WAKE_LINES]:
+                    out.write(f"PAGE {slot} seq={rec['seq']} id={rec['id']} from={rec['from']}\n")
+                if len(fresh) > WAKE_LINES:
+                    out.write(f"and {len(fresh) - WAKE_LINES} more\n")
                 out.flush()
                 return end("woke", 2)
             time.sleep(poll)
