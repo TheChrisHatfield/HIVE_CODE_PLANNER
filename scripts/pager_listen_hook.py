@@ -50,7 +50,10 @@ def main(argv: list[str]) -> int:
     session_id = str(payload.get("session_id") or "")
 
     try:
-        return listen(ROOT, argv[1], session_id, seconds=seconds, out=sys.stderr,
+        from hive_planner.pager_listen import slot_for_session
+
+        slot = slot_for_session(ROOT, argv[1], session_id)  # R75: the slot bound to this chat, not only argv[1]
+        return listen(ROOT, slot, session_id, seconds=seconds, out=sys.stderr,
                       agent_id=str(payload.get("agent_id") or ""), prompt_id=str(payload.get("prompt_id") or ""),
                       input_keys=tuple(str(k) for k in payload))
     except (pager.PagerError, OSError):

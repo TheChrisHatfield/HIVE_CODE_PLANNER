@@ -70,6 +70,22 @@ def _fresh_unread(root: Path, slot: str, woke_seq: int) -> list[dict]:
                    if pager._unread(r, cursor) and r["seq"] > woke_seq), key=lambda r: r["seq"])
 
 
+def slot_for_session(root: Path, hint: str, session_id: str) -> str:
+    """The slot this session's listener serves (R75: binding is by session id).
+
+    The hook command names one slot, but Claude Code snapshots hooks at session start, so one registered
+    command must serve every chat in the project. The named slot wins when it is bound to this session;
+    otherwise the slot whose `session` is this session id; otherwise the named slot (which stays silent)."""
+    if not session_id:
+        return hint
+    config = pager.load_config(root)
+    named = config["_names"].get(hint)
+    if named and config["slots"][named].get("session") == session_id:
+        return named
+    bound = sorted(name for name, body in config["slots"].items() if body.get("session") == session_id)
+    return bound[0] if bound else hint
+
+
 def listen(root: Path, slot_name: str, session_id: str, *, seconds: float, out: TextIO,
            poll: float = POLL_S, clock=time.monotonic, agent_id: str = "", prompt_id: str = "",
            input_keys: tuple[str, ...] = ()) -> int:

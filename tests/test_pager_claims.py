@@ -688,3 +688,19 @@ def test_claim_wake_waits_for_a_queued_page(tmp_path):
     out = pager_claims.claim_wake(root, "w5", child["id"], "W5")
     assert out["won"] is False and out["reason"] == "not_ready"
     assert not pager_claims.claims_dir(root).exists() or not any(pager_claims.claims_dir(root).iterdir())
+
+
+def test_listener_hook_serves_the_slot_bound_to_its_session(tmp_path):
+    """R75: one registered hook (named slot w5) serves a chat bound to another slot (b9) by session id."""
+    from hive_planner.pager_listen import slot_for_session
+    (tmp_path / pager.CONFIG_NAME).write_text(
+        '[slots.w5]\nsession = "s1"\n[slots.b9]\nsession = "s2"\n', encoding="utf-8")
+    assert slot_for_session(tmp_path, "w5", "s1") == "w5"
+    assert slot_for_session(tmp_path, "w5", "s2") == "b9"
+    assert slot_for_session(tmp_path, "w5", "nobody") == "w5"
+    rec = pager.page(tmp_path, "b9", "w5", "to the other chat")
+    hook = Path(__file__).resolve().parents[1] / "scripts" / "pager_listen_hook.py"
+    env = {**__import__("os").environ, "HIVE_PAGER_ROOT": str(tmp_path)}
+    done = subprocess.run([sys.executable, str(hook), "w5", "5"], input='{"session_id": "s2"}', env=env,
+                          capture_output=True, text=True, timeout=60)
+    assert done.returncode == 2 and f"id={rec['id']}" in done.stderr and "wait b9" in done.stderr
