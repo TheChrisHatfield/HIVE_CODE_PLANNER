@@ -1070,6 +1070,23 @@ def test_repage_over_the_wake_limit_is_deferred(tmp_path):
     assert pager.serve_once(root, now=later)["repaged"] == 1
 
 
+def test_reoffer_keeps_the_page_id_and_an_ack_ends_it(tmp_path):
+    """TL61, R78 (A2A 3.3.1): a page handled once without an ack comes back from `wait` with its original id;
+    acking it closes it, so no further re-offer comes and a second handling is not needed."""
+    root = _session_slot_root(tmp_path, wake_rate=10)
+    rec = pager.page(root, "w5", "b9", "do it once", ack_within=1)
+    (first,) = pager.wait(root, "w5", 1)
+    assert first["id"] == rec["id"]  # handled, not acked
+    later = pager._parse(rec["ts_utc"]) + dt.timedelta(seconds=5)
+    assert pager.serve_once(root, now=later)["repaged"] == 1
+    (again,) = pager.wait(root, "w5", 1)
+    assert again["id"] == rec["id"] and again["seq"] > first["seq"] and again["repage_count"] == 1
+    pager.ack(root, "w5", again["seq"])
+    much_later = later + dt.timedelta(seconds=pager.DEFAULTS["repage_every_s"] + pager.RATE_WINDOW_S)
+    assert pager.serve_once(root, now=much_later)["repaged"] == 0
+    assert pager.wait(root, "w5", 0.1) == []
+
+
 def test_status_says_why_a_slot_cannot_be_reached(tmp_path):
     root = _root(tmp_path)
     pager.page(root, "w5", "b9", "waiting for a reader")

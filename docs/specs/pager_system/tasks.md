@@ -232,7 +232,7 @@ Order: config first (TL83, TL57), then one wake per page (TL81, TL82, TL24, TL75
 - [x] TL60 MCP wait default (R74, R19): set the `pager_wait` default timeout to `wait_timeout_s` (60 s) so the MCP and CLI defaults match; test the default. Maps: R74, R19, R33.
 - [x] TL66 Wake limits for W4 slots (R78, R49, R51, D18): `_wakes` returns true only for a slot with a `wake` command, so a W4 slot bound by `session` has no rate limit and no daily budget. Make `_wakes` true for a slot with a `session` binding, and apply the rate check to re-page wakes (`serve_once` calls `_notify` directly). Tests: a session-bound slot is limited; a re-page over the limit is deferred. Maps: R78, R49, R51, R39, D18.
 - [x] TL69 Wake text under the output cap (R79, R68, S17): the listener writes the take command first, then at most 20 `PAGE` lines, then `and N more`. Test: with 200 unread pages the wake text is under 2,000 characters and its first line is the take command. Maps: R79, R68, R84.
-- [ ] TL61 Re-offer keeps the page id (R78, A2A 3.3.1): test that a re-paged page comes back from `wait` with its original id after a first handling without an ack, and that acking it closes it so a second handling is not needed. Maps: R78, R43, R8.
+- [x] TL61 Re-offer keeps the page id (R78, A2A 3.3.1): test that a re-paged page comes back from `wait` with its original id after a first handling without an ack, and that acking it closes it so a second handling is not needed. Maps: R78, R43, R8.
 
 ## Phase 0: decisions
 
