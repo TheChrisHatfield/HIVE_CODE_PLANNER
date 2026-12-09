@@ -1,0 +1,97 @@
+"""Listener that wakes an idle chat when a page arrives (spec pager_system, D19).
+
+A Stop hook runs this with asyncRewake, so it starts when an agent turn ends and blocks in the background.
+When an unread page for the bound slot arrives it writes the page lines to stderr and returns 2. Claude Code
+turns exit 2 into a wake of the idle session, and the wake text tells the agent to run `wait`.
+Otherwise it returns 0 at its deadline.
+
+Rules:
+- Bound by session: the slot's `session` in hive-pager.toml must equal the hook's session_id. Any other
+  session in the project gets exit 0 and nothing else, so one hook serves every chat safely.
+- Read-only: it never moves the read cursor. The agent still takes its pages with `wait`.
+- Wakes once per page: the newest woken seq is saved, so a page already announced does not wake again.
+- One listener per slot: a live heartbeat from another listener means this one exits 0.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from pathlib import Path
+from typing import TextIO
+
+from . import pager
+
+BEAT_STALE_S = 15.0  # a heartbeat older than this belongs to a dead listener
+POLL_S = 1.0
+
+
+def _json_read(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def listener_live(root: Path, slot: str) -> bool:
+    """True when a listener for this slot wrote its heartbeat recently (a Stop-hook listener is waiting).
+
+    A listener that timed out while the chat sat idle is not replaced until the chat's next turn ends,
+    so this is the signal that the wake chain is broken (Rosetta execution.listener_rearming)."""
+    beat = pager.store_paths(root)["store"] / f"listen-{slot}.beat"
+    prior = _json_read(beat)
+    return time.time() - float(prior.get("at", 0) or 0) < BEAT_STALE_S
+
+
+def _fresh_unread(root: Path, slot: str, woke_seq: int) -> list[dict]:
+    """Unread pages newer than the last page this listener woke for, oldest first."""
+    records, _ = pager.read_slot(pager.slot_mailbox(root, slot))
+    cursor = pager.read_cursor(root, slot)
+    return sorted((r for r in pager.latest_states(records).values()
+                   if pager._unread(r, cursor) and r["seq"] > woke_seq), key=lambda r: r["seq"])
+
+
+def listen(root: Path, slot_name: str, session_id: str, *, seconds: float, out: TextIO,
+           poll: float = POLL_S, clock=time.monotonic) -> int:
+    """Block until a page for the bound slot arrives (return 2) or `seconds` pass (return 0)."""
+    config, slot = pager._resolve(root, slot_name)
+    bound = config["slots"][slot].get("session")
+    if not bound or not session_id or bound != session_id:
+        return 0  # not this slot's session: stay silent
+
+    store = pager.store_paths(root)["store"]
+    store.mkdir(parents=True, exist_ok=True)
+    beat = store / f"listen-{slot}.beat"
+    state = store / f"listen-{slot}.json"
+    me = os.getpid()
+
+    prior = _json_read(beat)
+    if time.time() - float(prior.get("at", 0) or 0) < BEAT_STALE_S and prior.get("pid") != me:
+        return 0  # a live listener already covers this slot
+
+    woke = int(_json_read(state).get("woke_seq", 0) or 0)
+    deadline = clock() + seconds
+    try:
+        while clock() < deadline:
+            pager._write_small(beat, json.dumps({"pid": me, "at": time.time()}))
+            try:
+                fresh = _fresh_unread(root, slot, woke)
+            except pager.PagerError:
+                fresh = []  # a corrupt mailbox is reported by status; keep listening
+            if fresh:
+                pager._write_small(state, json.dumps({"woke_seq": fresh[-1]["seq"]}))
+                for rec in fresh:
+                    out.write(f"PAGE {slot} seq={rec['seq']} id={rec['id']} from={rec['from']}\n")
+                out.write(f'Take them with: py -3.11 -m hive_planner.pager --root "{root}" wait {slot}\n')
+                out.flush()
+                return 2
+            time.sleep(poll)
+        return 0
+    finally:
+        if _json_read(beat).get("pid") == me:
+            try:
+                beat.unlink()
+            except OSError:
+                pass
