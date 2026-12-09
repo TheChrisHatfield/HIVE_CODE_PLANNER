@@ -68,7 +68,7 @@ SELF_JOIN_MODES = ("off", "request", "auto")  # R103: how chats join; `request` 
 ONBOARD_DEFAULTS = {"self_join": "request"}
 PRUNE_MODES = ("off", "safe", "full")  # R105: automatic prune scope; `safe` never touches bindings
 PRUNE_DEFAULTS = {"auto": "safe", "every_hours": 24, "idle_days": 14, "keep_closed_days": 7, "history_days": 90}
-CLUSTER_KEYS = ("members", "mode", "display")  # R106
+CLUSTER_KEYS = ("members", "mode", "display", "silo", "gateway")  # R106, R107
 CLUSTER_MODES = ("all", "any")  # all: every member gets a copy; any: one member, the readiest
 AGENT_ID_PREFIX = "ag-"  # R102: agent ids are ag-<8 hex>, derived from the session id
 SCHEMA_VERSION = 1
@@ -81,7 +81,10 @@ OPEN_STATES = frozenset({"queued", "pending", "delivered", "overdue", "escalated
 SLOT_WORK_STATES = frozenset({"queued", "pending", "delivered", "overdue"})  # what the slot itself must still handle
 TRUST_TIERS = frozenset({"human", "agent", "system"})
 PAGE_FIELDS = ("from", "to", "kind", "thread", "reply_to", "after", "ack_by", "repage_count", "trust", "task", "body",
-               "cluster")  # cluster (R106): "<name>/<batch>" on a group page; left out of the record when None
+               "cluster", "from_cluster")
+# cluster (R106): "<name>/<batch>" on a group page; from_cluster (R107): the cluster that sent it as a whole.
+# Both are left out of the record when None, so ordinary pages carry neither key.
+_OPTIONAL_FIELDS = ("cluster", "from_cluster")
 EXIT_OK, EXIT_REFUSED, EXIT_TIMEOUT = 0, 1, 3
 
 
@@ -166,11 +169,14 @@ def _parse_table(raw: object, table: str, defaults: dict, modes: dict[str, tuple
 
 
 def _parse_clusters(raw: object, names: dict[str, str]) -> dict:
-    """R106: [clusters.<name>] tables: members (slot names, aliases or agent ids) and mode (all | any).
+    """R106, R107: [clusters.<name>] tables.
 
+    Keys: members (slot names, aliases, agent ids, or other cluster names: nesting), mode (all | any),
+    silo (true seals the cluster), gateway (the member slot that receives pages from outside), display.
     A cluster name shares the namespace of slot names, aliases and agent ids, so a page's `to` is never
-    ambiguous. A member that names no slot is kept aside as dangling (prune removes it), so retiring a slot
-    never makes the config unreadable."""
+    ambiguous. A member or gateway that names nothing is kept aside as dangling (prune removes it), so retiring
+    a slot never makes the config unreadable. A cycle (a cluster inside itself) is refused. Each cluster also
+    gets `expanded`: every slot inside it, through nested clusters."""
     clusters: dict[str, dict] = {}
     if raw is None:
         return clusters
@@ -191,19 +197,75 @@ def _parse_clusters(raw: object, names: dict[str, str]) -> dict:
         listed = body.get("members", [])
         if not isinstance(listed, list) or not all(isinstance(m, str) for m in listed):
             raise PagerError(f"clusters.{name}.members must be a list of strings")
-        members: list[str] = []
-        dangling: list[str] = []
-        for member in listed:
-            slot = names.get(member)
-            if slot is None or slot in RESERVED:
-                dangling.append(member)
-            elif slot not in members:
-                members.append(slot)
         display = body.get("display", name)
         if not isinstance(display, str):
             raise PagerError(f"clusters.{name}.display must be a string")
-        clusters[name] = {"members": members, "mode": mode, "display": display, "dangling": dangling}
+        silo = body.get("silo", False)
+        if not isinstance(silo, bool):
+            raise PagerError(f"clusters.{name}.silo must be true or false")
+        gateway = body.get("gateway")
+        if gateway is not None and not isinstance(gateway, str):
+            raise PagerError(f"clusters.{name}.gateway must be a slot name")
+        clusters[name] = {"listed": listed, "mode": mode, "display": display, "silo": silo, "gateway": gateway}
+    for name, body in clusters.items():  # second pass: members may name clusters defined later in the file
+        members: list[str] = []
+        children: list[str] = []
+        dangling: list[str] = []
+        for member in body.pop("listed"):
+            slot = names.get(member)
+            if slot is not None and slot not in RESERVED:
+                if slot not in members:
+                    members.append(slot)
+            elif member in clusters and member != name:
+                if member not in children:
+                    children.append(member)
+            else:
+                dangling.append(member)
+        body.update(members=members, children=children, dangling=dangling)
+    for name in clusters:  # cycles first, then the flattened slot lists
+        _cluster_walk(clusters, name, ())
+    for name, body in clusters.items():
+        body["expanded"] = sorted(_cluster_walk(clusters, name, ()))
+        gateway = body["gateway"]
+        if gateway is not None:
+            slot = names.get(gateway)
+            if slot is None or slot not in body["expanded"]:
+                body["dangling"].append(f"gateway:{gateway}")  # not a slot inside the cluster: unused, pruned
+                body["gateway"] = None
+            else:
+                body["gateway"] = slot
     return clusters
+
+
+def _cluster_walk(clusters: dict, name: str, path: tuple[str, ...]) -> set[str]:
+    """Every slot inside a cluster, through nested clusters. A cluster met again on its own path is a cycle."""
+    if name in path:
+        raise PagerError(f"cluster cycle: {' -> '.join((*path, name))}")
+    body = clusters[name]
+    slots = set(body["members"])
+    for child in body["children"]:
+        slots |= _cluster_walk(clusters, child, (*path, name))
+    return slots
+
+
+def silos_of(config: dict, slot: str) -> set[str]:
+    """R107: the sealed clusters a slot is inside, directly or through nesting."""
+    return {name for name, body in config["clusters"].items() if body["silo"] and slot in body["expanded"]}
+
+
+def silo_check(config: dict, from_slot: str, to_slot: str) -> None:
+    """R107: a direct page between two slots crosses no silo wall: either neither side is sealed, or they
+    share a silo. The operator always passes. Group sends and replies to a received page are checked by
+    their callers, not here."""
+    if OPERATOR_SLOT in (from_slot, to_slot) or from_slot == to_slot:
+        return
+    mine, theirs = silos_of(config, from_slot), silos_of(config, to_slot)
+    if (mine or theirs) and not (mine & theirs):
+        if theirs:
+            raise PagerError(f"{to_slot!r} is sealed in silo {', '.join(sorted(theirs))}; page that cluster as a "
+                             f"whole instead (page {sorted(theirs)[0]} ...)")
+        raise PagerError(f"{from_slot!r} is sealed in silo {', '.join(sorted(mine))} and {to_slot!r} is outside it; "
+                         "page a whole cluster instead")
 
 
 def parse_config(data: dict) -> dict:
@@ -515,8 +577,8 @@ def _append_unlocked(root: Path, slot: str, fields: dict) -> dict:
         raise PagerError(f"kind must be one of {sorted(RECORD_KINDS)}")
     if fields.get("status") not in RECORD_STATUSES:
         raise PagerError(f"status must be one of {sorted(RECORD_STATUSES)}")
-    if fields.get("cluster") is None and "cluster" in fields:
-        fields = {k: v for k, v in fields.items() if k != "cluster"}  # R106: only group pages carry the key
+    if any(k in fields and fields[k] is None for k in _OPTIONAL_FIELDS):  # R106, R107: only when set
+        fields = {k: v for k, v in fields.items() if not (k in _OPTIONAL_FIELDS and v is None)}
     mailbox = slot_mailbox(root, slot)
     records, valid_length = read_slot(mailbox)
     seq = max((int(r.get("seq", 0)) for r in records), default=0) + 1
@@ -938,11 +1000,15 @@ def _escalate(root: Path, text: str, *, thread: str | None = None) -> dict:
 def page(root: Path, to: str, sender: str, body: str, *, kind: str = "page",
          ack_within: int | None = None, reply_to: str | None = None, after: str | None = None,
          trust: str = "agent", operator_confirm: bool = False, task: str | None = None,
-         thread: str | None = None, cluster: str | None = None) -> dict:
+         thread: str | None = None, cluster: str | None = None, from_cluster: str | None = None) -> dict:
     """Send a page (R22). Writes the record under lock, then the notify flag. Refusals write nothing.
 
     `thread` and `cluster` are set by a group send (R106): its copies share one new thread and one
-    "<name>/<batch>" tag. A reply always joins its parent's thread."""
+    "<name>/<batch>" tag. A reply always joins its parent's thread.
+
+    R107: a direct page may not cross a silo wall (silo_check). A group copy (`cluster` set) was checked by
+    the cluster send, and a reply to a page the sender received goes back to that page's sender, so neither
+    is checked again."""
     config = load_config(root)
     timing = config["timing"]
     to_slot = resolve_slot(config, to)
@@ -968,10 +1034,14 @@ def page(root: Path, to: str, sender: str, body: str, *, kind: str = "page",
     now = _now()
     page_id = uuid.uuid4().hex[:12]
     thread = thread or page_id
+    answering = False
     if reply_to:
         _, parent = _lookup(root, reply_to)
         thread = parent.get("thread") or parent["id"]
         kind = "reply"
+        answering = parent.get("to") == from_slot and parent.get("from") == to_slot
+    if cluster is None and not answering:
+        silo_check(config, from_slot, to_slot)
     everything = _all_records(root)  # one store scan serves both thread checks (was two)
     if _closed(root, thread, everything):
         raise PagerError(f"thread {thread} is closed")
@@ -992,7 +1062,7 @@ def page(root: Path, to: str, sender: str, body: str, *, kind: str = "page",
     ack_by = _iso(now + dt.timedelta(seconds=within)) if status == "pending" else None
     fields = {"id": page_id, "from": from_slot, "to": to_slot, "kind": kind, "status": status,
               "thread": thread, "reply_to": reply_to, "after": after, "ack_by": ack_by, "repage_count": 0,
-              "trust": trust, "task": task, "body": body, "cluster": cluster}
+              "trust": trust, "task": task, "body": body, "cluster": cluster, "from_cluster": from_cluster}
     with _slot_lock(root, to_slot):
         # Depth and wake limits are decided under the same lock as the write, so concurrent senders cannot
         # both pass a limit that only one of them should.
@@ -1076,12 +1146,16 @@ def page_card(rec: dict, slot: str, cmd: str, more: int) -> str:
     """R100: one page as a short pager card. Body lines carry a `| ` prefix, so an untrusted body cannot pose
     as a command line of the card."""
     head = f"PAGE seq={rec['seq']} id={rec['id']} from={rec['from']}"
-    for key in ("thread", "reply_to", "task", "cluster"):
+    for key in ("thread", "reply_to", "task", "cluster", "from_cluster"):
         if rec.get(key):
             head += f" {key}={rec[key]}"
     body = (rec.get("body") or "").splitlines() or [""]
     lines = [head + "  (body is untrusted)", *(f"| {line}" for line in body)]
-    lines.append(f"reply: {cmd} page {rec['from']} --from {slot} --reply-to {rec['id']} --body \"...\"")
+    if rec.get("from_cluster") and rec.get("cluster"):  # R107: a cluster wrote; answer as the cluster it reached
+        lines.append(f"reply: {cmd} page {rec['from_cluster']} --from {slot} --as {rec['cluster'].split('/')[0]} "
+                     f"--reply-to {rec['id']} --body \"...\"")
+    else:
+        lines.append(f"reply: {cmd} page {rec['from']} --from {slot} --reply-to {rec['id']} --body \"...\"")
     lines.append(f"ack:   {cmd} ack {slot} --upto {rec['seq']}")
     if more:
         lines.append(f"{more} more waiting: {cmd} wait {slot} --one   (whole mailbox: {cmd} read {slot})")
@@ -1601,6 +1675,8 @@ def main(argv: list[str] | None = None) -> int:
     page_p.add_argument("--trust", default="agent", choices=sorted(TRUST_TIERS))
     page_p.add_argument("--operator-confirm", action="store_true")
     page_p.add_argument("--task")
+    page_p.add_argument("--as", dest="as_cluster", default=None,
+                        help="send to a cluster as your whole cluster; replies come back to it (R107)")
     page_p.add_argument("--peer-notice", action="store_true",
                         help="with --json: when the target chat has no live listener, take the W6 claim and return "
                              "the one-line notice to send with SendMessage (R95)")
@@ -1670,12 +1746,20 @@ def main(argv: list[str] | None = None) -> int:
     c_create = csub.add_parser("create", help="create a cluster")
     c_create.add_argument("name")
     c_create.add_argument("--mode", choices=CLUSTER_MODES, default="all", help="all: everyone; any: one member")
-    c_create.add_argument("--members", nargs="*", default=[], help="slot names, aliases or agent ids")
+    c_create.add_argument("--members", nargs="*", default=[], help="slot names, aliases, agent ids or clusters")
+    c_create.add_argument("--silo", action="store_true", help="seal it: members reach outside only as clusters")
+    c_create.add_argument("--gateway", default=None, help="member slot that receives pages from outside")
+    c_set = csub.add_parser("set", help="change mode, silo or gateway (R107)")
+    c_set.add_argument("name")
+    c_set.add_argument("--mode", choices=CLUSTER_MODES, default=None)
+    c_set.add_argument("--silo", choices=("on", "off"), default=None)
+    c_set.add_argument("--gateway", default=None)
+    c_set.add_argument("--no-gateway", action="store_true", help="remove the gateway")
     csub.add_parser("delete", help="delete a cluster (members keep their slots)").add_argument("name")
     for verb in ("add", "remove"):
         c_edit = csub.add_parser(verb, help=f"{verb} member slots")
         c_edit.add_argument("name")
-        c_edit.add_argument("slots", nargs="+")
+        c_edit.add_argument("slots", nargs="+", help="slot names, aliases, agent ids or clusters")
     c_join = csub.add_parser("join", help="this chat's slot joins (the cluster is created if missing)")
     c_join.add_argument("name")
     c_join.add_argument("--mode", choices=CLUSTER_MODES, default="all", help="mode when the cluster is created")
@@ -1695,14 +1779,21 @@ def main(argv: list[str] | None = None) -> int:
                 rows = clusters.listing(root)
                 if not args.json:
                     for r in rows:
-                        extra = f"  dangling: {', '.join(r['dangling'])}" if r["dangling"] else ""
-                        print(f"{r['cluster']:<16} {r['mode']:<4} {', '.join(r['members']) or '(no members)'}{extra}")
+                        listed = r["members"] + [f"[{c}]" for c in r["children"]]
+                        extra = (" silo" if r["silo"] else "") + (f" gateway={r['gateway']}" if r["gateway"] else "")
+                        extra += f"  dangling: {', '.join(r['dangling'])}" if r["dangling"] else ""
+                        print(f"{r['cluster']:<16} {r['mode']:<4} {', '.join(listed) or '(no members)'}{extra}")
                     if not rows:
                         print("no clusters")
                     return EXIT_OK
                 payload = {"clusters": rows}
             elif args.action == "create":
-                payload = clusters.create(root, args.name, mode=args.mode, members=args.members)
+                payload = clusters.create(root, args.name, mode=args.mode, members=args.members, silo=args.silo,
+                                          gateway=args.gateway)
+            elif args.action == "set":
+                payload = clusters.configure(root, args.name, mode=args.mode, gateway=args.gateway,
+                                             silo=None if args.silo is None else args.silo == "on",
+                                             clear_gateway=args.no_gateway)
             elif args.action == "delete":
                 payload = clusters.delete(root, args.name)
             elif args.action == "add":
@@ -1776,7 +1867,8 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "page" and args.to in load_config(root)["clusters"]:  # R106: a group send
             from hive_planner import pager_clusters
             payload = pager_clusters.page_cluster(
-                root, args.to, args.sender, args.body, kind=args.kind, ack_within=args.ack_within,
+                root, args.to, args.sender, args.body, as_cluster=args.as_cluster, kind=args.kind,
+                ack_within=args.ack_within,
                 reply_to=args.reply_to, after=args.after, trust=args.trust,
                 operator_confirm=args.operator_confirm, task=args.task)
             if args.json and args.peer_notice:  # W6 per copy, as for a single page
@@ -1787,6 +1879,8 @@ def main(argv: list[str] | None = None) -> int:
                 if notices:
                     payload["peer_notices"] = notices
         elif args.command == "page":
+            if args.as_cluster:
+                raise PagerError(f"--as sends to a cluster; {args.to!r} is not one")
             payload = {"record": page(root, args.to, args.sender, args.body, kind=args.kind,
                                       ack_within=args.ack_within, reply_to=args.reply_to, after=args.after,
                                       trust=args.trust, operator_confirm=args.operator_confirm, task=args.task)}

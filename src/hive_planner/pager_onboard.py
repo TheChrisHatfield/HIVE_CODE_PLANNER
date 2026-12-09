@@ -225,7 +225,8 @@ def whoami(root: Path, session: str) -> dict:
     return {"id": pager.agent_id(session), "slot": slot, "session": session[:8] + "...",
             "listener": bool(slot) and listener_live(root, slot), "self_join": config["onboard"]["self_join"],
             "hooks": hooks_installed(root),
-            "clusters": sorted(n for n, c in config["clusters"].items() if slot in c["members"]) if slot else []}
+            "clusters": sorted(n for n, c in config["clusters"].items() if slot in c["expanded"]) if slot else [],
+            "silos": sorted(pager.silos_of(config, slot)) if slot else []}
 
 
 def roster(root: Path) -> list[dict]:
@@ -243,7 +244,8 @@ def roster(root: Path) -> list[dict]:
         rows.append({"slot": slot, "id": body.get("id"), "display": body.get("display"),
                      "bound": bool(session), "running": bool(session) and pager.session_live(session),
                      "listener": listener_live(root, slot), "unread": pager.unread_count(root, slot),
-                     "clusters": sorted(n for n, c in config["clusters"].items() if slot in c["members"])})
+                     "clusters": sorted(n for n, c in config["clusters"].items() if slot in c["expanded"]),
+                     "silos": sorted(pager.silos_of(config, slot))})
     return rows
 
 

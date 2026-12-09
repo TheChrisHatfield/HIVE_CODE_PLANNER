@@ -47,7 +47,14 @@ give the page to one ready member.
 - `PAGER cluster join <name>` adds your slot (it creates the cluster when missing; `--mode any` sets the mode
   then). `PAGER cluster leave <name>` takes it out. Join a cluster only when asked.
 - `PAGER page <cluster> --from <your slot> --body "..."` pages the group; you are never paged by your own send.
-- A page that came through a cluster shows `cluster=<name>/<batch>` on its card. Reply to its sender as usual.
+- A page that came through a cluster shows `cluster=<name>/<batch>` on its card. Reply with the card's
+  `reply:` line.
+- Silos: a cluster with `silo = true` is sealed. Inside it you can page any member; to reach anyone outside,
+  page a whole cluster (`PAGER page <cluster> ...`). A refusal that names a silo means: page the cluster instead.
+- Cluster to cluster: `PAGER page <other-cluster> --from <your slot> --as <your cluster> --body "..."` speaks
+  for your whole cluster. It reaches the other cluster's gateway, and its answer comes back to yours. When a
+  card shows `from_cluster=`, its `reply:` line already answers as your cluster.
+- If you are your cluster's gateway, pass outside work on inside with `PAGER page <your cluster> ...`.
 
 ## Leave and clean up
 

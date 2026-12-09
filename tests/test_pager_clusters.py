@@ -195,5 +195,120 @@ def test_prune_drops_members_that_name_no_slot(root: Path):
     steps = pager_prune.plan(root, scope="safe")
     assert steps["dangling"] == [{"cluster": "c", "members": ["gone"]}]
     pager_prune.apply(root, scope="safe")
-    assert pager.load_config(root)["clusters"]["c"] == {"members": ["qa"], "mode": "all", "display": "c",
-                                                       "dangling": []}
+    cluster = pager.load_config(root)["clusters"]["c"]
+    assert cluster["members"] == ["qa"] and cluster["dangling"] == []
+
+
+# --- R107: silos, gateways, cluster-to-cluster, nesting ---
+
+HIVE = BASE + "[slots.ui]\n[slots.web]\n[slots.solo]\n"
+
+
+@pytest.fixture
+def hive(tmp_path: Path) -> Path:
+    """backend (silo, gateway qa) = qa, dev; frontend (silo, gateway ui) = ui, web; solo is in no cluster."""
+    (tmp_path / pager.CONFIG_NAME).write_text(HIVE, encoding="utf-8")
+    clusters.create(tmp_path, "backend", members=["qa", "dev"], silo=True, gateway="qa")
+    clusters.create(tmp_path, "frontend", members=["ui", "web"], silo=True, gateway="ui")
+    return tmp_path
+
+
+def test_a_silo_member_pages_inside_but_not_a_single_slot_outside(hive: Path):
+    assert pager.page(hive, "dev", "qa", "inside")["to"] == "dev"
+    with pytest.raises(pager.PagerError, match="sealed in silo frontend"):
+        pager.page(hive, "ui", "qa", "across")
+    with pytest.raises(pager.PagerError, match="sealed in silo backend and 'solo' is outside"):
+        pager.page(hive, "solo", "qa", "out")
+
+
+def test_an_outsider_cannot_page_a_sealed_member_directly_only_the_cluster(hive: Path):
+    with pytest.raises(pager.PagerError, match="page that cluster as a whole"):
+        pager.page(hive, "dev", "solo", "hi")
+    sent = clusters.page_cluster(hive, "backend", "solo", "hi")
+    assert [r["to"] for r in sent["records"]] == ["qa"]  # the gateway takes outside pages
+
+
+def test_a_reply_to_a_received_page_crosses_the_wall(hive: Path):
+    sent = clusters.page_cluster(hive, "backend", "solo", "question")
+    reply = pager.page(hive, "solo", "qa", "answer", reply_to=sent["records"][0]["id"])
+    assert reply["to"] == "solo"
+    with pytest.raises(pager.PagerError, match="sealed"):  # reply_to cannot be used to reach someone else
+        pager.page(hive, "web", "qa", "sneak", reply_to=sent["records"][0]["id"])
+
+
+def test_the_operator_always_passes(hive: Path):
+    assert pager.page(hive, "qa", "operator", "report")["to"] == "qa"
+
+
+def test_inside_a_cluster_the_gateway_is_skipped_and_every_member_is_paged(hive: Path):
+    sent = clusters.page_cluster(hive, "backend", "dev", "team note")
+    assert [r["to"] for r in sent["records"]] == ["qa"]  # the only other member
+    clusters.add(hive, "backend", ["ops"])
+    assert sorted(r["to"] for r in clusters.page_cluster(hive, "backend", "dev", "x")["records"]) == ["ops", "qa"]
+
+
+def test_cluster_to_cluster_goes_gateway_to_gateway_and_the_card_answers_as_a_cluster(hive: Path, capsys):
+    sent = clusters.page_cluster(hive, "frontend", "dev", "need an API", as_cluster="backend")
+    rec = sent["records"][0]
+    assert rec["to"] == "ui" and rec["from_cluster"] == "backend" and rec["cluster"].startswith("frontend/")
+    assert pager.main(["--root", str(hive), "wait", "ui", "--timeout", "1"]) == 0
+    card = capsys.readouterr().out
+    assert "from_cluster=backend" in card
+    assert f"page backend --from ui --as frontend --reply-to {rec['id']}" in card
+    back = clusters.page_cluster(hive, "backend", "ui", "here it is", as_cluster="frontend", reply_to=rec["id"])
+    assert [r["to"] for r in back["records"]] == ["qa"] and back["records"][0]["thread"] == rec["thread"]
+
+
+def test_sending_as_a_cluster_you_are_not_in_is_refused(hive: Path):
+    with pytest.raises(pager.PagerError, match="not inside cluster 'frontend'"):
+        clusters.page_cluster(hive, "backend", "solo", "x", as_cluster="frontend")
+    with pytest.raises(pager.PagerError, match="without --as"):
+        clusters.page_cluster(hive, "backend", "dev", "x", as_cluster="backend")
+
+
+def test_nested_clusters_route_through_each_childs_gateway(hive: Path):
+    clusters.create(hive, "hive", members=["backend", "frontend", "lead"])
+    assert pager.load_config(hive)["clusters"]["hive"]["expanded"] == ["dev", "lead", "qa", "ui", "web"]
+    sent = clusters.page_cluster(hive, "hive", "solo", "all hands")
+    assert sorted(r["to"] for r in sent["records"]) == ["lead", "qa", "ui"]
+    clusters.configure(hive, "hive", silo=True)
+    assert pager.page(hive, "web", "qa", "sibling inside the parent silo")["to"] == "web"  # share silo hive
+
+
+def test_a_cluster_cycle_is_refused(hive: Path):
+    clusters.create(hive, "outer", members=["backend"])
+    with pytest.raises(pager.PagerError, match="cluster cycle"):
+        clusters.add(hive, "backend", ["outer"])
+    with pytest.raises(pager.PagerError, match="not a slot or another cluster"):
+        clusters.add(hive, "backend", ["backend"])
+
+
+def test_gateway_must_be_inside_and_a_lost_gateway_is_pruned(hive: Path):
+    with pytest.raises(pager.PagerError, match="not a slot inside"):
+        clusters.configure(hive, "backend", gateway="ui")
+    clusters.remove(hive, "backend", ["qa"])  # the gateway left the cluster
+    cluster = pager.load_config(hive)["clusters"]["backend"]
+    assert cluster["gateway"] is None and cluster["dangling"] == ["gateway:qa"]
+    pager_prune.apply(hive, scope="safe")
+    assert "gateway" not in _text(hive).split("[clusters.backend]")[1].split("[")[0]
+
+
+def test_deleting_a_child_leaves_it_dangling_in_the_parent_until_prune(hive: Path):
+    clusters.create(hive, "hive", members=["backend", "frontend"])
+    clusters.delete(hive, "frontend")
+    assert pager.load_config(hive)["clusters"]["hive"]["dangling"] == ["frontend"]
+    pager_prune.apply(hive, scope="safe")
+    hive_cluster = pager.load_config(hive)["clusters"]["hive"]
+    assert hive_cluster["children"] == ["backend"] and hive_cluster["dangling"] == []
+
+
+def test_roster_shows_silos_and_cli_set(hive: Path, capsys):
+    rows = {r["slot"]: r for r in onboard.roster(hive)}
+    assert rows["qa"]["silos"] == ["backend"] and rows["solo"]["silos"] == []
+    assert pager.main(["--root", str(hive), "--json", "cluster", "set", "backend", "--silo", "off", "--no-gateway"]) == 0
+    capsys.readouterr()
+    assert pager.main(["--root", str(hive), "cluster", "list"]) == 0
+    out = capsys.readouterr().out
+    assert "backend          all  qa, dev\n" in out and "frontend         all  ui, web silo gateway=ui" in out
+    assert pager.main(["--root", str(hive), "--json", "page", "solo", "--from", "qa", "--body", "x", "--as",
+                       "backend"]) == 1

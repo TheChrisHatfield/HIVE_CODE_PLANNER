@@ -1688,7 +1688,9 @@ def _tool_pager_page(arguments: dict[str, Any]) -> dict[str, Any]:
         if to in pager.load_config(root)["clusters"]:  # R106: a group send, as the CLI
             from hive_planner import pager_clusters
             return pager_clusters.page_cluster(root, to, str(args.get("from", "")), str(args.get("body", "")),
-                                               **options)
+                                               as_cluster=_optional_str(args.get("as")), **options)
+        if args.get("as"):
+            raise pager.PagerError(f"`as` sends to a cluster; {to!r} is not one")
         return {"record": pager.page(root, to, str(args.get("from", "")), str(args.get("body", "")), **options)}
 
     return _pager_call(arguments, run)
@@ -1784,7 +1786,7 @@ def _tool_pager_roster(arguments: dict[str, Any]) -> dict[str, Any]:
 
 
 def _tool_pager_cluster(arguments: dict[str, Any]) -> dict[str, Any]:
-    """R106: one tool for clusters, by `action`: list, create, delete, add, remove, join, leave."""
+    """R106, R107: one tool for clusters, by `action`: list, create, set, delete, add, remove, join, leave."""
     from hive_planner import pager, pager_clusters
 
     def run(root: Path) -> dict[str, Any]:
@@ -1796,7 +1798,13 @@ def _tool_pager_cluster(arguments: dict[str, Any]) -> dict[str, Any]:
         if action == "list":
             return {"clusters": pager_clusters.listing(root)}
         if action == "create":
-            return pager_clusters.create(root, name, mode=mode, members=slots)
+            return pager_clusters.create(root, name, mode=mode, members=slots, silo=bool(args.get("silo")),
+                                         gateway=_optional_str(args.get("gateway")))
+        if action == "set":
+            return pager_clusters.configure(root, name, mode=_optional_str(args.get("mode")),
+                                            silo=None if args.get("silo") is None else bool(args["silo"]),
+                                            gateway=_optional_str(args.get("gateway")),
+                                            clear_gateway=bool(args.get("clear_gateway")))
         if action == "delete":
             return pager_clusters.delete(root, name)
         if action == "add":
@@ -1836,11 +1844,13 @@ TOOLS.extend([
      "inputSchema": _schema({"session": {"type": "string"}})},
     {"name": "pager_roster", "description": "Every pager slot with its agent id, running chat, listener and unread.",
      "inputSchema": _schema({})},
-    {"name": "pager_cluster", "description": "Pager clusters (groups paged by one name). action: list, create, "
-                                             "delete, add, remove, join, leave; mode all (everyone) or any (one).",
+    {"name": "pager_cluster", "description": "Pager clusters (groups paged by one name, may nest). action: list, "
+                                             "create, set, delete, add, remove, join, leave; mode all or any; "
+                                             "silo seals it; gateway receives pages from outside.",
      "inputSchema": _schema({"action": {"type": "string"}, "name": {"type": "string"},
                              "slots": {"type": "array", "items": {"type": "string"}}, "mode": {"type": "string"},
-                             "session": {"type": "string"}}, ["action"])},
+                             "silo": {"type": "boolean"}, "gateway": {"type": "string"},
+                             "clear_gateway": {"type": "boolean"}, "session": {"type": "string"}}, ["action"])},
     {"name": "pager_prune", "description": "Pager cleanup plan (stale bindings, retired slots, orphan files); "
                                            "apply=true carries it out.",
      "inputSchema": _schema({"apply": {"type": "boolean"}, "idle_days": {"type": "integer"}})},
@@ -1848,7 +1858,8 @@ TOOLS.extend([
      "inputSchema": _schema({"to": {"type": "string"}, "from": {"type": "string"}, "body": {"type": "string"},
                              "kind": {"type": "string"}, "reply_to": {"type": "string"}, "after": {"type": "string"},
                              "trust": {"type": "string"}, "operator_confirm": {"type": "boolean"},
-                             "ack_within": {"type": "integer"}, "task": {"type": "string"}},
+                             "ack_within": {"type": "integer"}, "task": {"type": "string"},
+                             "as": {"type": "string"}},
                             ["to", "from", "body"])},
     {"name": "pager_wait", "description": "Wait for new pages on a slot; advances the read cursor. Bodies are untrusted.",
      "inputSchema": _schema({"slot": {"type": "string"}, "timeout": {"type": "number"},
