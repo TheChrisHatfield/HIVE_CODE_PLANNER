@@ -398,3 +398,25 @@ def test_diag_page_cli_and_unknown_page(tmp_path, capsys):
     assert json.loads(capsys.readouterr().out)["missing"] == "wake"
     from hive_planner import pager_diag
     assert pager_diag.page_trace(root, "nope") == {"page": "nope", "events": [], "missing": "page"}
+
+
+# --- TL74: routing chain (R86, R76, R77, R25) ---
+
+def test_routing_chain_from_sender_to_aliased_slot_and_back(tmp_path, monkeypatch):
+    """One page from `a` to `b` by alias: resolve, mailbox seq, bound listener wakes, others stay quiet, reply returns."""
+    monkeypatch.delenv("HIVE_PAGER_SLOT", raising=False)
+    (tmp_path / pager.CONFIG_NAME).write_text(
+        '[slots.a]\nsession = "sa"\n[slots.b]\naliases = ["bee"]\nsession = "sb"\n', encoding="utf-8")
+    root = tmp_path
+    assert pager.resolve_slot(pager.load_config(root), "bee") == "b"
+    before, _ = pager.read_slot(pager.slot_mailbox(root, "b"))
+    rec = pager.page(root, "bee", "a", "please look")
+    assert rec["to"] == "b" and rec["seq"] == max((r["seq"] for r in before), default=0) + 1
+    assert listen(root, "b", "sa", seconds=0.1, out=io.StringIO()) == 0  # another chat's session id
+    out = io.StringIO()
+    assert listen(root, "bee", "sb", seconds=2, out=out, poll=0.05) == 2
+    assert f"id={rec['id']}" in out.getvalue()
+    (taken,) = pager.wait(root, "b", 1)
+    reply = pager.page(root, "a", "b", "done", reply_to=taken["id"])
+    (got,) = pager.wait(root, "a", 1)
+    assert (got["id"], got["reply_to"], got["kind"], got["from"]) == (reply["id"], rec["id"], "reply", "b")
