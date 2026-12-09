@@ -781,6 +781,33 @@ def test_commit_checks_off_current_task_not_first_open(loop_root: Path) -> None:
     assert "- [ ] T002 later" in text
 
 
+def test_commit_keeps_crlf_tasks_file_line_endings(loop_root: Path) -> None:
+    """Check-off must write tasks.md back with the line endings it read.
+
+    Text-mode write_text on Windows turned each saved CRLF into CR CR LF, one more CR per
+    commit. Reading in text mode hides that (CR CR LF reads as two newlines), so compare bytes.
+    """
+    tasks = loop_root / "docs/specs/feature-x/tasks.md"
+    from hive_planner.spec_drift import SPEC_CREATION_TASKS_TAIL
+
+    body = "# tasks\n\n## Slice\n\n- [ ] T001 do the thing\n- [ ] T002 later\n" + SPEC_CREATION_TASKS_TAIL
+    tasks.write_bytes(body.replace("\n", "\r\n").encode("utf-8"))
+    _install_ready(loop_root)
+    coordinator_start(loop_root, "feature-x")
+    (loop_root / "src").mkdir()
+    (loop_root / "src" / "ok.py").write_text("x = 1\n", encoding="utf-8")
+    _pass_roles_to_reviewer(loop_root)
+    _write_result(loop_root, "T001", "reviewer", "pass")
+    coordinator_accept(loop_root, "reviewer")
+    report = coordinator_commit(loop_root)
+    assert report.ok is True
+    data = tasks.read_bytes()
+    assert b"\r\r" not in data
+    assert data.count(b"\r\n") == data.count(b"\n")
+    assert b"- [x] T001 do the thing\r\n" in data
+    assert b"- [ ] T002 later\r\n" in data
+
+
 def test_commit_ignores_unresolved_assumption_inside_a_fence(loop_root: Path) -> None:
     tasks = loop_root / "docs/specs/feature-x/tasks.md"
     from hive_planner.spec_drift import SPEC_CREATION_TASKS_TAIL

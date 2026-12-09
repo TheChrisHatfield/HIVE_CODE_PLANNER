@@ -2764,7 +2764,7 @@ def _restore_tasks_after_git_failure(
     original: str,
     staged: list[str],
 ) -> None:
-    tasks_path.write_text(original, encoding="utf-8")
+    tasks_path.write_text(original, encoding="utf-8", newline="")  # newlines as read: no CR added on Windows
     if staged:
         _git(root, "reset", "HEAD", "--", *[path.replace("\\", "/") for path in staged])
 
@@ -2816,7 +2816,9 @@ def coordinator_commit(root: Path) -> CoordinatorReport:
         raise CoordinatorError(str(exc), action="commit", feature=feature, task=current) from exc
 
     checked = _check_off_task(tasks_text, task_id, body)
-    tasks_path.write_text(checked, encoding="utf-8")
+    # newline="" keeps the line endings as read (_read_text returns them as saved); text mode on
+    # Windows would turn every saved \r\n into \r\r\n, one more \r on each commit.
+    tasks_path.write_text(checked, encoding="utf-8", newline="")
 
     to_add = _paths_for_commit(root, feature, state.baseline_dirty)
     if not to_add:
