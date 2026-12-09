@@ -264,9 +264,24 @@ def test_daemon_prunes_claims_of_closed_pages_only(tmp_path):
     pager.wait(root, "w5", timeout=0)
     pager.ack(root, "w5", done["seq"])
     assert _open_rec(root, still["id"])["status"] in pager.OPEN_STATES
+    pager.serve_once(root)  # both claims are younger than the grace period: nothing goes yet
+    assert len(list(pager_claims.claims_dir(root).iterdir())) == 2
+    old = time.time() - pager_claims.PRUNE_GRACE_S - 5
+    for entry in pager_claims.claims_dir(root).iterdir():
+        __import__("os").utime(entry, (old, old))
     pager.serve_once(root)
     assert sorted(p.name for p in pager_claims.claims_dir(root).iterdir()) == [f"{still['id']}.0"]
     assert [e["count"] for e in _events(root, "claims_pruned")] == [1]
+
+
+def test_prune_keeps_a_young_claim_of_a_page_it_has_not_seen(tmp_path):
+    """A page sent after prune read the mailboxes is not in its open ids; its fresh claim must survive."""
+    root = _root(tmp_path)
+    folder = pager_claims.claims_dir(root)
+    folder.mkdir(parents=True)
+    (folder / "abc123.0").write_text("{}", encoding="utf-8")  # no such page in any mailbox (yet)
+    assert pager_claims.prune(root) == 0 and (folder / "abc123.0").exists()
+    assert pager_claims.prune(root, grace_s=-1) == 1
 
 
 # --- TL72: trace events (R87, R65, R70) ---
@@ -501,3 +516,32 @@ def test_wake_text_with_many_pages_stays_short_and_leads_with_the_take_command(t
     assert lines[0].startswith("Take them with:") and lines[0].endswith("wait w5")
     assert sum(line.startswith("PAGE w5 ") for line in lines) == pager_listen.WAKE_LINES
     assert lines[-1] == f"and {200 - pager_listen.WAKE_LINES} more"
+
+
+def test_hooks_answer_quietly_when_the_claim_store_is_broken(tmp_path):
+    """A store error (here `wakes` is a file, not a folder) gives {} from W2 and exit 0 from W4, no traceback."""
+    root = _root(tmp_path)
+    pager.page(root, "w5", "b9", "hello")
+    folder = pager_claims.claims_dir(root)
+    folder.parent.mkdir(parents=True, exist_ok=True)
+    folder.write_text("not a folder", encoding="utf-8")
+    assert _stop_hook(root) == {}
+    hook = Path(__file__).resolve().parents[1] / "scripts" / "pager_listen_hook.py"
+    env = {**__import__("os").environ, "HIVE_PAGER_ROOT": str(root)}
+    done = subprocess.run([sys.executable, str(hook), "w5", "1"], input='{"session_id": "s1"}', env=env,
+                          capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0 and "Traceback" not in done.stderr
+    assert _events(root, "listen_start")  # it ran against this store, not the repo's
+
+
+def test_status_counts_a_live_listener_as_a_reader(tmp_path):
+    """R64, TL40(b): a slot with a live W4 listener and no watch is not offline, and the diagnosis says so."""
+    root = _root(tmp_path)
+    pager.page(root, "w5", "b9", "hello")
+    row = pager.status(root, "w5")["slots"][0]
+    assert row["offline"] is True and row["listener"] is False
+    beat = pager.store_paths(root)["store"] / "listen-w5.beat"
+    beat.write_text(json.dumps({"pid": -1, "at": time.time()}), encoding="utf-8")
+    row = pager.status(root, "w5")["slots"][0]
+    assert row["offline"] is False and row["listener"] is True
+    assert "idle listener (W4) is live" in row["diagnosis"]

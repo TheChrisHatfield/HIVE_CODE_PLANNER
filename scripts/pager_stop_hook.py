@@ -77,7 +77,7 @@ def main() -> int:
         # R72, D46: continue only for pages this path wins; a page the idle listener (W4) or a watch (W1)
         # already woke the chat for is not continued for again.
         won = pager_claims.claim_unread(ROOT, slot, "W2", prompt_id=str(payload.get("prompt_id") or ""))
-    except pager.PagerError:
+    except (pager.PagerError, OSError):  # a store that cannot be read or written: answer {}, never a traceback
         print(_reply(runtime, None))
         return 0
     if won:

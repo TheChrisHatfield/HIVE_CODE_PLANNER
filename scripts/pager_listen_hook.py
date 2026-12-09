@@ -10,10 +10,12 @@ The core logic lives in src/hive_planner/pager_listen.py; this file only wires s
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+REPO = Path(__file__).resolve().parent.parent
+ROOT = Path(os.environ.get("HIVE_PAGER_ROOT") or REPO)  # the store root; HIVE_PAGER_ROOT like the other hooks
 DEFAULT_SECONDS = 43000.0  # under the hook timeout (43200 s) so the listener exits on its own first
 
 
@@ -21,7 +23,7 @@ def main(argv: list[str]) -> int:
     if len(argv) < 2:
         sys.stderr.write("usage: pager_listen_hook.py <slot> [seconds]\n")
         return 1
-    sys.path.insert(0, str(ROOT / "src"))
+    sys.path.insert(0, str(REPO / "src"))
     from hive_planner import pager
     from hive_planner.pager_listen import listen, listener_live
 
@@ -51,8 +53,8 @@ def main(argv: list[str]) -> int:
         return listen(ROOT, argv[1], session_id, seconds=seconds, out=sys.stderr,
                       agent_id=str(payload.get("agent_id") or ""), prompt_id=str(payload.get("prompt_id") or ""),
                       input_keys=tuple(str(k) for k in payload))
-    except pager.PagerError:
-        return 0  # unknown slot or unreadable config: the hook must not block the session
+    except (pager.PagerError, OSError):
+        return 0  # unknown slot, unreadable config or store: the hook must not block the session
 
 
 if __name__ == "__main__":

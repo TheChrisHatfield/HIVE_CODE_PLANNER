@@ -1058,14 +1058,17 @@ def status(root: Path, name: str | None = None) -> dict:
         overdue =sum(1 for r in latest if r["status"] in ("pending", "overdue", "delivered")
                       and r.get("ack_by") and _parse(r["ack_by"]) < now)
         beat = _read_beat(root, slot, "heartbeat")
+        from hive_planner.pager_listen import listener_live  # R64, TL40(b): the W4 listener is a reader too
+        listening = listener_live(root, slot)
         rows.append({
             "slot": slot, "cursor": cursor,
             "unread": sum(1 for r in latest if _unread(r, cursor)),
             "open": sum(1 for r in latest if r["status"] in OPEN_STATES),
             "queued": sum(1 for r in latest if r["status"] == "queued"),
             "overdue": overdue,
-            "offline": slot not in RESERVED and not _fresh(beat, now),
-            "diagnosis": _diagnose(slot, cursor, latest, _fresh(beat, now), now),
+            "listener": listening,
+            "offline": slot not in RESERVED and not _fresh(beat, now) and not listening,
+            "diagnosis": _diagnose(slot, cursor, latest, _fresh(beat, now), now, listening),
         })
     bound = {row["slot"]: config["slots"][row["slot"]].get("session") for row in rows}
     if any(bound.values()):  # R92, TL78: one session listing per call, only when a slot is bound
@@ -1079,7 +1082,7 @@ def status(root: Path, name: str | None = None) -> dict:
                                       "alive": _fresh(daemon_beat, now)}}
 
 
-def _diagnose(slot: str, cursor: int, latest, watching: bool, now: dt.datetime) -> str:
+def _diagnose(slot: str, cursor: int, latest, watching: bool, now: dt.datetime, listening: bool = False) -> str:
     """Why a slot is or is not reachable, in one line. Pages reach an agent only through a reader:
     a `watch` Monitor in the agent's runtime (it prints PAGE lines) or the stop hook. A watcher
     started by this program has no reader, so it is never counted as one."""
@@ -1087,6 +1090,9 @@ def _diagnose(slot: str, cursor: int, latest, watching: bool, now: dt.datetime) 
         return "reserved slot: never woken"
     records = list(latest)
     unread = sum(1 for r in records if _unread(r, cursor))  # overdue pages are unread too: count once
+    if listening and not watching:  # R64, D45: the idle listener (W4) wakes the bound chat on its own
+        return (f"{unread} unread page(s); the idle listener (W4) is live and wakes the chat" if unread
+                else "idle listener (W4) live; nothing unread")
     if not watching and unread:
         return (f"{unread} page(s) waiting but no live reader: the agent's runtime must run "
                 f"`hive-pager watch {slot}` as a Monitor (or wire the stop hook); the daemon re-pages and "

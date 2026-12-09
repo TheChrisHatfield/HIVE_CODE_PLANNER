@@ -14,11 +14,13 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from pathlib import Path
 
 from hive_planner import pager
 
 WAKE_PATHS = ("W1", "W2", "W4", "W5", "W6")  # R96: armed watch, continuation, listener, mod, peer notice
+PRUNE_GRACE_S = 120.0  # a claim this young may belong to a page sent after prune read the mailboxes
 _SAFE_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")  # page ids are hex; anything else never reaches a file name
 
 
@@ -99,18 +101,26 @@ def _open_ids(root: Path) -> set[str] | None:
     return found
 
 
-def prune(root: Path) -> int:
-    """Remove the claims of pages that are closed (acked, cancelled) or gone. Returns how many were removed."""
+def prune(root: Path, grace_s: float = PRUNE_GRACE_S) -> int:
+    """Remove the claims of pages that are closed (acked, cancelled) or gone. Returns how many were removed.
+
+    Only claims older than `grace_s` go: the open ids are read first, so a page sent and claimed after that
+    read is not in them yet, and removing its claim would let a second path wake the chat again."""
     folder = claims_dir(root)
     if not folder.is_dir():
         return 0
     open_ids = _open_ids(root)
     if open_ids is None:
         return 0
+    cutoff = time.time() - grace_s
     removed = 0
     for entry in folder.iterdir():
         page_id = entry.name.rsplit(".", 1)[0]
-        if entry.is_file() and page_id not in open_ids:
+        try:
+            young = entry.stat().st_mtime > cutoff
+        except OSError:
+            continue
+        if entry.is_file() and page_id not in open_ids and not young:
             try:
                 entry.unlink()
                 removed += 1

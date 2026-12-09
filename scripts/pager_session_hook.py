@@ -43,7 +43,7 @@ def main(argv: list[str]) -> int:
     session_id = str(payload.get("session_id") or "")
     try:
         config, slot = pager._resolve(ROOT, argv[2])
-    except pager.PagerError:
+    except (pager.PagerError, OSError):
         return 0  # unknown slot or unreadable config: the hook must not block the session
     if not session_id or config["slots"][slot].get("session") != session_id:
         return 0  # not the bound chat

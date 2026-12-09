@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import pager
+from .hidden_process import hidden_process_kwargs
 
 ROW_KEYS = ("sessionId", "status", "name", "kind", "pid", "cwd", "startedAt")  # R92, observed on 2.1.337
 TIMEOUT_S = 10.0
@@ -33,7 +34,8 @@ def _run_agents() -> str | None:
         return None
     try:
         done = subprocess.run([exe, "agents", "--json"], capture_output=True, text=True, timeout=TIMEOUT_S,
-                              stdin=subprocess.DEVNULL)
+                              stdin=subprocess.DEVNULL, encoding="utf-8", errors="replace",
+                              **hidden_process_kwargs())  # the MCP server and GUI callers have no console
     except (OSError, subprocess.SubprocessError):
         return None
     return done.stdout if done.returncode == 0 else None
