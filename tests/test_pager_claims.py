@@ -350,3 +350,51 @@ def test_turn_hook_logs_turn_start_with_prompt_id_and_prints_nothing(tmp_path):
     assert _session_hook(root, "turn", {"session_id": "s1", "prompt_id": "p1", "agent_id": "a1"}) == ""
     assert _session_hook(root, "turn", {"session_id": "s1", "prompt_id": "p2"}) == ""
     assert [(e["session"], e["prompt_id"]) for e in _events(root, "turn_start")] == [("s1", "p2")]
+
+
+# --- TL73: page trace query (R88) ---
+
+def _stages(result: dict) -> list[str]:
+    return [e["event"] for e in result["events"]]
+
+
+def test_page_trace_names_turn_start_missing_after_a_listener_wake(tmp_path):
+    from hive_planner import pager_diag
+    root = _root(tmp_path)
+    rec = pager.page(root, "w5", "b9", "hello")
+    assert listen(root, "w5", "s1", seconds=2, out=io.StringIO(), poll=0.05) == 2
+    result = pager_diag.page_trace(root, rec["id"])
+    assert _stages(result) == ["page", "wake"] and result["missing"] == "turn_start"
+
+
+def test_page_trace_follows_a_page_to_its_ack(tmp_path):
+    from hive_planner import pager_diag
+    root = _root(tmp_path)
+    other = pager.page(root, "b9", "w5", "not this one")
+    rec = pager.page(root, "w5", "b9", "hello")
+    assert listen(root, "w5", "s1", seconds=2, out=io.StringIO(), poll=0.05) == 2
+    _session_hook(root, "turn", {"session_id": "s1", "prompt_id": "p9"})
+    (taken,) = pager.wait(root, "w5", 1)
+    pager.ack(root, "w5", taken["seq"])
+    result = pager_diag.page_trace(root, rec["id"])
+    assert _stages(result) == ["page", "wake", "turn_start", "take", "ack"] and result["missing"] is None
+    assert result["events"][2]["prompt_id"] == "p9"
+    assert pager_diag.page_trace(root, other["id"])["missing"] == "wake"
+
+
+def test_page_trace_does_not_expect_a_new_turn_after_a_continuation(tmp_path):
+    """W2 continues the turn that is ending, so no `turn_start` is expected after it."""
+    from hive_planner import pager_diag
+    root = _root(tmp_path)
+    rec = pager.page(root, "w5", "b9", "hello")
+    assert _stop_hook(root)["decision"] == "block"
+    assert pager_diag.page_trace(root, rec["id"])["missing"] == "take"
+
+
+def test_diag_page_cli_and_unknown_page(tmp_path, capsys):
+    root = _root(tmp_path)
+    rec = pager.page(root, "w5", "b9", "hello")
+    assert pager.main(["--root", str(root), "diag", "--page", rec["id"]]) == 0
+    assert json.loads(capsys.readouterr().out)["missing"] == "wake"
+    from hive_planner import pager_diag
+    assert pager_diag.page_trace(root, "nope") == {"page": "nope", "events": [], "missing": "page"}

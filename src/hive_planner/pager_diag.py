@@ -137,6 +137,41 @@ def trace(root: Path, slot: str, limit: int = 60) -> list[dict]:
     return rows[-limit:]
 
 
+PAGE_STAGES = ("page", "wake", "turn_start", "take", "ack")
+_TURN_PATHS = ("W4", "W5", "W6")  # paths that start a new turn; W1 notifies and W2 continues the same turn
+
+
+def page_trace(root: Path, page_id: str) -> dict:
+    """R88: one page's events in log order, and the first stage it is missing (None when complete).
+
+    A line belongs to the page when its `id` is the page id or `take` lists it in `ids`. `turn_start` carries
+    no page id, so it joins by slot: the first `turn_start` on the page's slot after the winning `wake` line.
+    It is expected only when that wake's path starts a turn (W4, W5, W6)."""
+    log = pager.store_paths(root)["pager_log"]
+    lines = log.read_text(encoding="utf-8", errors="replace").splitlines() if log.exists() else []
+    events, wake = [], None
+    for line in lines:
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        name = rec.get("event")
+        if rec.get("id") == page_id or (name == "take" and page_id in (rec.get("ids") or [])):
+            events.append(rec)
+            if name == "wake" and wake is None:
+                wake = rec
+        elif (name == "turn_start" and wake is not None and rec.get("slot") == wake.get("slot")
+              and not any(e.get("event") == "turn_start" for e in events)):
+            events.append(rec)
+    seen = {e.get("event") for e in events}
+    expected = [s for s in PAGE_STAGES
+                if s != "turn_start" or wake is None or wake.get("path") in _TURN_PATHS]
+    missing = next((s for s in expected if s not in seen), None)
+    return {"page": page_id, "events": events, "missing": missing}
+
+
 # --- analysis: read a store and say what is wrong (or suspicious) ----------------------
 
 SEVERITY = {"error": 0, "warn": 1, "info": 2}

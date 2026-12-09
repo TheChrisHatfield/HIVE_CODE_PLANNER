@@ -1407,6 +1407,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("archive", help="regenerate archive/AGENTS_CM.md")
     diag_p = sub.add_parser("diag", help="daemon lifecycle and errors; with --slot, every audit line for one slot")
     diag_p.add_argument("--slot", default=None)
+    diag_p.add_argument("--page", default=None, help="one page's events in order and its first missing stage (R88)")
     diag_p.add_argument("--analyze", action="store_true", help="read-only health check of the whole store")
     brief_p = sub.add_parser("brief", help="runtime brief for a slot: how to arm and use the reader")
     brief_p.add_argument("slot", nargs="?")
@@ -1473,6 +1474,8 @@ def main(argv: list[str] | None = None) -> int:
 
             if args.analyze:
                 payload = pager_diag.analyze(root)
+            elif args.page:
+                payload = pager_diag.page_trace(root, args.page)
             else:
                 payload = ({"trace": pager_diag.trace(root, _resolve(root, args.slot)[1])} if args.slot
                            else pager_diag.report(root))
