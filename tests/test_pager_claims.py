@@ -420,3 +420,41 @@ def test_routing_chain_from_sender_to_aliased_slot_and_back(tmp_path, monkeypatc
     reply = pager.page(root, "a", "b", "done", reply_to=taken["id"])
     (got,) = pager.wait(root, "a", 1)
     assert (got["id"], got["reply_to"], got["kind"], got["from"]) == (reply["id"], rec["id"], "reply", "b")
+
+
+# --- TL78: session list reader (R92, D41) ---
+
+_AGENTS_FIXTURE = json.dumps([
+    {"cwd": "D:/x", "kind": "interactive", "name": "agent06", "pid": 11, "sessionId": "s1",
+     "startedAt": "2026-12-09T00:00:00Z", "status": "idle", "transcript": "never kept"},
+    {"cwd": "D:/y", "kind": "background", "name": "other", "pid": 12, "sessionId": "s2", "status": "busy"},
+])
+
+
+def test_agents_rows_keep_documented_keys_only():
+    from hive_planner import pager_sessions
+    rows = pager_sessions.parse_agents(_AGENTS_FIXTURE)
+    assert [r["sessionId"] for r in rows] == ["s1", "s2"] and "transcript" not in rows[0]
+    assert pager_sessions.parse_agents("not json") is None and pager_sessions.parse_agents("{}") is None
+
+
+def test_session_status_from_agents_and_registry_fallback(tmp_path):
+    from hive_planner import pager_sessions
+    listing = pager_sessions.list_sessions(run=lambda: _AGENTS_FIXTURE)
+    assert pager_sessions.session_status("s1", listing) == {"status": "idle", "source": "agents"}
+    assert pager_sessions.session_status("gone", listing)["status"] == "not_listed"
+    reg = tmp_path / "sessions"
+    reg.mkdir()
+    (reg / "11.json").write_text(json.dumps({"sessionId": "s1", "pid": 11, "status": "busy"}), encoding="utf-8")
+    fallback = pager_sessions.list_sessions(run=lambda: None, sessions_dir=reg)
+    assert pager_sessions.session_status("s1", fallback) == {"status": "busy", "source": "registry"}
+
+
+def test_status_shows_the_bound_session_state(tmp_path, monkeypatch):
+    from hive_planner import pager_sessions
+    root = _root(tmp_path)
+    calls = []
+    monkeypatch.setattr(pager_sessions, "_run_agents", lambda: calls.append(1) or _AGENTS_FIXTURE)
+    rows = {r["slot"]: r for r in pager.status(root)["slots"]}
+    assert rows["w5"]["session"] == {"status": "idle", "source": "agents"}
+    assert "session" not in rows["b9"] and calls == [1]  # one listing per call

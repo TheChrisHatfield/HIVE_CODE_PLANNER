@@ -1045,6 +1045,13 @@ def status(root: Path, name: str | None = None) -> dict:
             "offline": slot not in RESERVED and not _fresh(beat, now),
             "diagnosis": _diagnose(slot, cursor, latest, _fresh(beat, now), now),
         })
+    bound = {row["slot"]: config["slots"][row["slot"]].get("session") for row in rows}
+    if any(bound.values()):  # R92, TL78: one session listing per call, only when a slot is bound
+        from hive_planner import pager_sessions
+        listing = pager_sessions.list_sessions()
+        for row in rows:
+            if bound[row["slot"]]:
+                row["session"] = pager_sessions.session_status(bound[row["slot"]], listing)
     daemon_beat = _read_beat(root, "daemon", "heartbeat")
     return {"slots": rows, "daemon": {"heartbeat": "present" if daemon_beat else None,
                                       "alive": _fresh(daemon_beat, now)}}
