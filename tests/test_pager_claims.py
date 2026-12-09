@@ -550,7 +550,7 @@ def test_page_cli_peer_notice_flag(tmp_path, monkeypatch, capsys):
 # --- TL69: wake text under the output cap (R79, R68) ---
 
 def test_wake_text_with_many_pages_stays_short_and_leads_with_the_take_command(tmp_path):
-    from hive_planner import pager_listen
+    """R100 replaced the 20-line list: one PAGE line (the oldest) and a count of the rest."""
     (tmp_path / pager.CONFIG_NAME).write_text(
         '[timing]\nwake_rate = 1000\ndaily_wake_budget = 1000\ndepth_limit = 500\n[slots.w5]\nsession = "s1"\n[slots.b9]\n',
         encoding="utf-8")
@@ -560,10 +560,11 @@ def test_wake_text_with_many_pages_stays_short_and_leads_with_the_take_command(t
     assert listen(tmp_path, "w5", "s1", seconds=10, out=out, poll=0.05) == 2
     text = out.getvalue()
     lines = text.splitlines()
-    assert len(text) < 2000
-    assert lines[0].startswith("Take them with:") and lines[0].endswith("wait w5")
-    assert sum(line.startswith("PAGE w5 ") for line in lines) == pager_listen.WAKE_LINES
-    assert lines[-1] == f"and {200 - pager_listen.WAKE_LINES} more"
+    assert len(text) < 500
+    assert lines[0].startswith("Take it with:") and lines[0].endswith("wait w5 --one")
+    assert sum(line.startswith("PAGE w5 ") for line in lines) == 1
+    assert "id=" in lines[1] and "seq=1 " in lines[1]  # the oldest page
+    assert lines[-1].startswith("199 more waiting")
 
 
 def test_hooks_answer_quietly_when_the_claim_store_is_broken(tmp_path):
@@ -726,7 +727,7 @@ def test_archive_keeps_one_line_per_record(tmp_path):
 
 def test_wake_prompt_uses_the_configured_wait_timeout(tmp_path):
     (tmp_path / pager.CONFIG_NAME).write_text('[timing]\nwait_timeout_s = 45\n[slots.w5]\n', encoding="utf-8")
-    assert "wait w5 --timeout 45`" in pager._wake_prompt(tmp_path, "w5")
+    assert "wait w5 --one --timeout 45`" in pager._wake_prompt(tmp_path, "w5")  # R100: one page per take
 
 
 def test_claim_wake_waits_for_a_queued_page(tmp_path):

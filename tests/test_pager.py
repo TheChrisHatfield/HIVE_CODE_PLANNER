@@ -1047,7 +1047,7 @@ def test_mcp_wait_default_timeout_is_the_config_wait_timeout(tmp_path, monkeypat
     root = _cfg(tmp_path, timing={"wait_timeout_s": 7})
     (root / "pyproject.toml").write_text('[project]\nname = "scratch"\n', encoding="utf-8")
     seen = []
-    monkeypatch.setattr(pager, "wait", lambda r, slot, timeout: seen.append(timeout) or [])
+    monkeypatch.setattr(pager, "wait", lambda r, slot, timeout, one=False: seen.append(timeout) or [])
     mcp_server._tool_pager_wait({"root": str(root), "slot": "w5"})
     mcp_server._tool_pager_wait({"root": str(root), "slot": "w5", "timeout": 0})
     assert seen == [7.0, 0.0]
@@ -1567,3 +1567,29 @@ def test_analyze_passes_a_healthy_store(tmp_path):
     report = pager_diag.analyze(root)
     assert report["verdict"] == "PASS"
     assert report["counts"]["error"] == 0
+
+
+def test_mcp_wait_one_takes_one_page_and_reports_the_rest(tmp_path):
+    """R100: pager_wait takes one page by default, like `wait --json`; all=true takes the rest."""
+    from hive_planner import mcp_server
+    root = _cfg(tmp_path)
+    (root / "pyproject.toml").write_text('[project]\nname = "scratch"\n', encoding="utf-8")
+    for body in ("one", "two", "three"):
+        pager.page(root, "w5", "b9", body)
+    out = mcp_server._tool_pager_wait({"root": str(root), "slot": "w5", "timeout": 1})
+    assert [p["body"] for p in out["pages"]] == ["one"] and out["more"] == 2
+    out = mcp_server._tool_pager_wait({"root": str(root), "slot": "w5", "all": True, "timeout": 1})
+    assert [p["body"] for p in out["pages"]] == ["two", "three"] and "more" not in out
+
+
+def test_cli_wait_takes_one_page_by_default_and_all_with_the_flag(tmp_path, capsys):
+    """R100: plain `wait` is one page (a card); `--all` takes every unread page; both flags refuse."""
+    root = _cfg(tmp_path)
+    for body in ("one", "two", "three"):
+        pager.page(root, "w5", "b9", body)
+    assert pager.main(["--root", str(root), "wait", "w5", "--timeout", "1"]) == 0
+    card = capsys.readouterr().out
+    assert card.startswith("PAGE seq=") and "| one" in card and "2 more waiting" in card
+    assert pager.main(["--root", str(root), "--json", "wait", "w5", "--all", "--timeout", "1"]) == 0
+    assert [p["body"] for p in json.loads(capsys.readouterr().out)["pages"]] == ["two", "three"]
+    assert pager.main(["--root", str(root), "wait", "w5", "--one", "--all", "--timeout", "1"]) == 1

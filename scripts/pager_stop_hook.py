@@ -86,7 +86,9 @@ def main() -> int:
         print(_reply(runtime, None))
         return 0
     if won:
-        reason = f"{len(won)} unread page(s) on slot {slot}; run `hive-pager wait {slot}` and handle them"
+        # R100: one page at a time, each from its own short card
+        reason = (f"{len(won)} unread page(s) on slot {slot}; run `hive-pager wait {slot} --one` and handle that "
+                  "page, then the next the same way")
         print(_reply(runtime, reason))
     else:
         print(_reply(runtime, None))

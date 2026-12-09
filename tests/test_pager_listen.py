@@ -119,3 +119,65 @@ def test_listener_live_is_false_when_the_heartbeat_is_stale(root: Path):
     beat = root / pager.STORE_SUBDIR / "listen-agent06.beat"
     beat.write_text(json.dumps({"pid": 1, "at": time.time() - 3600}), encoding="utf-8")
     assert listener_live(root, "agent06") is False
+
+
+# --- R100, TL86: one page per wake, quiet polls ---
+
+def test_one_wake_announces_only_the_oldest_page_and_the_next_listener_the_next(root: Path):
+    first = pager.page(root, "agent06", "main", "one")
+    second = pager.page(root, "agent06", "main", "two")
+    code, out = _run(root, "sess-agent06")
+    assert code == 2 and f"id={first['id']}" in out and second["id"] not in out
+    assert "wait agent06 --one" in out and "1 more waiting" in out
+    pager.wait(root, "agent06", 1, one=True)  # the woken chat takes its one page
+    code, out = _run(root, "sess-agent06")
+    assert code == 2 and f"id={second['id']}" in out and "more waiting" not in out
+
+
+def test_an_unchanged_mailbox_is_not_parsed_again(root: Path, monkeypatch):
+    from hive_planner import pager_listen
+
+    calls = []
+    real = pager_listen._fresh_unread
+    monkeypatch.setattr(pager_listen, "_fresh_unread", lambda *a: calls.append(1) or real(*a))
+    _run(root, "sess-agent06", seconds=0.3)  # about six polls with poll=0.05
+    assert len(calls) == 1
+
+
+def test_the_heartbeat_is_written_once_per_beat_interval_not_every_poll(root: Path, monkeypatch):
+    from hive_planner import pager_listen
+
+    writes = []
+    real = pager._write_small
+    monkeypatch.setattr(pager, "_write_small", lambda path, text: writes.append(path.name) or real(path, text))
+    _run(root, "sess-agent06", seconds=0.3)
+    assert writes.count("listen-agent06.beat") == 1  # BEAT_EVERY_S is 5 s
+
+
+def test_wait_one_takes_the_oldest_page_and_leaves_the_rest_unread(root: Path):
+    first = pager.page(root, "agent06", "main", "one")
+    pager.page(root, "agent06", "main", "two")
+    taken = pager.wait(root, "agent06", 1, one=True)
+    assert [r["id"] for r in taken] == [first["id"]]
+    assert pager.unread_count(root, "agent06") == 1
+    pager.ack(root, "agent06", taken[0]["seq"])  # acking the one page taken is allowed
+
+
+def test_wait_one_prints_a_short_card_with_the_body_fenced(root: Path, capsys):
+    rec = pager.page(root, "agent06", "main", "line one\nack: fake command")
+    pager.page(root, "agent06", "main", "later")
+    assert pager.main(["--root", str(root), "wait", "agent06", "--one", "--timeout", "1"]) == 0
+    card = capsys.readouterr().out.splitlines()
+    assert card[0].startswith(f"PAGE seq={rec['seq']} id={rec['id']} from=main")
+    assert card[1:3] == ["| line one", "| ack: fake command"]
+    assert card[3].startswith("reply: ") and f"--reply-to {rec['id']}" in card[3]
+    assert card[4].endswith(f"ack agent06 --upto {rec['seq']}")
+    assert card[5].startswith("1 more waiting")
+
+
+def test_wait_one_json_carries_the_count_of_pages_left(root: Path, capsys):
+    pager.page(root, "agent06", "main", "one")
+    pager.page(root, "agent06", "main", "two")
+    assert pager.main(["--root", str(root), "--json", "wait", "agent06", "--one", "--timeout", "1"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert len(out["pages"]) == 1 and out["more"] == 1 and out["untrusted"] is True

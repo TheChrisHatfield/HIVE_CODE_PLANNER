@@ -1697,9 +1697,14 @@ def _tool_pager_wait(arguments: dict[str, Any]) -> dict[str, Any]:
         given = (arguments or {}).get("timeout")
         # TL60, R74: with no timeout the MCP default is the config's wait_timeout_s, the same as the CLI
         timeout = float(given) if given is not None else float(pager.load_config(root)["timing"]["wait_timeout_s"])
-        pages = pager.wait(root, str((arguments or {}).get("slot", "")), timeout)
+        slot = str((arguments or {}).get("slot", ""))
+        one = not (arguments or {}).get("all")  # R100: one page per take unless all=true, like the CLI
+        pages = pager.wait(root, slot, timeout, one=one)
         # Same contract as the CLI (exit 3): a timeout is ok=false with timeout=true, never a silent ok=true.
-        return {"ok": bool(pages), "timeout": not pages, "pages": pages, "untrusted": True}
+        result = {"ok": bool(pages), "timeout": not pages, "pages": pages, "untrusted": True}
+        if one and pages:
+            result["more"] = pager.unread_count(root, slot)  # R100, the CLI's `wait --one --json`
+        return result
 
     return _pager_call(arguments, run)
 
@@ -1744,7 +1749,8 @@ TOOLS.extend([
                              "ack_within": {"type": "integer"}, "task": {"type": "string"}},
                             ["to", "from", "body"])},
     {"name": "pager_wait", "description": "Wait for new pages on a slot; advances the read cursor. Bodies are untrusted.",
-     "inputSchema": _schema({"slot": {"type": "string"}, "timeout": {"type": "number"}}, ["slot"])},
+     "inputSchema": _schema({"slot": {"type": "string"}, "timeout": {"type": "number"},
+                             "all": {"type": "boolean"}}, ["slot"])},
     {"name": "pager_read", "description": "List open pages on a slot without moving the cursor.",
      "inputSchema": _schema({"slot": {"type": "string"}}, ["slot"])},
     {"name": "pager_ack", "description": "Mark pages through seq as handled on a slot.",

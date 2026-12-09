@@ -24,8 +24,8 @@ from typing import TextIO
 from . import pager, pager_claims
 
 BEAT_STALE_S = 15.0  # a heartbeat older than this belongs to a dead listener
+BEAT_EVERY_S = 5.0  # TL86: a third of BEAT_STALE_S, so a live listener never reads as stale
 POLL_S = 1.0
-WAKE_LINES = 20  # TL69: PAGE lines in one wake text; the rest are counted
 
 
 def _json_read(path: Path) -> dict:
@@ -68,6 +68,19 @@ def _fresh_unread(root: Path, slot: str, woke_seq: int) -> list[dict]:
     cursor = pager.read_cursor(root, slot)
     return sorted((r for r in pager.latest_states(records).values()
                    if pager._unread(r, cursor) and r["seq"] > woke_seq), key=lambda r: r["seq"])
+
+
+def _signature(root: Path, slot: str) -> tuple:
+    """TL86: size and mtime of the mailbox and the read cursor. Unchanged means no new unread page, so the poll
+    skips the parse. A missed cursor-only change is harmless: a moved cursor never adds an unread page."""
+    sig = []
+    for path in (pager.slot_mailbox(root, slot), pager._state_file(root, slot, "cursor")):
+        try:
+            st = path.stat()
+            sig.append((st.st_size, st.st_mtime_ns))
+        except OSError:
+            sig.append(None)
+    return tuple(sig)
 
 
 def slot_for_session(root: Path, hint: str, session_id: str) -> str:
@@ -125,32 +138,41 @@ def listen(root: Path, slot_name: str, session_id: str, *, seconds: float, out: 
     deadline = clock() + seconds
     try:
         noted = False
+        beat_at = None
+        seen = None
         while clock() < deadline:
             # R98, D45: a live watch does not stop the listener (a killed watch leaves a fresh-looking beat for
             # up to 60 s); the wake claim (R97) gives one wake. The first sighting is noted for the trace only.
-            if not noted and reader_live(root, slot):
-                pager._log(root, "listen_note", slot=slot, session=session_id, reason="reader_live")
-                noted = True
-            pager._write_small(beat, json.dumps({"pid": me, "at": time.time()}))
+            now = clock()
+            if beat_at is None or now - beat_at >= BEAT_EVERY_S:  # TL86: beat and trace look once per beat
+                pager._write_small(beat, json.dumps({"pid": me, "at": time.time()}))
+                beat_at = now
+                if not noted and reader_live(root, slot):
+                    pager._log(root, "listen_note", slot=slot, session=session_id, reason="reader_live")
+                    noted = True
+            sig = _signature(root, slot)
+            if sig == seen:
+                time.sleep(poll)  # TL86: nothing written since the last look
+                continue
+            seen = sig
             try:
                 fresh = _fresh_unread(root, slot, woke)
             except pager.PagerError:
                 fresh = []  # a corrupt mailbox is reported by status; keep listening
             if fresh:
-                pager._write_small(state, json.dumps({"woke_seq": fresh[-1]["seq"]}))
-                woke = fresh[-1]["seq"]
-                # R97: wake only for pages whose claim this listener wins; another path already woke the rest
-                fresh = [rec for rec in fresh if pager_claims.claim(root, slot, rec, "W4", **trace)["won"]]
-            if fresh:
-                # TL69, R79: the take command first, then at most WAKE_LINES page lines, so the wake text stays
-                # far under the hook output cap however many pages wait
-                out.write(f'Take them with: py -3.11 -m hive_planner.pager --root "{root}" wait {slot}\n')
-                for rec in fresh[:WAKE_LINES]:
-                    out.write(f"PAGE {slot} seq={rec['seq']} id={rec['id']} from={rec['from']}\n")
-                if len(fresh) > WAKE_LINES:
-                    out.write(f"and {len(fresh) - WAKE_LINES} more\n")
-                out.flush()
-                return end("woke", 2)
+                # R100: one page per wake, like a pager. The oldest page this listener wins the claim for (R97)
+                # is announced; the rest stay unannounced, so the next listener wakes the chat for the next one.
+                won = next((rec for rec in fresh if pager_claims.claim(root, slot, rec, "W4", **trace)["won"]), None)
+                woke = won["seq"] if won else fresh[-1]["seq"]
+                pager._write_small(state, json.dumps({"woke_seq": woke}))
+                if won:
+                    more = sum(1 for rec in fresh if rec["seq"] > woke)
+                    out.write(f'Take it with: py -3.11 -m hive_planner.pager --root "{root}" wait {slot} --one\n')
+                    out.write(f"PAGE {slot} seq={won['seq']} id={won['id']} from={won['from']}\n")
+                    if more:
+                        out.write(f"{more} more waiting; each one pages you after this one\n")
+                    out.flush()
+                    return end("woke", 2)
             time.sleep(poll)
         return end("deadline", 0)
     finally:
