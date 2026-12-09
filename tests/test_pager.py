@@ -205,7 +205,7 @@ def test_timing_keys_from_the_defaults_table_are_accepted():
     """TL57: the four keys in the spec's Defaults table are config keys, with the table's defaults."""
     assert {k: pager.parse_config({})["timing"][k] for k in
             ("wait_timeout_s", "watch_timeout_s", "serve_interval_s", "lock_wait_s")} == {
-        "wait_timeout_s": 60, "watch_timeout_s": 3600, "serve_interval_s": 5, "lock_wait_s": 5}
+        "wait_timeout_s": 60, "watch_timeout_s": 1800, "serve_interval_s": 5, "lock_wait_s": 5}
     timing = {"wait_timeout_s": 7, "watch_timeout_s": 8, "serve_interval_s": 9, "lock_wait_s": 2}
     assert {k: v for k, v in pager.parse_config({"timing": timing})["timing"].items() if k in timing} == timing
 
@@ -1022,9 +1022,20 @@ def test_bound_session_cannot_send_as_another_slot(tmp_path, monkeypatch):
 def test_brief_gives_a_late_agent_everything_it_needs(tmp_path):
     root = _cfg(tmp_path)
     text = pager.brief(root, "w5")
-    for needle in ("read w5", "watch w5 --timeout 3600", "PAGE w5 seq=N", "WATCH-END w5",
+    for needle in ("read w5", "watch w5 --timeout 1800", "timeout_ms=1800000", "PAGE w5 seq=N", "WATCH-END w5",
                    "wait w5", "--reply-to", "ack w5 --upto", "untrusted"):
         assert needle in text, needle
+
+
+def test_brief_watch_timeout_follows_the_config_and_the_monitor_ceiling(tmp_path):
+    """TL64: the brief's --timeout is the configured watch_timeout_s; timeout_ms never passes 1800000 (S23)."""
+    assert pager.DEFAULTS["watch_timeout_s"] * 1000 <= pager.MONITOR_MAX_MS
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    short = pager.brief(_cfg(tmp_path / "a", timing={"watch_timeout_s": 600}), "w5")
+    assert "--timeout 600 " in short and "timeout_ms=600000" in short
+    long = pager.brief(_cfg(tmp_path / "b", timing={"watch_timeout_s": 7200}), "w5")
+    assert "--timeout 7200 " in long and "timeout_ms=1800000" in long
 
 
 def test_watch_cli_prints_watch_end_when_it_exits(tmp_path, capsys):

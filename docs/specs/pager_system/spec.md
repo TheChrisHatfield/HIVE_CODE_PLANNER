@@ -369,7 +369,7 @@ Every numeric default in this spec, plan, and tasks is defined here. Other docum
 | `daily_wake_budget` | 200 | R51 wakes per slot per day |
 | `archive_review_mb` | 50 | D4 archive size to revisit |
 | `wait_timeout_s` | 60 | `wait` and `wait-reply` CLI timeout (exit 3 on timeout); config key, read by the CLI (TL57) |
-| `watch_timeout_s` | 3600 | `watch` Monitor lifetime (W1); config key, read by the CLI (TL57) The Monitor tool's own `timeout_ms` (default 300000 ms) and its effective maximum (1800000 ms) are set by the Monitor call, not by `--timeout`, so a 3600 s value ends the watch at 30 min at most and the brief must set `timeout_ms` (TL64). |
+| `watch_timeout_s` | 1800 | `watch` Monitor lifetime (W1); config key, read by the CLI (TL57). The Monitor tool's own `timeout_ms` (default 300000 ms, effective maximum 1800000 ms, S23) ends the watch on its own, so the default matches that ceiling and `brief` prints `--timeout <watch_timeout_s>` with `timeout_ms=<min(watch_timeout_s*1000, 1800000)>` (TL64). A longer value still ends at 30 min; W4 covers the idle chat after that. |
 | `serve_interval_s` | 5 | `serve` daemon cycle (D15); config key, read by the CLI (TL57) |
 | `lock_wait_s` | 5 | R3 bounded retry for the per-slot lock; config key, read by the slot lock (cached on the config file); the code constant applies when the key is not set (TL57) |
 

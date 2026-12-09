@@ -44,7 +44,7 @@ DEFAULTS: dict[str, int] = {
     "daily_wake_budget": 200,
     "archive_review_mb": 50,
     "wait_timeout_s": 60,  # `wait` and `wait-reply` CLI timeout (R80)
-    "watch_timeout_s": 3600,  # `watch` lifetime (W1); the Monitor call has its own timeout_ms (TL64)
+    "watch_timeout_s": 1800,  # `watch` lifetime (W1); at most the Monitor's own 1800000 ms ceiling (TL64, S23)
     "serve_interval_s": 5,  # daemon cycle (D15)
     "lock_wait_s": 5,  # per-slot lock bounded retry (R3); LOCK_WAIT_S below when the config does not set it
 }
@@ -61,6 +61,7 @@ WAKE_LOCK = "_wake"
 _SLOT_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 SLOT_KEYS = ("aliases", "display", "wake", "session", "wake_path")  # R99: any other slot key is refused
 WAKE_PATHS = ("listen", "mod")  # R96: the slot's idle path, W4 (Stop-hook listener) or W5 (mod)
+MONITOR_MAX_MS = 1800000  # S23: the Monitor tool's effective timeout_ms ceiling
 DEFAULT_WAKE_PATH = "listen"  # W4 stays the v1 idle path (D42)
 SCHEMA_VERSION = 1
 LOCK_WAIT_S = 5.0  # bounded retry for the per-slot lock (R3)
@@ -1318,14 +1319,16 @@ def brief(root: Path, slot: str) -> str:
     An agent that cannot read Hive docs can run `hive-pager brief <slot>` and follow it. The arm step
     is the one that wakes it: pages reach a session only through a live reader (a watch Monitor).
     """
-    _, name = _resolve(root, slot)
+    config, name = _resolve(root, slot)
     cmd = f'py -3.11 -m hive_planner.pager --root "{root.resolve()}"'  # absolute: works from any directory
+    watch_s = int(config["timing"]["watch_timeout_s"])
+    monitor_ms = min(watch_s * 1000, MONITOR_MAX_MS)  # TL64: the Monitor call ends the watch on its own timeout_ms
     return "\n".join([
         f"hive-pager runtime brief for slot {name}",
         "Every command below names your slot, so none depends on shell state.",
         f"1. Catch up on pages sent while you were not reading: {cmd} read {name}",
         "2. Optional for an armed chat: a Monitor watch (not needed to be woken; the idle listener W4 wakes an idle chat):",
-        f"   {cmd} watch {name} --timeout 3600",
+        f"   {cmd} watch {name} --timeout {watch_s}   (Monitor timeout_ms={monitor_ms}; its default is 300000)",
         f"   Each new page prints one line: PAGE {name} seq=N id=ID from=SENDER",
         f"   If the Monitor ends it prints WATCH-END {name}. Do not re-arm for wake; the listener covers idle chats.",
         f"3. On a PAGE line, or when read shows pages: {cmd} wait {name}   (takes the pages)",
