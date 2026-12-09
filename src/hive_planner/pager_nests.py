@@ -1,0 +1,263 @@
+"""Nests: each repo's pager is a Nest, and Nests page each other (spec pager_system, R108).
+
+A Nest holds a repo's slots and clusters. Its name is `[nest] name`, or the repo folder's name made into a
+slot-style name. Nests on one machine are linked by folder: `[nests.<peer>] root = "<the other repo>"`. A
+link must go both ways: a Nest takes a page only from a peer it lists, whose listed folder is the folder the
+page really came from, so one Nest cannot pose as another.
+
+Addresses: `<peer>:<cluster>` reaches that cluster in the other Nest (through its gateway, R107); `<peer>`
+alone reaches the other Nest's gateway (`[nest] gateway`, a cluster or slot). A single slot in another Nest
+can be paged only as an answer: when it is the page's reply target and the other Nest's outbox shows that
+slot sent the page being answered to this Nest. Nests are sealed from each other the way silos are.
+
+Delivery writes the page into the other repo's mailboxes with that repo's config, so its own listener wakes
+its agent. Each send is noted in the sender's outbox (store/nests/outbox.jsonl): the answer check above uses
+it, and `wait-reply --id` still works because the answer's reply_to is the id the sender was given. The
+copies carry `from_nest` (and `from_cluster` with `--as`), and the card's reply line answers across.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import re
+from pathlib import Path
+
+from . import pager, pager_onboard
+
+_NEST_LOCK = "_nests"
+
+
+def _outbox(root: Path) -> Path:
+    return pager.store_paths(root)["store"] / "nests" / "outbox.jsonl"
+
+
+def nest_name(root: Path, config: dict | None = None) -> str:
+    """This repo's Nest name: [nest] name, else the folder's name in slot-name form."""
+    config = config or pager.load_config(root)
+    if config["nest"]["name"]:
+        return config["nest"]["name"]
+    raw = re.sub(r"[^a-z0-9_-]+", "-", Path(root).resolve().name.lower()).strip("-_")
+    raw = re.sub(r"^[^a-z]+", "", raw)[:32].rstrip("-_")
+    return raw or "nest"
+
+
+def _same_folder(a: Path | str, b: Path | str) -> bool:
+    return os.path.normcase(str(Path(a).resolve())) == os.path.normcase(str(Path(b).resolve()))
+
+
+def _peer_view(root: Path, me: str, name: str, body: dict) -> dict:
+    """What this Nest knows of one linked peer: reachable, its real name, and whether it links back."""
+    peer_root = Path(body["root"])
+    view = {"nest": name, "root": body["root"], "reachable": False, "name_matches": False, "links_back": False}
+    if not (peer_root / pager.CONFIG_NAME).is_file():
+        return view
+    try:
+        theirs = pager.load_config(peer_root)
+    except pager.PagerError as exc:
+        return {**view, "error": str(exc)}
+    back = theirs["nests"].get(me)
+    return {**view, "reachable": True, "name_matches": nest_name(peer_root, theirs) == name,
+            "links_back": bool(back) and _same_folder(back["root"], root)}
+
+
+def show(root: Path) -> dict:
+    config = pager.load_config(root)
+    me = nest_name(root, config)
+    return {"nest": me, "root": str(Path(root).resolve()), "gateway": config["nest"]["gateway"],
+            "clusters": sorted(config["clusters"]),
+            "peers": [_peer_view(root, me, n, b) for n, b in sorted(config["nests"].items())]}
+
+
+def _write_peer(root: Path, peer: str, peer_root: Path | None) -> None:
+    def change(text: str, config: dict) -> str:
+        if peer_root is None:
+            if peer not in config["nests"]:
+                raise pager.PagerError(f"no linked Nest {peer!r}")
+            return pager_onboard.remove_table_text(text, peer, "nests")
+        return pager_onboard.set_key_text(text, "nests", peer, "root", json.dumps(peer_root.as_posix()))
+
+    with pager._slot_lock(root, pager_onboard._CONFIG_LOCK):
+        config = pager.load_config(root)
+        pager_onboard._write_config(root, change(pager_onboard._read_text(root), config))
+
+
+def link(root: Path, peer: str, peer_root: str | Path, *, both: bool = False) -> dict:
+    """Link this Nest to the Nest in another repo folder. With `both`, the other repo links back too."""
+    pager._check_slot_name(peer)
+    peer_root = Path(peer_root).resolve()
+    if not (peer_root / pager.CONFIG_NAME).is_file():
+        raise pager.PagerError(f"{peer_root} holds no {pager.CONFIG_NAME}; it is not a Nest yet")
+    if _same_folder(peer_root, root):
+        raise pager.PagerError("a Nest cannot link to itself")
+    theirs = nest_name(peer_root)
+    if theirs != peer:
+        raise pager.PagerError(f"the Nest in {peer_root} is called {theirs!r}, not {peer!r}")
+    me = nest_name(root)
+    _write_peer(root, peer, peer_root)
+    if both:
+        _write_peer(peer_root, me, Path(root).resolve())
+    pager._log(root, "nest_link", peer=peer, peer_root=peer_root.as_posix(), both=both)
+    return {"nest": me, "linked": peer, "root": peer_root.as_posix(), "both": both,
+            "peer": _peer_view(root, me, peer, {"root": peer_root.as_posix()})}
+
+
+def unlink(root: Path, peer: str) -> dict:
+    _write_peer(root, peer, None)
+    pager._log(root, "nest_unlink", peer=peer)
+    return {"unlinked": peer}
+
+
+def configure(root: Path, *, name: str | None = None, gateway: str | None = None,
+              clear_gateway: bool = False) -> dict:
+    """Set this Nest's name or gateway. Renaming breaks peers' links until they link the new name."""
+    def change(text: str) -> str:
+        if name is not None:
+            text = pager_onboard.set_key_text(text, "nest", "", "name", json.dumps(pager._check_slot_name(name)))
+        if clear_gateway:
+            text = pager_onboard.set_key_text(text, "nest", "", "gateway", None)
+        elif gateway is not None:
+            text = pager_onboard.set_key_text(text, "nest", "", "gateway", json.dumps(gateway))
+        return text
+
+    with pager._slot_lock(root, pager_onboard._CONFIG_LOCK):
+        pager_onboard._write_config(root, change(pager_onboard._read_text(root)))
+    return show(root)
+
+
+# --- sending ----------------------------------------------------------------------
+
+
+def parse_address(address: str) -> tuple[str, str | None]:
+    peer, _, target = address.partition(":")
+    return peer, (target or None)
+
+
+def is_address(root: Path, address: str) -> bool:
+    """`peer:target`, or a bare linked Nest's name that is not also a local slot or cluster (local wins)."""
+    if ":" in address:
+        return True
+    cfg = pager.load_config(root)
+    return address in cfg["nests"] and address not in cfg["slots"] and address not in cfg["clusters"]
+
+
+def _note_sent(root: Path, rows: list[dict]) -> None:
+    path = _outbox(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with pager._slot_lock(root, _NEST_LOCK):
+        with open(path, "ab") as fh:
+            fh.write("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows).encode("utf-8"))
+
+
+def _sent_by(root: Path, page_id: str) -> dict | None:
+    """The outbox row for a page this Nest delivered elsewhere, or None."""
+    try:
+        lines = _outbox(root).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if row.get("id") == page_id:
+            return row
+    return None
+
+
+def _target(remote_root: Path, remote: dict, me: str, target: str | None, reply_to: str | None) -> tuple[str, str]:
+    """('cluster' | 'slot', name) in the other Nest, or a refusal (R108 sealing)."""
+    gateway = remote["nest"]["gateway"]
+    if target is None:
+        if not gateway:
+            raise pager.PagerError(f"the other Nest has no gateway; page <nest>:<cluster> "
+                                   f"(clusters: {', '.join(sorted(remote['clusters'])) or 'none'})")
+        target = gateway
+    if target in remote["clusters"]:
+        return "cluster", target
+    slot = remote["_names"].get(target)
+    if slot is None or slot in pager.RESERVED:
+        raise pager.PagerError(f"the other Nest has no cluster or slot {target!r}")
+    if gateway and remote["_names"].get(gateway) == slot:
+        return "slot", slot
+    sent = _sent_by(remote_root, reply_to) if reply_to else None
+    if sent and sent.get("from") == slot and sent.get("to_nest") == me:
+        return "slot", slot  # an answer to the slot that paged this Nest
+    raise pager.PagerError("Nests reach each other's clusters or gateway, not single agents: page "
+                           "<nest>:<cluster> (a single agent only as the answer to its own page)")
+
+
+def send(root: Path, address: str, sender: str, body: str, *, as_cluster: str | None = None,
+         reply_to: str | None = None, **kwargs) -> dict:
+    """Page another Nest (R108). Returns what was delivered there, with the ids the sender may wait on."""
+    if kwargs.get("after"):
+        raise pager.PagerError("--after names a page in one Nest; it cannot cross to another")
+    config = pager.load_config(root)
+    me = nest_name(root, config)
+    peer, target = parse_address(address)
+    link_row = config["nests"].get(peer)
+    if link_row is None:
+        raise pager.PagerError(f"no linked Nest {peer!r}; link it with `nest link {peer} <folder>`")
+    remote_root = Path(link_row["root"])
+    if not (remote_root / pager.CONFIG_NAME).is_file():
+        raise pager.PagerError(f"linked Nest {peer!r} is not reachable at {remote_root}")
+    remote = pager.load_config(remote_root)
+    if nest_name(remote_root, remote) != peer:
+        raise pager.PagerError(f"the Nest at {remote_root} is no longer called {peer!r}")
+    back = remote["nests"].get(me)
+    if not back or not _same_folder(back["root"], root):
+        raise pager.PagerError(f"Nest {peer!r} does not take pages from {me!r}: it must link back "
+                               f"(`nest link {me} {Path(root).resolve().as_posix()}` in that repo, or link --both)")
+    from_slot = pager.resolve_slot(config, sender)
+    bound = pager.bound_slot()
+    if bound and from_slot != bound:
+        raise pager.PagerError(f"HIVE_PAGER_SLOT is {bound!r}; this session may not send as {from_slot!r}")
+    if as_cluster is not None:
+        if as_cluster not in config["clusters"] or from_slot not in config["clusters"][as_cluster]["expanded"]:
+            raise pager.PagerError(f"{from_slot!r} is not inside cluster {as_cluster!r}, so it cannot send as it")
+    thread = None
+    if reply_to:
+        _, parent = pager._lookup(root, reply_to)
+        if parent.get("from_nest") != peer:
+            raise pager.PagerError(f"page {reply_to!r} did not come from Nest {peer!r}")
+        thread = parent.get("thread") or parent["id"]
+    kind, name = _target(remote_root, remote, me, target, reply_to)
+    common = dict(reply_to=reply_to, thread=thread, from_nest=me, **kwargs)
+    if kind == "cluster":
+        from hive_planner import pager_clusters
+        out = pager_clusters.page_cluster(remote_root, name, from_slot, body, as_cluster=as_cluster, **common)
+        records = out["records"]
+        skipped = out["skipped"]
+    else:
+        records = [pager.page(remote_root, name, from_slot, body, from_cluster=as_cluster, **common)]
+        skipped = []
+    now = pager._iso(pager._now())
+    _note_sent(root, [{"id": r["id"], "from": from_slot, "to_nest": peer, "to": r["to"], "thread": r["thread"],
+                       "ts": now} for r in records])
+    pager._log(root, "nest_send", to_nest=peer, target=name, ids=[r["id"] for r in records], **{"from": from_slot})
+    pager._log(remote_root, "nest_receive", from_nest=me, target=name, ids=[r["id"] for r in records])
+    return {"nest": peer, "target": name, "kind": kind, "records": records, "skipped": skipped}
+
+
+def prune_outbox(root: Path, cutoff: dt.datetime, dry_run: bool = False) -> int:
+    """Drop outbox rows older than `cutoff` (R105 history_days). Returns how many (would) go."""
+    path = _outbox(root)
+    if not path.is_file():
+        return 0
+    with pager._slot_lock(root, _NEST_LOCK):
+        lines = path.read_text(encoding="utf-8").splitlines()
+        keep = []
+        for line in lines:
+            try:
+                when = pager._parse_or_none(json.loads(line).get("ts"))
+            except ValueError:
+                when = None
+            if when is None or when >= cutoff:
+                keep.append(line)
+        gone = len(lines) - len(keep)
+        if gone and not dry_run:
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_bytes("".join(line + "\n" for line in keep).encode("utf-8"))
+            os.replace(tmp, path)
+    return gone

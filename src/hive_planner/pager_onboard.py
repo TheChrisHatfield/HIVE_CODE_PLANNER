@@ -43,8 +43,14 @@ def current_session(given: str | None = None) -> str:
     return session
 
 
+def _dotted(table: str, name: str) -> str:
+    """The table path: [<table>.<name>], or [<table>] itself when name is empty (R108 [nest])."""
+    return f"{table}.{name}" if name else table
+
+
 def _header(name: str, table: str = "slots") -> re.Pattern:
-    return re.compile(rf"^\s*\[\s*{table}\.{re.escape(name)}\s*\]\s*(#.*)?$")
+    path = re.escape(_dotted(table, name)).replace("\\.", "\\s*\\.\\s*")
+    return re.compile(rf"^\s*\[\s*{path}\s*\]\s*(#.*)?$")
 
 
 def _table_span(lines: list[str], name: str, table: str = "slots") -> tuple[int, int] | None:
@@ -92,7 +98,7 @@ def set_key_text(text: str, table: str, name: str, key: str, literal: str | None
             return text
         while lines and not lines[-1].strip():
             lines.pop()
-        lines += ([""] if lines else []) + [f"[{table}.{name}]", f"{key} = {literal}"]
+        lines += ([""] if lines else []) + [f"[{_dotted(table, name)}]", f"{key} = {literal}"]
         return nl.join(lines) + nl
     start, end = span
     body = _key_lines(lines, start, end, key)

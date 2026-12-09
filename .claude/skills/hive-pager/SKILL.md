@@ -56,6 +56,17 @@ give the page to one ready member.
   card shows `from_cluster=`, its `reply:` line already answers as your cluster.
 - If you are your cluster's gateway, pass outside work on inside with `PAGER page <your cluster> ...`.
 
+## Nests (other repos)
+
+Each repo's pager is a Nest, and its clusters are the Nest's groups. Nests page each other only when they are
+linked both ways.
+- `PAGER nest show`: this Nest's name and gateway, and each linked Nest (reachable, name, links back).
+- `PAGER page <nest>:<cluster> --from <your slot> --body "..."` reaches that cluster through its gateway; a bare
+  `<nest>` reaches that Nest's gateway cluster. Add `--as <your cluster>` to speak for your cluster.
+- You cannot page one agent in another Nest. A card that shows `from_nest=` has a `reply:` line that
+  answers across on the same thread; use it as written.
+- Link or unlink Nests (`PAGER nest link <name> <folder> --both`, `PAGER nest unlink <name>`) only when asked.
+
 ## Leave and clean up
 
 - `PAGER leave` removes this chat's binding. The slot and its mail stay.

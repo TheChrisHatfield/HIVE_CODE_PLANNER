@@ -1685,6 +1685,10 @@ def _tool_pager_page(arguments: dict[str, Any]) -> dict[str, Any]:
                        operator_confirm=bool(args.get("operator_confirm", False)),
                        ack_within=None if args.get("ack_within") is None else int(args["ack_within"]),
                        task=_optional_str(args.get("task")))  # R35: the same arguments as the CLI
+        from hive_planner import pager_nests
+        if pager_nests.is_address(root, to):  # R108: another repo's Nest, as the CLI
+            return pager_nests.send(root, to, str(args.get("from", "")), str(args.get("body", "")),
+                                    as_cluster=_optional_str(args.get("as")), **options)
         if to in pager.load_config(root)["clusters"]:  # R106: a group send, as the CLI
             from hive_planner import pager_clusters
             return pager_clusters.page_cluster(root, to, str(args.get("from", "")), str(args.get("body", "")),
@@ -1820,6 +1824,29 @@ def _tool_pager_cluster(arguments: dict[str, Any]) -> dict[str, Any]:
     return _pager_call(arguments, run)
 
 
+def _tool_pager_nest(arguments: dict[str, Any]) -> dict[str, Any]:
+    """R108: this repo's Nest, by `action`: show, link, unlink, set."""
+    from hive_planner import pager, pager_nests
+
+    def run(root: Path) -> dict[str, Any]:
+        args = arguments or {}
+        action = str(args.get("action", "show"))
+        if action == "show":
+            return pager_nests.show(root)
+        if action == "link":
+            return pager_nests.link(root, str(args.get("peer", "")), str(args.get("folder", "")),
+                                    both=bool(args.get("both")))
+        if action == "unlink":
+            return pager_nests.unlink(root, str(args.get("peer", "")))
+        if action == "set":
+            return pager_nests.configure(root, name=_optional_str(args.get("name")),
+                                         gateway=_optional_str(args.get("gateway")),
+                                         clear_gateway=bool(args.get("clear_gateway")))
+        raise pager.PagerError(f"unknown nest action {action!r}")
+
+    return _pager_call(arguments, run)
+
+
 def _tool_pager_prune(arguments: dict[str, Any]) -> dict[str, Any]:
     from hive_planner import pager_prune
 
@@ -1851,6 +1878,12 @@ TOOLS.extend([
                              "slots": {"type": "array", "items": {"type": "string"}}, "mode": {"type": "string"},
                              "silo": {"type": "boolean"}, "gateway": {"type": "string"},
                              "clear_gateway": {"type": "boolean"}, "session": {"type": "string"}}, ["action"])},
+    {"name": "pager_nest", "description": "This repo's Nest (all its clusters) and links to other repos' Nests. "
+                                          "action: show, link (peer, folder, both), unlink, set (name, gateway). "
+                                          "Page another Nest with pager_page to '<nest>:<cluster>'.",
+     "inputSchema": _schema({"action": {"type": "string"}, "peer": {"type": "string"}, "folder": {"type": "string"},
+                             "both": {"type": "boolean"}, "name": {"type": "string"}, "gateway": {"type": "string"},
+                             "clear_gateway": {"type": "boolean"}}, ["action"])},
     {"name": "pager_prune", "description": "Pager cleanup plan (stale bindings, retired slots, orphan files); "
                                            "apply=true carries it out.",
      "inputSchema": _schema({"apply": {"type": "boolean"}, "idle_days": {"type": "integer"}})},
@@ -1882,6 +1915,7 @@ _HANDLERS.update({
     "pager_roster": _tool_pager_roster,
     "pager_prune": _tool_pager_prune,
     "pager_cluster": _tool_pager_cluster,
+    "pager_nest": _tool_pager_nest,
     "pager_page": _tool_pager_page,
     "pager_wait": _tool_pager_wait,
     "pager_read": _tool_pager_read,

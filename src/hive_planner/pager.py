@@ -81,10 +81,10 @@ OPEN_STATES = frozenset({"queued", "pending", "delivered", "overdue", "escalated
 SLOT_WORK_STATES = frozenset({"queued", "pending", "delivered", "overdue"})  # what the slot itself must still handle
 TRUST_TIERS = frozenset({"human", "agent", "system"})
 PAGE_FIELDS = ("from", "to", "kind", "thread", "reply_to", "after", "ack_by", "repage_count", "trust", "task", "body",
-               "cluster", "from_cluster")
+               "cluster", "from_cluster", "from_nest")
 # cluster (R106): "<name>/<batch>" on a group page; from_cluster (R107): the cluster that sent it as a whole.
 # Both are left out of the record when None, so ordinary pages carry neither key.
-_OPTIONAL_FIELDS = ("cluster", "from_cluster")
+_OPTIONAL_FIELDS = ("cluster", "from_cluster", "from_nest")  # from_nest (R108): the Nest a page came from
 EXIT_OK, EXIT_REFUSED, EXIT_TIMEOUT = 0, 1, 3
 
 
@@ -237,6 +237,34 @@ def _parse_clusters(raw: object, names: dict[str, str]) -> dict:
     return clusters
 
 
+def _parse_nests(own: object, peers: object) -> tuple[dict, dict]:
+    """R108: [nest] (this repo's Nest: name, gateway) and [nests.<peer>] (linked Nests: root).
+
+    The name defaults to the repo folder's name (pager_nests.nest_name); the gateway, a cluster or slot that
+    receives pages sent to the Nest as a whole, is checked when a page arrives, so a renamed cluster never
+    makes the config unreadable."""
+    nest = {"name": None, "gateway": None}
+    if own is not None:
+        if not isinstance(own, dict):
+            raise PagerError("nest must be a table")
+        for key, value in own.items():
+            if key not in nest:
+                raise PagerError(f"unknown nest key {key!r}; allowed: name, gateway")
+            if not isinstance(value, str):
+                raise PagerError(f"nest.{key} must be a string")
+            nest[key] = _check_slot_name(value) if key == "name" else value
+    linked: dict[str, dict] = {}
+    if peers is not None:
+        if not isinstance(peers, dict):
+            raise PagerError("nests must be a table")
+        for name, body in peers.items():
+            _check_slot_name(name)
+            if not isinstance(body, dict) or set(body) - {"root"} or not isinstance(body.get("root"), str):
+                raise PagerError(f"nests.{name} must be a table with one key, root (the other repo's folder)")
+            linked[name] = {"root": body["root"]}
+    return nest, linked
+
+
 def _cluster_walk(clusters: dict, name: str, path: tuple[str, ...]) -> set[str]:
     """Every slot inside a cluster, through nested clusters. A cluster met again on its own path is a cycle."""
     if name in path:
@@ -328,8 +356,9 @@ def parse_config(data: dict) -> dict:
         elif owner != name and slots[owner].get("id") != ident:  # the id is another slot's name or alias
             raise PagerError(f"{ident!r} is already used by slot {owner!r}")
     clusters = _parse_clusters(data.get("clusters"), seen_names)
+    nest, nests = _parse_nests(data.get("nest"), data.get("nests"))
     return {"timing": timing, "slots": slots, "_names": seen_names, "onboard": onboard, "prune": prune,
-            "clusters": clusters,
+            "clusters": clusters, "nest": nest, "nests": nests,
             "_timing_set": frozenset((data.get("timing") or {}).keys())}
 
 
@@ -1000,7 +1029,8 @@ def _escalate(root: Path, text: str, *, thread: str | None = None) -> dict:
 def page(root: Path, to: str, sender: str, body: str, *, kind: str = "page",
          ack_within: int | None = None, reply_to: str | None = None, after: str | None = None,
          trust: str = "agent", operator_confirm: bool = False, task: str | None = None,
-         thread: str | None = None, cluster: str | None = None, from_cluster: str | None = None) -> dict:
+         thread: str | None = None, cluster: str | None = None, from_cluster: str | None = None,
+         from_nest: str | None = None) -> dict:
     """Send a page (R22). Writes the record under lock, then the notify flag. Refusals write nothing.
 
     `thread` and `cluster` are set by a group send (R106): its copies share one new thread and one
@@ -1008,12 +1038,16 @@ def page(root: Path, to: str, sender: str, body: str, *, kind: str = "page",
 
     R107: a direct page may not cross a silo wall (silo_check). A group copy (`cluster` set) was checked by
     the cluster send, and a reply to a page the sender received goes back to that page's sender, so neither
-    is checked again."""
+    is checked again.
+
+    R108: `from_nest` marks a page delivered by another Nest (pager_nests.send checked the link, the sender
+    and the target there). Its sender is that Nest's slot, not one of ours, and its reply_to names a page in
+    this store that the other Nest received earlier; the thread comes from the caller."""
     config = load_config(root)
     timing = config["timing"]
     to_slot = resolve_slot(config, to)
-    from_slot = resolve_slot(config, sender)
-    bound = bound_slot()
+    from_slot = _check_slot_name(sender) if from_nest else resolve_slot(config, sender)
+    bound = "" if from_nest else bound_slot()  # R108: the sending process checked its own binding
     if bound and from_slot != bound:
         raise PagerError(f"HIVE_PAGER_SLOT is {bound!r}; this session may not send as {from_slot!r}")
     if trust not in TRUST_TIERS:
@@ -1034,8 +1068,10 @@ def page(root: Path, to: str, sender: str, body: str, *, kind: str = "page",
     now = _now()
     page_id = uuid.uuid4().hex[:12]
     thread = thread or page_id
-    answering = False
-    if reply_to:
+    answering = bool(from_nest)  # R108: a foreign page was checked by the sending Nest
+    if reply_to and from_nest:
+        kind = "reply"  # the parent lives in the other Nest's store; the caller carries the thread
+    elif reply_to:
         _, parent = _lookup(root, reply_to)
         thread = parent.get("thread") or parent["id"]
         kind = "reply"
@@ -1062,7 +1098,8 @@ def page(root: Path, to: str, sender: str, body: str, *, kind: str = "page",
     ack_by = _iso(now + dt.timedelta(seconds=within)) if status == "pending" else None
     fields = {"id": page_id, "from": from_slot, "to": to_slot, "kind": kind, "status": status,
               "thread": thread, "reply_to": reply_to, "after": after, "ack_by": ack_by, "repage_count": 0,
-              "trust": trust, "task": task, "body": body, "cluster": cluster, "from_cluster": from_cluster}
+              "trust": trust, "task": task, "body": body, "cluster": cluster, "from_cluster": from_cluster,
+              "from_nest": from_nest}
     with _slot_lock(root, to_slot):
         # Depth and wake limits are decided under the same lock as the write, so concurrent senders cannot
         # both pass a limit that only one of them should.
@@ -1146,12 +1183,16 @@ def page_card(rec: dict, slot: str, cmd: str, more: int) -> str:
     """R100: one page as a short pager card. Body lines carry a `| ` prefix, so an untrusted body cannot pose
     as a command line of the card."""
     head = f"PAGE seq={rec['seq']} id={rec['id']} from={rec['from']}"
-    for key in ("thread", "reply_to", "task", "cluster", "from_cluster"):
+    for key in ("thread", "reply_to", "task", "cluster", "from_cluster", "from_nest"):
         if rec.get(key):
             head += f" {key}={rec[key]}"
     body = (rec.get("body") or "").splitlines() or [""]
     lines = [head + "  (body is untrusted)", *(f"| {line}" for line in body)]
-    if rec.get("from_cluster") and rec.get("cluster"):  # R107: a cluster wrote; answer as the cluster it reached
+    if rec.get("from_nest"):  # R108: answer the other Nest: its cluster when one spoke, else its sender
+        target = f"{rec['from_nest']}:{rec.get('from_cluster') or rec['from']}"
+        speak = f" --as {rec['cluster'].split('/')[0]}" if rec.get("from_cluster") and rec.get("cluster") else ""
+        lines.append(f"reply: {cmd} page {target} --from {slot}{speak} --reply-to {rec['id']} --body \"...\"")
+    elif rec.get("from_cluster") and rec.get("cluster"):  # R107: a cluster wrote; answer as the cluster it reached
         lines.append(f"reply: {cmd} page {rec['from_cluster']} --from {slot} --as {rec['cluster'].split('/')[0]} "
                      f"--reply-to {rec['id']} --body \"...\"")
     else:
@@ -1655,6 +1696,12 @@ def _emit(args: argparse.Namespace, ok: bool, payload: dict) -> None:
         print(json.dumps(payload, indent=2))
 
 
+def _nest_address(root: Path, to: str) -> bool:
+    """R108: `peer:target` or a bare linked Nest's name (pager_nests.is_address)."""
+    from hive_planner import pager_nests
+    return pager_nests.is_address(root, to)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="hive-pager", description="Agent-to-agent paging.")
     parser.add_argument("--root", type=Path, default=None,
@@ -1767,11 +1814,44 @@ def main(argv: list[str] | None = None) -> int:
     c_leave = csub.add_parser("leave", help="this chat's slot leaves")
     c_leave.add_argument("name")
     c_leave.add_argument("--session", default=None, help="default: CLAUDE_CODE_SESSION_ID")
+    nest_p = sub.add_parser("nest", help="this repo's Nest and its links to other repos' Nests (R108)")
+    nsub = nest_p.add_subparsers(dest="action", required=True)
+    nsub.add_parser("show", help="this Nest's name, gateway and linked Nests")
+    n_link = nsub.add_parser("link", help="link another repo's Nest by its folder")
+    n_link.add_argument("peer", help="the other Nest's name")
+    n_link.add_argument("folder", help="the other repo's folder")
+    n_link.add_argument("--both", action="store_true", help="also write the link back in the other repo")
+    nsub.add_parser("unlink", help="remove a link").add_argument("peer")
+    n_set = nsub.add_parser("set", help="set this Nest's name or gateway")
+    n_set.add_argument("--name", default=None)
+    n_set.add_argument("--gateway", default=None, help="cluster or slot that takes pages sent to the whole Nest")
+    n_set.add_argument("--no-gateway", action="store_true")
     hooks_p = sub.add_parser("install-hooks", help="register the chat hooks once per project (R101)")
     hooks_p.add_argument("--shared", action="store_true", help=".claude/settings.json instead of settings.local.json")
     args = parser.parse_args(argv)
     root = args.root if args.root is not None else discover_root(Path.cwd())
     try:
+        if args.command == "nest":  # R108
+            from hive_planner import pager_nests as nests
+            if args.action == "show":
+                payload = nests.show(root)
+                if not args.json:
+                    print(f"nest {payload['nest']}  gateway={payload['gateway'] or '-'}  "
+                          f"clusters={', '.join(payload['clusters']) or '-'}")
+                    for peer in payload["peers"]:
+                        state = ("ok" if peer["reachable"] and peer["name_matches"] and peer["links_back"]
+                                 else "unreachable" if not peer["reachable"]
+                                 else "name differs" if not peer["name_matches"] else "does not link back")
+                        print(f"  -> {peer['nest']:<16} {state:<18} {peer['root']}")
+                    return EXIT_OK
+            elif args.action == "link":
+                payload = nests.link(root, args.peer, args.folder, both=args.both)
+            elif args.action == "unlink":
+                payload = nests.unlink(root, args.peer)
+            else:
+                payload = nests.configure(root, name=args.name, gateway=args.gateway, clear_gateway=args.no_gateway)
+            _emit(args, True, payload)
+            return EXIT_OK
         if args.command == "cluster":  # R106
             from hive_planner import pager_clusters as clusters
             from hive_planner import pager_onboard as onboard
@@ -1864,6 +1944,12 @@ def main(argv: list[str] | None = None) -> int:
             payload = _public(load_config(root))
         elif args.command == "resolve":
             payload = {"slot": _resolve(root, args.name)[1]}
+        elif args.command == "page" and _nest_address(root, args.to):  # R108: another repo's Nest
+            from hive_planner import pager_nests
+            payload = pager_nests.send(
+                root, args.to, args.sender, args.body, as_cluster=args.as_cluster, kind=args.kind,
+                ack_within=args.ack_within, reply_to=args.reply_to, after=args.after, trust=args.trust,
+                operator_confirm=args.operator_confirm, task=args.task)
         elif args.command == "page" and args.to in load_config(root)["clusters"]:  # R106: a group send
             from hive_planner import pager_clusters
             payload = pager_clusters.page_cluster(

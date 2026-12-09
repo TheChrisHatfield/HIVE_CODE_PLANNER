@@ -33,7 +33,7 @@ import time
 import tomllib
 from pathlib import Path
 
-from . import pager, pager_claims, pager_onboard
+from . import pager, pager_claims, pager_nests, pager_onboard
 
 LOG_MAX_BYTES = 5 * 1024 * 1024
 _STORE_FILE = re.compile(r"^(listen|wake|watch)-([a-z][a-z0-9_-]{0,31})\.(beat|json|log)$")
@@ -236,6 +236,11 @@ def plan(root: Path, *, idle_days: int | None = None, now: float | None = None, 
         "expired": sorted(str(p.relative_to(store["store"])).replace("\\", "/")
                           for p in _expired(root, now - settings["history_days"] * 86400)),
         "claims": pager_claims.prune(root, dry_run=True),
+        # R108: outbox rows past history_days; linked Nests whose folder is gone (reported, never unlinked)
+        "outbox": pager_nests.prune_outbox(root, dt.datetime.fromtimestamp(
+            now - settings["history_days"] * 86400, dt.timezone.utc), dry_run=True),
+        "unreachable_nests": sorted(n for n, b in config["nests"].items()
+                                    if not (Path(b["root"]) / pager.CONFIG_NAME).is_file()),
         "rotate_log": log.is_file() and log.stat().st_size > LOG_MAX_BYTES,
     }
 
@@ -308,6 +313,7 @@ def apply(root: Path, *, now: float | None = None, **kwargs) -> dict:
         except OSError:
             pass
     claims = pager_claims.prune(root)
+    outbox = pager_nests.prune_outbox(root, now_dt - dt.timedelta(days=settings["history_days"]))
     rotated = False
     log = pager.store_paths(root)["pager_log"]
     if steps["rotate_log"]:
@@ -318,7 +324,7 @@ def apply(root: Path, *, now: float | None = None, **kwargs) -> dict:
             pass
     result = {"scope": steps["scope"], "dangling": steps["dangling"], "unbound": [r["slot"] for r in steps["unbind"] if r["slot"] not in retired],
               "retired": sorted(retired), "compacted": compacted, "files": removed, "expired": expired,
-              "claims": claims, "rotated_log": rotated}
+              "claims": claims, "outbox": outbox, "rotated_log": rotated}
     pager._log(root, "prune", **result)
     return result
 
@@ -369,6 +375,10 @@ def plan_text(steps: dict) -> str:
         lines.append(f"  wake claims of closed pages: {steps['claims']}")
     for row in steps["dangling"]:
         lines.append(f"  cluster {row['cluster']}: drop members that name no slot ({', '.join(row['members'])})")
+    if steps["outbox"]:
+        lines.append(f"  Nest outbox rows older than history_days: {steps['outbox']}")
+    if steps["unreachable_nests"]:
+        lines.append(f"  linked Nests not reachable (check or unlink): {', '.join(steps['unreachable_nests'])}")
     if steps["rotate_log"]:
         lines.append(f"  rotate pager.log (over {LOG_MAX_BYTES // (1024 * 1024)} MB)")
     if len(lines) == 1:

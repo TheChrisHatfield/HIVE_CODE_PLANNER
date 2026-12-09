@@ -251,10 +251,11 @@ def _pick(root: Path, config: dict, name: str, entries: list[str], sender: str) 
     return choice
 
 
-def route(root: Path, config: dict, name: str, sender: str) -> list[str]:
-    """The slots one send to cluster `name` reaches (R106, R107). See the module docstring."""
+def route(root: Path, config: dict, name: str, sender: str | None) -> list[str]:
+    """The slots one send to cluster `name` reaches (R106, R107). See the module docstring. A sender of None
+    is outside every cluster here: a page from another Nest (R108)."""
     body = config["clusters"][name]
-    inside = sender in body["expanded"]
+    inside = sender is not None and sender in body["expanded"]
     if body["gateway"] and not inside:
         return [body["gateway"]]
     entries = [m for m in body["members"] if m != sender]
@@ -271,29 +272,33 @@ def route(root: Path, config: dict, name: str, sender: str) -> list[str]:
 
 
 def page_cluster(root: Path, name: str, sender: str, body: str, *, as_cluster: str | None = None,
-                 **kwargs) -> dict:
-    """Send one page to a cluster. Returns the copies written and the members skipped with why."""
+                 from_nest: str | None = None, **kwargs) -> dict:
+    """Send one page to a cluster. Returns the copies written and the members skipped with why.
+
+    With `from_nest` (R108) the page comes from another Nest: the sender and `as_cluster` are that Nest's
+    (checked there), and routing treats the sender as outside every cluster here."""
     config = pager.load_config(root)
     if name not in config["clusters"]:
         raise pager.PagerError(f"no cluster {name!r}")
-    from_slot = pager.resolve_slot(config, sender)
-    if as_cluster is not None:
+    from_slot = pager._check_slot_name(sender) if from_nest else pager.resolve_slot(config, sender)
+    if as_cluster is not None and not from_nest:
         if as_cluster not in config["clusters"]:
             raise pager.PagerError(f"no cluster {as_cluster!r} to send as")
         if from_slot not in config["clusters"][as_cluster]["expanded"]:
             raise pager.PagerError(f"{from_slot!r} is not inside cluster {as_cluster!r}, so it cannot send as it")
         if as_cluster == name:
             raise pager.PagerError(f"to reach your own cluster, page {name!r} without --as")
-    targets = route(root, config, name, from_slot)
+    targets = route(root, config, name, None if from_nest else from_slot)
     if not targets:
         raise pager.PagerError(f"cluster {name!r} has no member to page (the sender is not paged by its own send)")
     batch = uuid.uuid4().hex[:6]
-    thread = None if kwargs.get("reply_to") else uuid.uuid4().hex[:12]
+    thread = kwargs.pop("thread", None) or (None if kwargs.get("reply_to") and not from_nest
+                                            else uuid.uuid4().hex[:12])
     records, skipped = [], []
     for slot in targets:
         try:
             records.append(pager.page(root, slot, sender, body, thread=thread, cluster=f"{name}/{batch}",
-                                      from_cluster=as_cluster, **kwargs))
+                                      from_cluster=as_cluster, from_nest=from_nest, **kwargs))
         except pager.PagerError as exc:
             skipped.append({"slot": slot, "error": str(exc)})
     if not records:
