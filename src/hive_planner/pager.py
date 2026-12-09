@@ -1546,9 +1546,39 @@ def main(argv: list[str] | None = None) -> int:
     brief_p.add_argument("slot", nargs="?")
     import_p = sub.add_parser("import", help="one-time import of an AGENTS_CM.md file")
     import_p.add_argument("file", type=Path)
+    join_p = sub.add_parser("join", help="bind a slot to this chat, creating it if needed (R101)")
+    join_p.add_argument("slot")
+    join_p.add_argument("--session", default=None, help="default: CLAUDE_CODE_SESSION_ID")
+    join_p.add_argument("--force", action="store_true", help="take over a bound slot, or move from this chat's slot")
+    leave_p = sub.add_parser("leave", help="remove this chat's slot binding (mail stays)")
+    leave_p.add_argument("--session", default=None, help="default: CLAUDE_CODE_SESSION_ID")
+    hooks_p = sub.add_parser("install-hooks", help="register the chat hooks once per project (R101)")
+    hooks_p.add_argument("--shared", action="store_true", help=".claude/settings.json instead of settings.local.json")
     args = parser.parse_args(argv)
     root = args.root if args.root is not None else discover_root(Path.cwd())
     try:
+        if args.command in ("join", "leave", "install-hooks"):  # R101: onboarding lives in pager_onboard
+            from hive_planner import pager_onboard as onboard
+            if args.command == "install-hooks":
+                payload = onboard.install_hooks(root, shared=args.shared)
+                if not args.json:
+                    print(f"hooks in {payload['settings']}: added {', '.join(payload['added']) or 'none'}; "
+                          f"already there {', '.join(payload['kept']) or 'none'}")
+                    if payload["added"]:
+                        print("Approve them in /hooks. Chats load hooks when they start, so start a new chat "
+                              "(or restart a running one) before it joins.")
+                    return EXIT_OK
+            elif args.command == "leave":
+                payload = {"left": onboard.leave(root, onboard.current_session(args.session))}
+            else:
+                payload = onboard.join(root, args.slot, onboard.current_session(args.session), force=args.force)
+                hooks = onboard.hooks_installed(root)
+                if not args.json:
+                    print(onboard.join_text(root, payload, hooks))
+                    return EXIT_OK
+                payload["hooks"] = hooks
+            _emit(args, True, payload)
+            return EXIT_OK
         for flag, key in (("timeout", "watch_timeout_s" if args.command == "watch" else "wait_timeout_s"),
                           ("interval", "serve_interval_s")):
             if getattr(args, flag, False) is None:  # flag exists and was not given: the config decides (TL57)
@@ -1651,4 +1681,9 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # `python -m hive_planner.pager` runs this file as __main__, while pager_onboard and pager_claims import
+    # hive_planner.pager: a second copy whose PagerError the __main__ copy's handler would not catch (a
+    # traceback instead of exit 1). Running the imported module's main keeps one PagerError class.
+    from hive_planner import pager as _pager
+
+    raise SystemExit(_pager.main())

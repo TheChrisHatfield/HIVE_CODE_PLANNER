@@ -1,0 +1,250 @@
+"""One-command onboarding for hive-pager (spec pager_system, R101).
+
+- `install-hooks`, once per project: registers the three chat hooks (idle listener, session start, turn trace)
+  in .claude/settings.local.json. One registration serves every chat, because each hook picks the slot bound
+  to its own session (R75). Hooks already present are kept, never duplicated.
+- `join <name>`, once per chat: binds the slot to the calling chat's session id (CLAUDE_CODE_SESSION_ID, which
+  Claude Code sets in every Bash command). The slot is created when it does not exist. The idle listener arms
+  when the chat's turn ends, so pages wake it from then on.
+- `leave`: removes the calling chat's binding.
+
+hive-pager.toml is edited as text, so comments and layout survive; the result is parsed and checked before it
+replaces the file, and the edit runs under a lock so two chats joining at once cannot lose a binding.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import tomllib
+from pathlib import Path
+
+from . import pager
+
+SESSION_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")  # written into TOML and shell lines: no quotes or spaces
+HOOK_SCRIPTS = {
+    "Stop": ("pager_listen_hook.py", [], {"asyncRewake": True, "timeout": 43200}),
+    "SessionStart": ("pager_session_hook.py", ["session-start"], {"timeout": 15}),
+    "UserPromptSubmit": ("pager_session_hook.py", ["turn"], {"timeout": 15}),
+}
+HOOK_HINT = "auto"  # the slot argument; each hook serves the slot bound to its session (R75)
+_CONFIG_LOCK = "_config"
+
+
+def current_session(given: str | None = None) -> str:
+    """The calling chat's session id: --session, else CLAUDE_CODE_SESSION_ID, else HIVE_PAGER_SESSION."""
+    session = (given or os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("HIVE_PAGER_SESSION") or "").strip()
+    if not session:
+        raise pager.PagerError("no session id: run this from a Claude Code chat's Bash tool, or pass --session")
+    if not SESSION_RE.match(session):
+        raise pager.PagerError(f"session id {session!r} has characters a binding cannot hold")
+    return session
+
+
+def _header(name: str) -> re.Pattern:
+    return re.compile(rf"^\s*\[\s*slots\.{re.escape(name)}\s*\]\s*(#.*)?$")
+
+
+def _table_span(lines: list[str], name: str) -> tuple[int, int] | None:
+    """(header index, end index) of the slot's table, or None when it is not in the file."""
+    head = _header(name)
+    for i, line in enumerate(lines):
+        if head.match(line):
+            end = i + 1
+            while end < len(lines) and not lines[end].lstrip().startswith("["):
+                end += 1
+            return i, end
+    return None
+
+
+_SESSION_LINE = re.compile(r"^\s*session\s*=")
+
+
+def set_session_text(text: str, name: str, session: str | None) -> str:
+    """The config text with slots.<name>.session set (or removed when session is None); the table is added
+    when missing. Only the session line changes; every other line is kept as written."""
+    nl = "\r\n" if "\r\n" in text else "\n"
+    lines = text.splitlines()
+    span = _table_span(lines, name)
+    if span is None:
+        if session is None:
+            return text
+        while lines and not lines[-1].strip():
+            lines.pop()
+        lines += ([""] if lines else []) + [f"[slots.{name}]", f'session = "{session}"']
+        return nl.join(lines) + nl
+    start, end = span
+    body = [i for i in range(start + 1, end) if _SESSION_LINE.match(lines[i])]
+    if session is None:
+        lines = [line for i, line in enumerate(lines) if i not in body]
+    elif body:
+        lines[body[0]] = f'session = "{session}"'
+        lines = [line for i, line in enumerate(lines) if i not in body[1:]]
+    else:
+        lines.insert(start + 1, f'session = "{session}"')
+    return nl.join(lines) + nl
+
+
+def _write_config(root: Path, text: str) -> dict:
+    """Parse and check the new text, then replace the file atomically. Returns the parsed config."""
+    try:
+        config = pager.parse_config(tomllib.loads(text))
+    except tomllib.TOMLDecodeError as exc:
+        raise pager.PagerError(f"the edited {pager.CONFIG_NAME} would not parse: {exc}") from exc
+    path = root / pager.CONFIG_NAME
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_bytes(text.encode("utf-8"))
+    os.replace(tmp, path)
+    return config
+
+
+def _read_text(root: Path) -> str:
+    path = root / pager.CONFIG_NAME
+    try:
+        return path.read_bytes().decode("utf-8") if path.exists() else ""
+    except (OSError, UnicodeDecodeError) as exc:
+        raise pager.PagerError(f"cannot read {pager.CONFIG_NAME}: {exc}") from exc
+
+
+def join(root: Path, name: str, session: str, *, force: bool = False) -> dict:
+    """Bind slot `name` to `session`, creating the slot when needed (R101).
+
+    Refused, unless `force`, when the slot is bound to another chat or this chat is bound to another slot;
+    with `force` the slot is taken over and this chat's old binding is removed (one slot per chat)."""
+    pager._check_slot_name(name)
+    if name in pager.RESERVED:
+        raise pager.PagerError(f"the {name} slot is reserved and cannot be joined")
+    with pager._slot_lock(root, _CONFIG_LOCK):
+        config = pager.load_config(root)
+        canonical = config["_names"].get(name)
+        if canonical is not None and canonical != name:
+            raise pager.PagerError(f"{name!r} is an alias of slot {canonical!r}; join {canonical!r} instead")
+        holder = config["slots"].get(name, {}).get("session")
+        others = sorted(s for s, body in config["slots"].items() if body.get("session") == session and s != name)
+        if holder == session and not others:
+            return {"slot": name, "session": session, "created": False, "moved_from": [], "unchanged": True}
+        if holder and holder != session and not force:
+            live = " (that chat is running)" if pager.session_live(holder) else ""
+            raise pager.PagerError(f"slot {name!r} is bound to another chat {holder[:8]}...{live}; "
+                                   "pick another name, or pass --force to take it over")
+        if others and not force:
+            raise pager.PagerError(f"this chat is already slot {others[0]!r}; run `leave` first, or pass --force "
+                                   "to move")
+        text = _read_text(root)
+        for old in others:
+            text = set_session_text(text, old, None)
+        text = set_session_text(text, name, session)
+        new = _write_config(root, text)
+        if new["slots"].get(name, {}).get("session") != session:
+            raise pager.PagerError(f"the binding for {name!r} did not take; check {pager.CONFIG_NAME}")
+    pager.ensure_store(root)
+    pager._log(root, "join", slot=name, session=session, created=canonical is None, moved_from=others,
+               **({"took_over": holder} if holder and holder != session else {}))
+    return {"slot": name, "session": session, "created": canonical is None, "moved_from": others, "unchanged": False}
+
+
+def leave(root: Path, session: str) -> list[str]:
+    """Remove this chat's binding from every slot that holds it. The slots and their mail stay."""
+    with pager._slot_lock(root, _CONFIG_LOCK):
+        config = pager.load_config(root)
+        held = sorted(s for s, body in config["slots"].items() if body.get("session") == session)
+        if held:
+            text = _read_text(root)
+            for slot in held:
+                text = set_session_text(text, slot, None)
+            _write_config(root, text)
+    for slot in held:
+        pager._log(root, "leave", slot=slot, session=session)
+    return held
+
+
+# --- hooks ------------------------------------------------------------------------
+
+
+def scripts_dir() -> Path:
+    return Path(__file__).resolve().parents[2] / "scripts"
+
+
+def _python() -> list[str]:
+    return ["py", "-3.11"] if os.name == "nt" else [sys.executable]
+
+
+def settings_path(root: Path, shared: bool = False) -> Path:
+    return root / ".claude" / ("settings.json" if shared else "settings.local.json")
+
+
+def _has_script(entries: object, script: str, mode: list[str]) -> bool:
+    """True when an entry under one event already runs this hook script (in this mode)."""
+    for entry in entries if isinstance(entries, list) else []:
+        for hook in (entry.get("hooks") or []) if isinstance(entry, dict) else []:
+            if not isinstance(hook, dict):
+                continue
+            words = " ".join([str(hook.get("command", "")), *(str(a) for a in hook.get("args") or [])])
+            if script in words and all(m in words.split() for m in mode):
+                return True
+    return False
+
+
+def hooks_installed(root: Path) -> bool:
+    """True when the idle listener hook is registered in this project's local or shared settings."""
+    for shared in (False, True):
+        try:
+            data = json.loads(settings_path(root, shared).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and _has_script((data.get("hooks") or {}).get("Stop"), "pager_listen_hook.py", []):
+            return True
+    return False
+
+
+def install_hooks(root: Path, *, shared: bool = False) -> dict:
+    """Register the three chat hooks once per project; hooks already present are kept (R101)."""
+    path = settings_path(root, shared)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    except (OSError, ValueError) as exc:
+        raise pager.PagerError(f"cannot read {path}: {exc}; fix it by hand first") from exc
+    if not isinstance(data, dict):
+        raise pager.PagerError(f"{path} is not a JSON object; fix it by hand first")
+    hooks = data.setdefault("hooks", {})
+    if not isinstance(hooks, dict):
+        raise pager.PagerError(f"`hooks` in {path} is not an object; fix it by hand first")
+    folder = scripts_dir().as_posix()
+    python = _python()
+    added, kept = [], []
+    for event, (script, mode, extra) in HOOK_SCRIPTS.items():
+        entries = hooks.setdefault(event, [])
+        if not isinstance(entries, list):
+            raise pager.PagerError(f"`hooks.{event}` in {path} is not a list; fix it by hand first")
+        if _has_script(entries, script, mode):
+            kept.append(event)
+            continue
+        entries.append({"hooks": [{"type": "command", "command": python[0],
+                                   "args": [*python[1:], f"{folder}/{script}", *mode, HOOK_HINT], **extra}]})
+        added.append(event)
+    if added:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_bytes((json.dumps(data, indent=2) + "\n").encode("utf-8"))
+        os.replace(tmp, path)
+    return {"settings": str(path), "added": added, "kept": kept}
+
+
+def join_text(root: Path, result: dict, hooks: bool) -> str:
+    """What `join` prints: the binding, whether the listener will arm, and the slot's brief."""
+    slot = result["slot"]
+    lines = [f"joined: slot {slot} is this chat (session {result['session'][:8]}...)"
+             + (" - already bound, nothing changed" if result.get("unchanged") else "")]
+    if result.get("moved_from"):
+        lines.append(f"moved from: {', '.join(result['moved_from'])}")
+    if hooks:
+        lines.append("wake: the idle listener arms when this turn ends; pages wake this chat from then on")
+    else:
+        lines.append(f'wake: hooks are not installed yet. Run `py -3.11 -m hive_planner.pager --root "{root.resolve()}" '
+                     "install-hooks`, approve them in /hooks, then start a new chat or restart this one "
+                     "(hooks load at chat start)")
+    lines.append("")
+    lines.append(pager.brief(root, slot))
+    return "\n".join(lines)
