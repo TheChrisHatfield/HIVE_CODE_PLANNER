@@ -490,13 +490,61 @@ def test_page_json_returns_notify_name_for_a_bound_listed_target(tmp_path, monke
     assert "notify_name" not in json.loads(capsys.readouterr().out)  # b9 is not bound
 
 
-def test_notify_name_needs_the_agents_listing(tmp_path):
+def test_notify_name_comes_from_either_listing_source(tmp_path):
     from hive_planner import pager_sessions
     root = _root(tmp_path)
     reg = pager_sessions.list_sessions(run=lambda: None, sessions_dir=tmp_path / "none")
     assert pager_sessions.notify_name(root, "w5", reg) is None
     unlisted = pager_sessions.list_sessions(run=lambda: "[]")
     assert pager_sessions.notify_name(root, "w5", unlisted) is None
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    (sessions / "11.json").write_text(json.dumps({"sessionId": "s1", "pid": 11, "name": "INSTANCE_06"}),
+                                      encoding="utf-8")
+    named = pager_sessions.list_sessions(run=lambda: None, sessions_dir=sessions)
+    assert pager_sessions.notify_name(root, "w5", named) == "INSTANCE_06"  # registry rows carry the name live
+
+
+def _listing_s1():
+    from hive_planner import pager_sessions
+    return pager_sessions.list_sessions(run=lambda: _AGENTS_FIXTURE)
+
+
+def test_peer_notice_claims_w6_when_no_listener_covers_the_chat(tmp_path):
+    """R95, R96: an idle bound chat with no listener gets a W6 notice; the claim keeps a later listener quiet."""
+    from hive_planner import pager_sessions
+    root = _root(tmp_path)
+    rec = pager.page(root, "w5", "b9", "hello")
+    notice = pager_sessions.peer_notice(root, rec, _listing_s1())
+    assert notice["to"] == "agent06" and notice["page_id"] == rec["id"]
+    assert f"Page {rec['id']} from b9" in notice["message"] and "wait w5" in notice["message"]
+    assert "hello" not in notice["message"]  # ids only, never the body (R40)
+    assert [e["path"] for e in _events(root, "wake")] == ["W6"]
+    assert listen(root, "w5", "s1", seconds=0.3, out=io.StringIO(), poll=0.05) == 0  # W4 stays quiet for it
+    assert pager_sessions.peer_notice(root, rec, _listing_s1()) is None  # one notice per page
+
+
+def test_peer_notice_is_not_needed_while_a_listener_is_live(tmp_path):
+    from hive_planner import pager_sessions
+    root = _root(tmp_path)
+    beat = pager.store_paths(root)["store"] / "listen-w5.beat"
+    beat.parent.mkdir(parents=True, exist_ok=True)
+    beat.write_text(json.dumps({"pid": -1, "at": time.time()}), encoding="utf-8")
+    rec = pager.page(root, "w5", "b9", "hello")
+    assert pager_sessions.peer_notice(root, rec, _listing_s1()) is None
+    assert not _events(root, "wake")  # no claim taken: W4 wakes the chat
+
+
+def test_page_cli_peer_notice_flag(tmp_path, monkeypatch, capsys):
+    from hive_planner import pager_sessions
+    monkeypatch.delenv("HIVE_PAGER_SLOT", raising=False)
+    root = _root(tmp_path)
+    monkeypatch.setattr(pager_sessions, "_run_agents", lambda: _AGENTS_FIXTURE)
+    assert pager.main(["--root", str(root), "--json", "page", "w5", "--from", "b9", "--body", "x"]) == 0
+    assert "peer_notice" not in json.loads(capsys.readouterr().out)  # opt-in only: no claim without the flag
+    assert pager.main(["--root", str(root), "--json", "page", "w5", "--from", "b9", "--body", "y",
+                       "--peer-notice"]) == 0
+    assert json.loads(capsys.readouterr().out)["peer_notice"]["to"] == "agent06"
 
 
 # --- TL69: wake text under the output cap (R79, R68) ---

@@ -80,14 +80,34 @@ def session_status(session_id: str, listing: dict) -> dict:
 
 
 def notify_name(root: Path, slot: str, listing: dict | None = None) -> str | None:
-    """R95, TL85: the W6 target name for a slot, looked up at send time and never stored. Only `claude agents
-    --json` rows count (the registry has no address name); None when the slot is unbound or not listed."""
+    """R95, TL85: the W6 target name for a slot, looked up at send time and never stored. Both sources carry the
+    session's `name` (the registry rows had it live on 2.1.339); None when the slot is unbound or not listed."""
     session = pager.load_config(root)["slots"].get(slot, {}).get("session")
     if not session:
         return None
     listing = listing or list_sessions()
-    if listing["source"] != "agents":
-        return None
     row = next((r for r in listing["rows"] if r.get("sessionId") == session), None)
     name = row.get("name") if row else None
     return name if isinstance(name, str) and name else None
+
+
+def peer_notice(root: Path, rec: dict, listing: dict | None = None) -> dict | None:
+    """R95, R96: the W6 notice a Claude sender passes to SendMessage, or None when no notice is needed.
+
+    Needed only when the target slot is bound and nothing else covers the page: no live listener (W4) and no
+    live watch (W1). The W6 wake claim is taken here (R97), so a listener that starts later stays quiet for
+    this page. Returned only when the claim is won and the target is listed by name; ids only, no body (R40)."""
+    from hive_planner import pager_claims
+    from hive_planner.pager_listen import listener_live, reader_live
+
+    slot = rec["to"]
+    if listener_live(root, slot) or reader_live(root, slot):
+        return None
+    name = notify_name(root, slot, listing)
+    if not name or not pager_claims.claim(root, slot, rec, "W6")["won"]:
+        return None
+    cmd = f'py -3.11 -m hive_planner.pager --root "{root.resolve()}"'
+    message = (f"Page {rec['id']} from {rec['from']} is waiting for slot {slot}: run hive-pager wait {slot}.\n"
+               f"Take it with: {cmd} wait {slot} --timeout 30\n"
+               f"Then handle it as your own task allows and ack it: {cmd} ack {slot} --upto <SEQ>")
+    return {"to": name, "message": message, "page_id": rec["id"]}
