@@ -75,6 +75,8 @@ def claim_wake(root: Path, name: str, page_id: str, path: str) -> dict:
         raise pager.PagerError(f"page {page_id!r} is not in slot {slot!r}")
     if rec["status"] not in pager.OPEN_STATES:
         return {"won": False, "winner": None, "reason": "closed", "id": page_id, "repage": _repage(rec)}
+    if rec["status"] not in pager.UNREAD_STATES:  # queued or blocked: nothing to take yet, so no wake now
+        return {"won": False, "winner": None, "reason": "not_ready", "id": page_id, "repage": _repage(rec)}
     return claim(root, slot, rec, path)
 
 

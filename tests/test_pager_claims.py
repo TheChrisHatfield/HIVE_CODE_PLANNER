@@ -649,3 +649,42 @@ def test_listener_tolerates_garbled_state_files(tmp_path):
     (store / "listen-w5.json").write_text('{"woke_seq": "y"}', encoding="utf-8")
     pager.page(root, "w5", "b9", "hello")
     assert listen(root, "w5", "s1", seconds=2, out=io.StringIO(), poll=0.05) == 2
+
+
+def test_ack_succeeds_when_promotion_after_it_fails(tmp_path, monkeypatch):
+    root = _root(tmp_path)
+    rec = pager.page(root, "w5", "b9", "hello")
+    pager.wait(root, "w5", 1)
+    monkeypatch.setattr(pager, "_promote_ready", lambda *a: (_ for _ in ()).throw(pager.LockBusy("busy")))
+    assert [r["id"] for r in pager.ack(root, "w5", rec["seq"])] == [rec["id"]]
+    assert _events(root, "promote_deferred")
+
+
+def test_page_is_not_refused_when_the_audit_log_cannot_be_written(tmp_path, monkeypatch):
+    """A page already in the mailbox must not be reported as refused (a retry would duplicate it)."""
+    root = _root(tmp_path)
+    monkeypatch.setattr(pager, "_append_log", lambda r, line: (_ for _ in ()).throw(PermissionError("held")))
+    rec = pager.page(root, "w5", "b9", "hello")
+    assert _open_rec(root, rec["id"])["status"] == "pending"
+
+
+def test_archive_keeps_one_line_per_record(tmp_path):
+    root = _root(tmp_path)
+    pager.page(root, "w5", "b9", "line one\nline two")
+    pager.archive(root)
+    text = pager.store_paths(root)["archive"].read_text(encoding="utf-8")
+    assert len(text.splitlines()) == 1 and r"line one\nline two" in text
+
+
+def test_wake_prompt_uses_the_configured_wait_timeout(tmp_path):
+    (tmp_path / pager.CONFIG_NAME).write_text('[timing]\nwait_timeout_s = 45\n[slots.w5]\n', encoding="utf-8")
+    assert "wait w5 --timeout 45`" in pager._wake_prompt(tmp_path, "w5")
+
+
+def test_claim_wake_waits_for_a_queued_page(tmp_path):
+    root = _root(tmp_path)
+    parent = pager.page(root, "b9", "w5", "parent")
+    child = pager.page(root, "w5", "b9", "child", after=parent["id"])
+    out = pager_claims.claim_wake(root, "w5", child["id"], "W5")
+    assert out["won"] is False and out["reason"] == "not_ready"
+    assert not pager_claims.claims_dir(root).exists() or not any(pager_claims.claims_dir(root).iterdir())
