@@ -75,6 +75,8 @@ def listen(root: Path, slot_name: str, session_id: str, *, seconds: float, out: 
         return 0  # not this slot's session: stay silent
     if agent_id:
         return 0  # a subagent's or teammate's Stop: the main agent's own Stop starts the listener
+    if config["slots"][slot].get("wake_path", pager.DEFAULT_WAKE_PATH) != "listen":
+        return 0  # R96: the slot's idle path is W5 (mod); W4 stays off so one idle path serves it
 
     store = pager.store_paths(root)["store"]
     store.mkdir(parents=True, exist_ok=True)

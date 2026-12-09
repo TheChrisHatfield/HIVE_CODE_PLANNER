@@ -209,6 +209,26 @@ def test_continuation_claims_only_new_pages(tmp_path):
     assert blocked["decision"] == "block" and blocked["reason"].startswith("1 unread page(s)")
 
 
+def test_mod_wake_path_turns_the_listener_off_and_keeps_w2(tmp_path):
+    """R96, TL80: a slot whose idle path is `mod` (W5) gets no W4 listener; W2 still continues a turn."""
+    (tmp_path / pager.CONFIG_NAME).write_text(
+        '[slots.w5]\nsession = "s1"\nwake_path = "mod"\n[slots.b9]\n', encoding="utf-8")
+    rec = pager.page(tmp_path, "w5", "b9", "hello")
+    out = io.StringIO()
+    assert listen(tmp_path, "w5", "s1", seconds=0.3, out=out, poll=0.05) == 0
+    assert out.getvalue() == "" and _events(tmp_path, "listen_start") == []
+    assert _stop_hook(tmp_path)["decision"] == "block"
+    assert [(e["path"], e["id"]) for e in _events(tmp_path, "wake")] == [("W2", rec["id"])]
+
+
+def test_default_wake_path_is_the_listener(tmp_path):
+    """R96, D42: with no `wake_path` key the slot's idle path is W4."""
+    root = _root(tmp_path)
+    assert pager.load_config(root)["slots"]["w5"]["wake_path"] == "listen"
+    pager.page(root, "w5", "b9", "hello")
+    assert listen(root, "w5", "s1", seconds=2, out=io.StringIO(), poll=0.05) == 2
+
+
 def test_subagent_or_teammate_stop_starts_no_wake(tmp_path):
     """R93: a Stop with agent_id fired inside a subagent or teammate; neither W4 nor W2 acts on it."""
     root = _root(tmp_path)
