@@ -201,6 +201,50 @@ def test_refused_fields_write_nothing(tmp_path, fields):
     assert not pager.slot_mailbox(tmp_path, "w5").exists()
 
 
+def test_timing_keys_from_the_defaults_table_are_accepted():
+    """TL57: the four keys in the spec's Defaults table are config keys, with the table's defaults."""
+    assert {k: pager.parse_config({})["timing"][k] for k in
+            ("wait_timeout_s", "watch_timeout_s", "serve_interval_s", "lock_wait_s")} == {
+        "wait_timeout_s": 60, "watch_timeout_s": 3600, "serve_interval_s": 5, "lock_wait_s": 5}
+    timing = {"wait_timeout_s": 7, "watch_timeout_s": 8, "serve_interval_s": 9, "lock_wait_s": 2}
+    assert {k: v for k, v in pager.parse_config({"timing": timing})["timing"].items() if k in timing} == timing
+
+
+def test_configured_lock_wait_takes_effect(tmp_path, monkeypatch):
+    """TL57, R3: timing.lock_wait_s bounds the slot lock retry; without it LOCK_WAIT_S applies."""
+    root = _cfg(tmp_path, timing={"lock_wait_s": 1})
+    monkeypatch.setattr(pager, "LOCK_WAIT_S", 30.0)  # would hang the test if the config were ignored
+    held = os.open(pager.ensure_store(root)["slots"] / "w5.lock", os.O_RDWR | os.O_CREAT)
+    pager._acquire(held, "w5")
+    try:
+        start = time.monotonic()
+        with pytest.raises(pager.PagerError, match="locked by another writer"):
+            pager.append_record(root, "w5", dict(PAGE))
+        assert 0.8 < time.monotonic() - start < 5
+    finally:
+        pager._unlock(held)
+        os.close(held)
+
+
+def test_cli_waits_and_watch_use_configured_timeouts(tmp_path):
+    """TL57, R80: with no --timeout, `wait`, `wait-reply` and `watch` end after the configured time."""
+    root = _cfg(tmp_path, timing={"wait_timeout_s": 1, "watch_timeout_s": 1})
+    for argv, code in ((["wait", "w5"], 3), (["wait-reply", "w5", "--id", "nope"], 3), (["watch", "w5"], 0)):
+        start = time.monotonic()
+        assert pager.main(["--root", str(root), *argv]) == code
+        assert 0.8 < time.monotonic() - start < 10, argv
+
+
+def test_cli_serve_uses_configured_interval(tmp_path, monkeypatch):
+    """TL57, D15: with no --interval, `serve` cycles at timing.serve_interval_s; a flag still wins."""
+    root = _cfg(tmp_path, timing={"serve_interval_s": 7})
+    seen = []
+    monkeypatch.setattr(pager, "serve", lambda r, interval, cycles: seen.append(interval) or 0)
+    assert pager.main(["--root", str(root), "serve", "--cycles", "1"]) == 0
+    assert pager.main(["--root", str(root), "serve", "--cycles", "1", "--interval", "2"]) == 0
+    assert seen == [7.0, 2.0]
+
+
 def test_held_lock_is_refused_after_bounded_wait(tmp_path, monkeypatch):
     pager.ensure_store(tmp_path)
     monkeypatch.setattr(pager, "LOCK_WAIT_S", 0.2)

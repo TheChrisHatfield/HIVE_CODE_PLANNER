@@ -43,6 +43,10 @@ DEFAULTS: dict[str, int] = {
     "body_cap_bytes": 8192,
     "daily_wake_budget": 200,
     "archive_review_mb": 50,
+    "wait_timeout_s": 60,  # `wait` and `wait-reply` CLI timeout (R80)
+    "watch_timeout_s": 3600,  # `watch` lifetime (W1); the Monitor call has its own timeout_ms (TL64)
+    "serve_interval_s": 5,  # daemon cycle (D15)
+    "lock_wait_s": 5,  # per-slot lock bounded retry (R3); LOCK_WAIT_S below when the config does not set it
 }
 RATE_WINDOW_S = 600  # wake_rate is per 10 minutes
 HEARTBEAT_STALE_S = 60
@@ -158,7 +162,8 @@ def parse_config(data: dict) -> dict:
             raise PagerError(f"slots.{name}.session must be a string")
         slots[name] = {"aliases": list(aliases), "display": display, "wake": wake, "session": session,
                        "wake_path": wake_path}
-    return {"timing": timing, "slots": slots, "_names": seen_names}
+    return {"timing": timing, "slots": slots, "_names": seen_names,
+            "_timing_set": frozenset((data.get("timing") or {}).keys())}
 
 
 def discover_root(start: Path) -> Path:
@@ -230,9 +235,33 @@ def _unlock(fd: int) -> None:
         fcntl.flock(fd, fcntl.LOCK_UN)
 
 
-def _acquire(fd: int, what: str) -> None:
+_LOCK_WAIT_CACHE: dict[str, tuple[tuple[int, int], float]] = {}
+
+
+def _lock_wait_s(root: Path) -> float:
+    """The slot lock's bounded retry (R3): `timing.lock_wait_s` when the config sets it, else LOCK_WAIT_S.
+    Cached on the config file's mtime and size, because `wait` takes the lock on every poll."""
+    path = root / CONFIG_NAME
+    try:
+        stat = path.stat()
+    except OSError:
+        return LOCK_WAIT_S
+    key = (stat.st_mtime_ns, stat.st_size)
+    cached = _LOCK_WAIT_CACHE.get(str(path))
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    try:
+        config = load_config(root)
+    except PagerError:
+        return LOCK_WAIT_S  # a refused config is reported by the command itself; the lock keeps its code default
+    value = float(config["timing"]["lock_wait_s"]) if "lock_wait_s" in config["_timing_set"] else LOCK_WAIT_S
+    _LOCK_WAIT_CACHE[str(path)] = (key, value)
+    return value
+
+
+def _acquire(fd: int, what: str, wait_s: float | None = None) -> None:
     """Exclusive lock with bounded retry (R3). Refuses rather than waiting forever."""
-    deadline = time.monotonic() + LOCK_WAIT_S
+    deadline = time.monotonic() + (LOCK_WAIT_S if wait_s is None else wait_s)
     while True:
         try:
             _lock_once(fd)
@@ -247,7 +276,7 @@ def _acquire(fd: int, what: str) -> None:
 def _slot_lock(root: Path, slot: str) -> Iterator[None]:
     lock_fd = os.open(ensure_store(root)["slots"] / f"{slot}.lock", os.O_RDWR | os.O_CREAT)
     try:
-        _acquire(lock_fd, f"slot {slot!r}")
+        _acquire(lock_fd, f"slot {slot!r}", _lock_wait_s(root))
         try:
             yield
         finally:
@@ -1315,19 +1344,19 @@ def main(argv: list[str] | None = None) -> int:
         p = sub.add_parser(name, help="wait for new pages" if name == "wait" else "list open pages (no cursor move)")
         p.add_argument("slot", nargs="?")
         if name == "wait":
-            p.add_argument("--timeout", type=float, default=60.0)
+            p.add_argument("--timeout", type=float, default=None, help="default: timing.wait_timeout_s")
     reply_p = sub.add_parser("wait-reply", help="wait for a reply to a page (cursor unchanged)")
     reply_p.add_argument("slot", nargs="?")
     reply_p.add_argument("--id", dest="page_id", required=True)
-    reply_p.add_argument("--timeout", type=float, default=60.0)
+    reply_p.add_argument("--timeout", type=float, default=None, help="default: timing.wait_timeout_s")
     ack_p = sub.add_parser("ack", help="mark pages through seq as handled")
     ack_p.add_argument("slot", nargs="?")
     ack_p.add_argument("--upto", type=int, required=True)
     watch_p = sub.add_parser("watch", help="print a PAGE line for each new page (notify path)")
     watch_p.add_argument("slot")
-    watch_p.add_argument("--timeout", type=float, default=3600.0)
+    watch_p.add_argument("--timeout", type=float, default=None, help="default: timing.watch_timeout_s")
     serve_p = sub.add_parser("serve", help="daemon: re-page, escalate, supervise watchers")
-    serve_p.add_argument("--interval", type=float, default=5.0)
+    serve_p.add_argument("--interval", type=float, default=None, help="default: timing.serve_interval_s")
     serve_p.add_argument("--cycles", type=int, default=None)
     cancel_p = sub.add_parser("cancel", help="cancel a page; dependents become blocked")
     cancel_p.add_argument("id")
@@ -1351,6 +1380,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     root = args.root if args.root is not None else discover_root(Path.cwd())
     try:
+        for flag, key in (("timeout", "watch_timeout_s" if args.command == "watch" else "wait_timeout_s"),
+                          ("interval", "serve_interval_s")):
+            if getattr(args, flag, False) is None:  # flag exists and was not given: the config decides (TL57)
+                setattr(args, flag, float(load_config(root)["timing"][key]))
         if args.command == "brief":
             print(brief(root, _slot_for_cli(args)))
             return EXIT_OK
