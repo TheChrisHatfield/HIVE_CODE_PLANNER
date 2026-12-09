@@ -158,7 +158,7 @@ def test_live_reader_is_noted_once_and_does_not_end_the_listener(tmp_path):
     assert listen(root, "w5", "s1", seconds=0.4, out=io.StringIO(), poll=0.05) == 0
     assert time.monotonic() - start >= 0.35  # ran to its deadline, did not exit early
     assert len(_events(root, "listen_note")) == 1
-    assert not _events(root, "listen_end")
+    assert [e["reason"] for e in _events(root, "listen_end")] == ["deadline"]  # not ended by the reader
 
 
 def test_stale_watch_beat_is_not_noted(tmp_path):
@@ -267,3 +267,86 @@ def test_daemon_prunes_claims_of_closed_pages_only(tmp_path):
     pager.serve_once(root)
     assert sorted(p.name for p in pager_claims.claims_dir(root).iterdir()) == [f"{still['id']}.0"]
     assert [e["count"] for e in _events(root, "claims_pruned")] == [1]
+
+
+# --- TL72: trace events (R87, R65, R70) ---
+
+def _ends(root: Path) -> list[str]:
+    return [e["reason"] for e in _events(root, "listen_end")]
+
+
+def test_each_listener_exit_writes_one_listen_end_with_its_reason(tmp_path):
+    root = _root(tmp_path)
+    assert listen(root, "w5", "other", seconds=0.1, out=io.StringIO()) == 0
+    assert listen(root, "w5", "s1", seconds=0.1, out=io.StringIO(), agent_id="a1") == 0
+    assert listen(root, "w5", "s1", seconds=0.15, out=io.StringIO(), poll=0.05) == 0
+    assert _ends(root) == ["unbound", "subagent", "deadline"]
+    beat = pager.store_paths(root)["store"] / "listen-w5.beat"
+    beat.write_text(json.dumps({"pid": -1, "at": time.time()}), encoding="utf-8")
+    assert listen(root, "w5", "s1", seconds=0.1, out=io.StringIO()) == 0
+    beat.unlink()
+    pager.page(root, "w5", "b9", "hello")
+    assert listen(root, "w5", "s1", seconds=2, out=io.StringIO(), poll=0.05, prompt_id="p1") == 2
+    assert _ends(root)[3:] == ["other_listener", "woke"]
+    assert _events(root, "listen_end")[-1]["prompt_id"] == "p1"
+
+
+def test_mod_path_listener_writes_its_listen_end(tmp_path):
+    (tmp_path / pager.CONFIG_NAME).write_text(
+        '[slots.w5]\nsession = "s1"\nwake_path = "mod"\n', encoding="utf-8")
+    assert listen(tmp_path, "w5", "s1", seconds=0.1, out=io.StringIO()) == 0
+    assert _ends(tmp_path) == ["mod_path"]
+
+
+def test_wake_line_names_the_page_seq(tmp_path):
+    root = _root(tmp_path)
+    rec = pager.page(root, "w5", "b9", "hello")
+    assert listen(root, "w5", "s1", seconds=2, out=io.StringIO(), poll=0.05) == 2
+    (wake,) = _events(root, "wake")
+    assert (wake["id"], wake["seq"], wake["path"]) == (rec["id"], rec["seq"], "W4")
+
+
+def test_wait_writes_one_take_per_call_that_returns_pages(tmp_path, monkeypatch):
+    root = _root(tmp_path)
+    monkeypatch.setenv("HIVE_PAGER_SESSION", "s1")
+    a = pager.page(root, "w5", "b9", "one")
+    b = pager.page(root, "w5", "b9", "two")
+    taken = pager.wait(root, "w5", 1)
+    assert pager.wait(root, "w5", 0.1) == []
+    (take,) = _events(root, "take")
+    assert take["ids"] == [a["id"], b["id"]] == [r["id"] for r in taken]
+    assert (take["cursor_before"], take["cursor_after"], take["session"]) == (0, b["seq"], "s1")
+    monkeypatch.delenv("HIVE_PAGER_SESSION")
+    pager.page(root, "w5", "b9", "three")
+    pager.wait(root, "w5", 1)
+    assert "session" not in _events(root, "take")[-1]
+
+
+_SESSION_HOOK = Path(__file__).resolve().parents[1] / "scripts" / "pager_session_hook.py"
+
+
+def _session_hook(root: Path, mode: str, payload: dict, env_file: Path | None = None) -> str:
+    env = {**__import__("os").environ, "HIVE_PAGER_ROOT": str(root)}
+    env.pop("CLAUDE_ENV_FILE", None)
+    if env_file is not None:
+        env["CLAUDE_ENV_FILE"] = str(env_file)
+    done = subprocess.run([sys.executable, str(_SESSION_HOOK), mode, "w5"], input=json.dumps(payload), env=env,
+                          capture_output=True, text=True, check=True, timeout=60)
+    return done.stdout
+
+
+def test_session_start_exports_slot_and_session_for_the_bound_chat_only(tmp_path):
+    root = _root(tmp_path)
+    env_file = tmp_path / "env.sh"
+    assert _session_hook(root, "session-start", {"session_id": "other"}, env_file) == ""
+    assert not env_file.exists()
+    assert _session_hook(root, "session-start", {"session_id": "s1"}, env_file) == ""
+    assert env_file.read_text(encoding="utf-8") == "export HIVE_PAGER_SLOT=w5\nexport HIVE_PAGER_SESSION=s1\n"
+
+
+def test_turn_hook_logs_turn_start_with_prompt_id_and_prints_nothing(tmp_path):
+    root = _root(tmp_path)
+    assert _session_hook(root, "turn", {"session_id": "other", "prompt_id": "p0"}) == ""
+    assert _session_hook(root, "turn", {"session_id": "s1", "prompt_id": "p1", "agent_id": "a1"}) == ""
+    assert _session_hook(root, "turn", {"session_id": "s1", "prompt_id": "p2"}) == ""
+    assert [(e["session"], e["prompt_id"]) for e in _events(root, "turn_start")] == [("s1", "p2")]

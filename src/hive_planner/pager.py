@@ -917,8 +917,13 @@ def wait(root: Path, name: str, timeout: float) -> list[dict]:
                            key=lambda r: r["seq"])
             if fresh:
                 # Every unread page past the old cursor is in `fresh`, so moving to the newest one skips nothing.
-                _write_small(_state_file(root, slot, "cursor"), str(max(r["seq"] for r in fresh)))
-                return _unique(fresh)
+                after = max(r["seq"] for r in fresh)
+                _write_small(_state_file(root, slot, "cursor"), str(after))
+                taken = _unique(fresh)
+                session = os.environ.get("HIVE_PAGER_SESSION", "").strip()  # R87: set by the SessionStart hook
+                _log(root, "take", slot=slot, ids=[r["id"] for r in taken], cursor_before=cursor, cursor_after=after,
+                     **({"session": session} if session else {}))
+                return taken
         if time.monotonic() >= deadline:
             return []
         time.sleep(0.2)

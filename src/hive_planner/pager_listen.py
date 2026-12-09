@@ -70,13 +70,20 @@ def listen(root: Path, slot_name: str, session_id: str, *, seconds: float, out: 
     bound chat is the main agent, so such a Stop never starts a listener (R93). `prompt_id` is the prompt
     whose turn just ended; it goes on `listen_start` and on this listener's `wake` lines (R93, R87)."""
     config, slot = pager._resolve(root, slot_name)
+    trace = {"prompt_id": prompt_id} if prompt_id else {}
+
+    def end(reason: str, code: int) -> int:
+        # R87, TL72: every exit writes one `listen_end` naming its reason
+        pager._log(root, "listen_end", slot=slot, session=session_id, reason=reason, **trace)
+        return code
+
     bound = config["slots"][slot].get("session")
     if not bound or not session_id or bound != session_id:
-        return 0  # not this slot's session: stay silent
+        return end("unbound", 0)  # not this slot's session: no wake
     if agent_id:
-        return 0  # a subagent's or teammate's Stop: the main agent's own Stop starts the listener
+        return end("subagent", 0)  # a subagent's or teammate's Stop: the main agent's own Stop starts the listener
     if config["slots"][slot].get("wake_path", pager.DEFAULT_WAKE_PATH) != "listen":
-        return 0  # R96: the slot's idle path is W5 (mod); W4 stays off so one idle path serves it
+        return end("mod_path", 0)  # R96: the slot's idle path is W5 (mod); W4 stays off so one idle path serves it
 
     store = pager.store_paths(root)["store"]
     store.mkdir(parents=True, exist_ok=True)
@@ -86,10 +93,9 @@ def listen(root: Path, slot_name: str, session_id: str, *, seconds: float, out: 
 
     prior = _json_read(beat)
     if time.time() - float(prior.get("at", 0) or 0) < BEAT_STALE_S and prior.get("pid") != me:
-        return 0  # a live listener already covers this slot
+        return end("other_listener", 0)  # a live listener already covers this slot
 
     woke = int(_json_read(state).get("woke_seq", 0) or 0)
-    trace = {"prompt_id": prompt_id} if prompt_id else {}
     pager._log(root, "listen_start", slot=slot, session=session_id, pid=me, keys=sorted(input_keys), **trace)
     deadline = clock() + seconds
     try:
@@ -115,9 +121,9 @@ def listen(root: Path, slot_name: str, session_id: str, *, seconds: float, out: 
                     out.write(f"PAGE {slot} seq={rec['seq']} id={rec['id']} from={rec['from']}\n")
                 out.write(f'Take them with: py -3.11 -m hive_planner.pager --root "{root}" wait {slot}\n')
                 out.flush()
-                return 2
+                return end("woke", 2)
             time.sleep(poll)
-        return 0
+        return end("deadline", 0)
     finally:
         if _json_read(beat).get("pid") == me:
             try:

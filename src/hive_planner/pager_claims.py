@@ -54,13 +54,13 @@ def claim(root: Path, slot: str, rec: dict, path: str, **trace: str) -> dict:
         fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     except FileExistsError:
         winner = _winner(target)
-        pager._log(root, "wake_skipped", slot=slot, id=page_id, repage=repage, path=path, winner=winner, **trace)
+        pager._log(root, "wake_skipped", slot=slot, id=page_id, seq=rec.get("seq"), repage=repage, path=path, winner=winner, **trace)
         return {"won": False, "winner": winner, "id": page_id, "repage": repage}
     try:
         os.write(fd, json.dumps({"path": path, "pid": os.getpid(), "at": pager._iso(pager._now())}).encode("utf-8"))
     finally:
         os.close(fd)
-    pager._log(root, "wake", slot=slot, id=page_id, repage=repage, path=path, **trace)
+    pager._log(root, "wake", slot=slot, id=page_id, seq=rec.get("seq"), repage=repage, path=path, **trace)
     return {"won": True, "id": page_id, "repage": repage}
 
 
