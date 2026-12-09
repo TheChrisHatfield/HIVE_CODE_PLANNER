@@ -168,6 +168,47 @@ def test_stale_watch_beat_is_not_noted(tmp_path):
     assert not _events(root, "listen_note")
 
 
+_STOP_HOOK = Path(__file__).resolve().parents[1] / "scripts" / "pager_stop_hook.py"
+
+
+def _stop_hook(root: Path, stdin: str = "{}") -> dict:
+    env = {**__import__("os").environ, "HIVE_PAGER_ROOT": str(root), "HIVE_PAGER_SLOT": "w5"}
+    done = subprocess.run([sys.executable, str(_STOP_HOOK)], input=stdin, env=env,
+                          capture_output=True, text=True, check=True, timeout=60)
+    return json.loads(done.stdout)
+
+
+def test_continuation_then_listener_wakes_once(tmp_path):
+    """R72, D46: W2 claims the unread page and continues the turn; the listener stays quiet for that page."""
+    root = _root(tmp_path)
+    rec = pager.page(root, "w5", "b9", "hello")
+    assert _stop_hook(root)["decision"] == "block"
+    out = io.StringIO()
+    assert listen(root, "w5", "s1", seconds=0.3, out=out, poll=0.05) == 0
+    assert out.getvalue() == ""
+    assert [(e["path"], e["id"]) for e in _events(root, "wake")] == [("W2", rec["id"])]
+
+
+def test_listener_then_continuation_wakes_once(tmp_path):
+    """R72, D46: W4 woke the chat for the page, so W2 does not continue the turn for it again."""
+    root = _root(tmp_path)
+    pager.page(root, "w5", "b9", "hello")
+    assert listen(root, "w5", "s1", seconds=2, out=io.StringIO(), poll=0.05) == 2
+    assert _stop_hook(root) == {}
+    assert [e["path"] for e in _events(root, "wake")] == ["W4"]
+
+
+def test_continuation_claims_only_new_pages(tmp_path):
+    """A page that arrives after W2 continued once is a new claim: W2 continues for it, not for the first."""
+    root = _root(tmp_path)
+    pager.page(root, "w5", "b9", "first")
+    assert _stop_hook(root)["decision"] == "block"
+    assert _stop_hook(root) == {}  # nothing new: the first page's claim is held
+    pager.page(root, "w5", "b9", "second")
+    blocked = _stop_hook(root)
+    assert blocked["decision"] == "block" and blocked["reason"].startswith("1 unread page(s)")
+
+
 def test_daemon_prunes_claims_of_closed_pages_only(tmp_path):
     root = _root(tmp_path)
     done = pager.page(root, "w5", "b9", "done")

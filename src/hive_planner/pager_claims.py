@@ -74,6 +74,17 @@ def claim_wake(root: Path, name: str, page_id: str, path: str) -> dict:
     return claim(root, slot, rec, path)
 
 
+def claim_unread(root: Path, name: str, path: str) -> list[dict]:
+    """Claim every unread open page of a slot for one path; returns the claims it won (R72, D46: W2 uses
+    this before it continues a turn, so the idle listener stays quiet for those pages)."""
+    _, slot = pager._resolve(root, name)
+    records, _ = pager.read_slot(pager.slot_mailbox(root, slot))
+    cursor = pager.read_cursor(root, slot)
+    unread = sorted((r for r in pager.latest_states(records).values()
+                     if r["status"] in pager.OPEN_STATES and pager._unread(r, cursor)), key=lambda r: r["seq"])
+    return [c for c in (claim(root, slot, r, path) for r in unread) if c["won"]]
+
+
 def _open_ids(root: Path) -> set[str] | None:
     """Ids of every open page in every mailbox, or None when a mailbox cannot be read (prune nothing then)."""
     found: set[str] = set()

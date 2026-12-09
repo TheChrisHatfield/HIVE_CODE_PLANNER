@@ -59,7 +59,7 @@ def _reply(runtime: str, reason: str | None) -> str:
 
 def main() -> int:
     sys.path.insert(0, str(ROOT / "src"))
-    from hive_planner import pager
+    from hive_planner import pager, pager_claims
 
     runtime = (sys.argv[1] if len(sys.argv) > 1 else os.environ.get("HIVE_PAGER_RUNTIME", "claude")).strip().lower()
     slot = os.environ.get("HIVE_PAGER_SLOT", "").strip()
@@ -67,12 +67,14 @@ def main() -> int:
         print(_reply(runtime, None))
         return 0
     try:
-        row = pager.status(ROOT, slot)["slots"][0]
+        # R72, D46: continue only for pages this path wins; a page the idle listener (W4) or a watch (W1)
+        # already woke the chat for is not continued for again.
+        won = pager_claims.claim_unread(ROOT, slot, "W2")
     except pager.PagerError:
         print(_reply(runtime, None))
         return 0
-    if row["unread"] > 0:
-        reason = f"{row['unread']} unread page(s) on slot {slot}; run `hive-pager wait {slot}` and handle them"
+    if won:
+        reason = f"{len(won)} unread page(s) on slot {slot}; run `hive-pager wait {slot}` and handle them"
         print(_reply(runtime, reason))
     else:
         print(_reply(runtime, None))
