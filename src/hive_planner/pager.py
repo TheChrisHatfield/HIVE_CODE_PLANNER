@@ -68,6 +68,8 @@ SELF_JOIN_MODES = ("off", "request", "auto")  # R103: how chats join; `request` 
 ONBOARD_DEFAULTS = {"self_join": "request"}
 PRUNE_MODES = ("off", "safe", "full")  # R105: automatic prune scope; `safe` never touches bindings
 PRUNE_DEFAULTS = {"auto": "safe", "every_hours": 24, "idle_days": 14, "keep_closed_days": 7, "history_days": 90}
+CLUSTER_KEYS = ("members", "mode", "display")  # R106
+CLUSTER_MODES = ("all", "any")  # all: every member gets a copy; any: one member, the readiest
 AGENT_ID_PREFIX = "ag-"  # R102: agent ids are ag-<8 hex>, derived from the session id
 SCHEMA_VERSION = 1
 LOCK_WAIT_S = 5.0  # bounded retry for the per-slot lock (R3)
@@ -78,7 +80,8 @@ RECORD_STATUSES = frozenset({"queued", "pending", "delivered", "acked", "overdue
 OPEN_STATES = frozenset({"queued", "pending", "delivered", "overdue", "escalated", "blocked"})
 SLOT_WORK_STATES = frozenset({"queued", "pending", "delivered", "overdue"})  # what the slot itself must still handle
 TRUST_TIERS = frozenset({"human", "agent", "system"})
-PAGE_FIELDS = ("from", "to", "kind", "thread", "reply_to", "after", "ack_by", "repage_count", "trust", "task", "body")
+PAGE_FIELDS = ("from", "to", "kind", "thread", "reply_to", "after", "ack_by", "repage_count", "trust", "task", "body",
+               "cluster")  # cluster (R106): "<name>/<batch>" on a group page; left out of the record when None
 EXIT_OK, EXIT_REFUSED, EXIT_TIMEOUT = 0, 1, 3
 
 
@@ -162,6 +165,47 @@ def _parse_table(raw: object, table: str, defaults: dict, modes: dict[str, tuple
     return out
 
 
+def _parse_clusters(raw: object, names: dict[str, str]) -> dict:
+    """R106: [clusters.<name>] tables: members (slot names, aliases or agent ids) and mode (all | any).
+
+    A cluster name shares the namespace of slot names, aliases and agent ids, so a page's `to` is never
+    ambiguous. A member that names no slot is kept aside as dangling (prune removes it), so retiring a slot
+    never makes the config unreadable."""
+    clusters: dict[str, dict] = {}
+    if raw is None:
+        return clusters
+    if not isinstance(raw, dict):
+        raise PagerError("clusters must be a table")
+    for name, body in raw.items():
+        _check_slot_name(name)
+        if name in names:
+            raise PagerError(f"cluster name {name!r} is already used by slot {names[name]!r}")
+        if not isinstance(body, dict):
+            raise PagerError(f"clusters.{name} must be a table")
+        for key in body:
+            if key not in CLUSTER_KEYS:
+                raise PagerError(f"unknown key {key!r} in clusters.{name}; allowed: {', '.join(CLUSTER_KEYS)}")
+        mode = body.get("mode", "all")
+        if mode not in CLUSTER_MODES:
+            raise PagerError(f"clusters.{name}.mode must be one of {', '.join(CLUSTER_MODES)}, got {mode!r}")
+        listed = body.get("members", [])
+        if not isinstance(listed, list) or not all(isinstance(m, str) for m in listed):
+            raise PagerError(f"clusters.{name}.members must be a list of strings")
+        members: list[str] = []
+        dangling: list[str] = []
+        for member in listed:
+            slot = names.get(member)
+            if slot is None or slot in RESERVED:
+                dangling.append(member)
+            elif slot not in members:
+                members.append(slot)
+        display = body.get("display", name)
+        if not isinstance(display, str):
+            raise PagerError(f"clusters.{name}.display must be a string")
+        clusters[name] = {"members": members, "mode": mode, "display": display, "dangling": dangling}
+    return clusters
+
+
 def parse_config(data: dict) -> dict:
     """Validate a parsed TOML document. Returns timing (merged with defaults) and slots."""
     timing = dict(DEFAULTS)
@@ -221,7 +265,9 @@ def parse_config(data: dict) -> dict:
             seen_names[ident] = name
         elif owner != name and slots[owner].get("id") != ident:  # the id is another slot's name or alias
             raise PagerError(f"{ident!r} is already used by slot {owner!r}")
+    clusters = _parse_clusters(data.get("clusters"), seen_names)
     return {"timing": timing, "slots": slots, "_names": seen_names, "onboard": onboard, "prune": prune,
+            "clusters": clusters,
             "_timing_set": frozenset((data.get("timing") or {}).keys())}
 
 
@@ -469,6 +515,8 @@ def _append_unlocked(root: Path, slot: str, fields: dict) -> dict:
         raise PagerError(f"kind must be one of {sorted(RECORD_KINDS)}")
     if fields.get("status") not in RECORD_STATUSES:
         raise PagerError(f"status must be one of {sorted(RECORD_STATUSES)}")
+    if fields.get("cluster") is None and "cluster" in fields:
+        fields = {k: v for k, v in fields.items() if k != "cluster"}  # R106: only group pages carry the key
     mailbox = slot_mailbox(root, slot)
     records, valid_length = read_slot(mailbox)
     seq = max((int(r.get("seq", 0)) for r in records), default=0) + 1
@@ -871,7 +919,8 @@ def _closed(root: Path, thread: str, everything: list[tuple[str, dict]] | None =
 
 def _hops(root: Path, thread: str, everything: list[tuple[str, dict]] | None = None) -> int:
     records = _all_records(root) if everything is None else everything
-    return len({r["id"] for _, r in records if r.get("thread") == thread})
+    # R106: one group send is one hop, however many members it reached (its copies share "<name>/<batch>")
+    return len({r.get("cluster") or r["id"] for _, r in records if r.get("thread") == thread})
 
 
 def _escalate(root: Path, text: str, *, thread: str | None = None) -> dict:
@@ -888,8 +937,12 @@ def _escalate(root: Path, text: str, *, thread: str | None = None) -> dict:
 
 def page(root: Path, to: str, sender: str, body: str, *, kind: str = "page",
          ack_within: int | None = None, reply_to: str | None = None, after: str | None = None,
-         trust: str = "agent", operator_confirm: bool = False, task: str | None = None) -> dict:
-    """Send a page (R22). Writes the record under lock, then the notify flag. Refusals write nothing."""
+         trust: str = "agent", operator_confirm: bool = False, task: str | None = None,
+         thread: str | None = None, cluster: str | None = None) -> dict:
+    """Send a page (R22). Writes the record under lock, then the notify flag. Refusals write nothing.
+
+    `thread` and `cluster` are set by a group send (R106): its copies share one new thread and one
+    "<name>/<batch>" tag. A reply always joins its parent's thread."""
     config = load_config(root)
     timing = config["timing"]
     to_slot = resolve_slot(config, to)
@@ -914,7 +967,7 @@ def page(root: Path, to: str, sender: str, body: str, *, kind: str = "page",
         raise PagerError("ack_within must be a positive number of seconds")
     now = _now()
     page_id = uuid.uuid4().hex[:12]
-    thread = page_id
+    thread = thread or page_id
     if reply_to:
         _, parent = _lookup(root, reply_to)
         thread = parent.get("thread") or parent["id"]
@@ -939,7 +992,7 @@ def page(root: Path, to: str, sender: str, body: str, *, kind: str = "page",
     ack_by = _iso(now + dt.timedelta(seconds=within)) if status == "pending" else None
     fields = {"id": page_id, "from": from_slot, "to": to_slot, "kind": kind, "status": status,
               "thread": thread, "reply_to": reply_to, "after": after, "ack_by": ack_by, "repage_count": 0,
-              "trust": trust, "task": task, "body": body}
+              "trust": trust, "task": task, "body": body, "cluster": cluster}
     with _slot_lock(root, to_slot):
         # Depth and wake limits are decided under the same lock as the write, so concurrent senders cannot
         # both pass a limit that only one of them should.
@@ -1023,7 +1076,7 @@ def page_card(rec: dict, slot: str, cmd: str, more: int) -> str:
     """R100: one page as a short pager card. Body lines carry a `| ` prefix, so an untrusted body cannot pose
     as a command line of the card."""
     head = f"PAGE seq={rec['seq']} id={rec['id']} from={rec['from']}"
-    for key in ("thread", "reply_to", "task"):
+    for key in ("thread", "reply_to", "task", "cluster"):
         if rec.get(key):
             head += f" {key}={rec[key]}"
     body = (rec.get("body") or "").splitlines() or [""]
@@ -1611,11 +1664,57 @@ def main(argv: list[str] | None = None) -> int:
     prune_p.add_argument("--idle-days", type=int, default=None, help="default: prune.idle_days")
     prune_p.add_argument("--scope", choices=("safe", "full"), default="full",
                          help="safe: housekeeping only, bindings untouched (the automatic default)")
+    cluster_p = sub.add_parser("cluster", help="groups of agents paged by one name (R106)")
+    csub = cluster_p.add_subparsers(dest="action", required=True)
+    csub.add_parser("list", help="every cluster, its mode and members")
+    c_create = csub.add_parser("create", help="create a cluster")
+    c_create.add_argument("name")
+    c_create.add_argument("--mode", choices=CLUSTER_MODES, default="all", help="all: everyone; any: one member")
+    c_create.add_argument("--members", nargs="*", default=[], help="slot names, aliases or agent ids")
+    csub.add_parser("delete", help="delete a cluster (members keep their slots)").add_argument("name")
+    for verb in ("add", "remove"):
+        c_edit = csub.add_parser(verb, help=f"{verb} member slots")
+        c_edit.add_argument("name")
+        c_edit.add_argument("slots", nargs="+")
+    c_join = csub.add_parser("join", help="this chat's slot joins (the cluster is created if missing)")
+    c_join.add_argument("name")
+    c_join.add_argument("--mode", choices=CLUSTER_MODES, default="all", help="mode when the cluster is created")
+    c_join.add_argument("--session", default=None, help="default: CLAUDE_CODE_SESSION_ID")
+    c_leave = csub.add_parser("leave", help="this chat's slot leaves")
+    c_leave.add_argument("name")
+    c_leave.add_argument("--session", default=None, help="default: CLAUDE_CODE_SESSION_ID")
     hooks_p = sub.add_parser("install-hooks", help="register the chat hooks once per project (R101)")
     hooks_p.add_argument("--shared", action="store_true", help=".claude/settings.json instead of settings.local.json")
     args = parser.parse_args(argv)
     root = args.root if args.root is not None else discover_root(Path.cwd())
     try:
+        if args.command == "cluster":  # R106
+            from hive_planner import pager_clusters as clusters
+            from hive_planner import pager_onboard as onboard
+            if args.action == "list":
+                rows = clusters.listing(root)
+                if not args.json:
+                    for r in rows:
+                        extra = f"  dangling: {', '.join(r['dangling'])}" if r["dangling"] else ""
+                        print(f"{r['cluster']:<16} {r['mode']:<4} {', '.join(r['members']) or '(no members)'}{extra}")
+                    if not rows:
+                        print("no clusters")
+                    return EXIT_OK
+                payload = {"clusters": rows}
+            elif args.action == "create":
+                payload = clusters.create(root, args.name, mode=args.mode, members=args.members)
+            elif args.action == "delete":
+                payload = clusters.delete(root, args.name)
+            elif args.action == "add":
+                payload = clusters.add(root, args.name, args.slots)
+            elif args.action == "remove":
+                payload = clusters.remove(root, args.name, args.slots)
+            elif args.action == "join":
+                payload = clusters.join(root, args.name, onboard.current_session(args.session), mode=args.mode)
+            else:
+                payload = clusters.leave(root, args.name, onboard.current_session(args.session))
+            _emit(args, True, payload)
+            return EXIT_OK
         if args.command == "prune":  # R104
             from hive_planner import pager_prune
             if args.idle_days is not None and args.idle_days <= 0:
@@ -1636,8 +1735,9 @@ def main(argv: list[str] | None = None) -> int:
                 if not args.json:
                     for r in rows:
                         state = "running" if r["running"] else "bound" if r["bound"] else "unbound"
+                        groups = f" clusters={','.join(r['clusters'])}" if r["clusters"] else ""
                         print(f"{r['slot']:<16} {r['id'] or '-':<12} {state:<8} "
-                              f"listener={'yes' if r['listener'] else 'no':<3} unread={r['unread']}")
+                              f"listener={'yes' if r['listener'] else 'no':<3} unread={r['unread']}{groups}")
                     return EXIT_OK
                 payload = {"slots": rows}
             elif args.command == "whoami":
@@ -1673,6 +1773,19 @@ def main(argv: list[str] | None = None) -> int:
             payload = _public(load_config(root))
         elif args.command == "resolve":
             payload = {"slot": _resolve(root, args.name)[1]}
+        elif args.command == "page" and args.to in load_config(root)["clusters"]:  # R106: a group send
+            from hive_planner import pager_clusters
+            payload = pager_clusters.page_cluster(
+                root, args.to, args.sender, args.body, kind=args.kind, ack_within=args.ack_within,
+                reply_to=args.reply_to, after=args.after, trust=args.trust,
+                operator_confirm=args.operator_confirm, task=args.task)
+            if args.json and args.peer_notice:  # W6 per copy, as for a single page
+                from hive_planner import pager_sessions
+                listing = pager_sessions.list_sessions()
+                notices = [n for rec in payload["records"] if rec["status"] == "pending"
+                           and (n := pager_sessions.peer_notice(root, rec, listing))]
+                if notices:
+                    payload["peer_notices"] = notices
         elif args.command == "page":
             payload = {"record": page(root, args.to, args.sender, args.body, kind=args.kind,
                                       ack_within=args.ack_within, reply_to=args.reply_to, after=args.after,

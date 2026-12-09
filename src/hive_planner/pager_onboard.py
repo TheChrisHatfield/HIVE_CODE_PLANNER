@@ -43,13 +43,13 @@ def current_session(given: str | None = None) -> str:
     return session
 
 
-def _header(name: str) -> re.Pattern:
-    return re.compile(rf"^\s*\[\s*slots\.{re.escape(name)}\s*\]\s*(#.*)?$")
+def _header(name: str, table: str = "slots") -> re.Pattern:
+    return re.compile(rf"^\s*\[\s*{table}\.{re.escape(name)}\s*\]\s*(#.*)?$")
 
 
-def _table_span(lines: list[str], name: str) -> tuple[int, int] | None:
-    """(header index, end index) of the slot's table, or None when it is not in the file."""
-    head = _header(name)
+def _table_span(lines: list[str], name: str, table: str = "slots") -> tuple[int, int] | None:
+    """(header index, end index) of [<table>.<name>], or None when it is not in the file."""
+    head = _header(name, table)
     for i, line in enumerate(lines):
         if head.match(line):
             end = i + 1
@@ -59,32 +59,56 @@ def _table_span(lines: list[str], name: str) -> tuple[int, int] | None:
     return None
 
 
-_SESSION_LINE = re.compile(r"^\s*session\s*=")
+def _brackets(line: str) -> int:
+    code = line.split("#", 1)[0]
+    return code.count("[") - code.count("]")
 
 
-def set_session_text(text: str, name: str, session: str | None) -> str:
-    """The config text with slots.<name>.session set (or removed when session is None); the table is added
-    when missing. Only the session line changes; every other line is kept as written."""
+def _key_lines(lines: list[str], start: int, end: int, key: str) -> list[int]:
+    """Indexes of every line of `key = ...` inside a table, continuation lines of a multi-line array included."""
+    pattern = re.compile(rf"^\s*{re.escape(key)}\s*=")
+    out: list[int] = []
+    i = start + 1
+    while i < end:
+        if pattern.match(lines[i]):
+            depth = _brackets(lines[i])
+            out.append(i)
+            while depth > 0 and i + 1 < end:
+                i += 1
+                out.append(i)
+                depth += _brackets(lines[i])
+        i += 1
+    return out
+
+
+def set_key_text(text: str, table: str, name: str, key: str, literal: str | None) -> str:
+    """The config text with <table>.<name>.<key> set to a TOML literal (removed when None); the table is added
+    when missing. Only that key's lines change; every other line is kept as written."""
     nl = "\r\n" if "\r\n" in text else "\n"
     lines = text.splitlines()
-    span = _table_span(lines, name)
+    span = _table_span(lines, name, table)
     if span is None:
-        if session is None:
+        if literal is None:
             return text
         while lines and not lines[-1].strip():
             lines.pop()
-        lines += ([""] if lines else []) + [f"[slots.{name}]", f'session = "{session}"']
+        lines += ([""] if lines else []) + [f"[{table}.{name}]", f"{key} = {literal}"]
         return nl.join(lines) + nl
     start, end = span
-    body = [i for i in range(start + 1, end) if _SESSION_LINE.match(lines[i])]
-    if session is None:
+    body = _key_lines(lines, start, end, key)
+    if literal is None:
         lines = [line for i, line in enumerate(lines) if i not in body]
     elif body:
-        lines[body[0]] = f'session = "{session}"'
+        lines[body[0]] = f"{key} = {literal}"
         lines = [line for i, line in enumerate(lines) if i not in body[1:]]
     else:
-        lines.insert(start + 1, f'session = "{session}"')
+        lines.insert(start + 1, f"{key} = {literal}")
     return nl.join(lines) + nl
+
+
+def set_session_text(text: str, name: str, session: str | None) -> str:
+    """slots.<name>.session set, or removed when session is None (R101)."""
+    return set_key_text(text, "slots", name, "session", None if session is None else f'"{session}"')
 
 
 def _write_config(root: Path, text: str) -> dict:
@@ -108,11 +132,11 @@ def _read_text(root: Path) -> str:
         raise pager.PagerError(f"cannot read {pager.CONFIG_NAME}: {exc}") from exc
 
 
-def remove_table_text(text: str, name: str) -> str:
-    """The config text without the slot's table (R104 retire). Blank lines left at the seam are collapsed."""
+def remove_table_text(text: str, name: str, table: str = "slots") -> str:
+    """The config text without [<table>.<name>] (R104 retire, R106 delete). Blank lines at the seam collapse."""
     nl = "\r\n" if "\r\n" in text else "\n"
     lines = text.splitlines()
-    span = _table_span(lines, name)
+    span = _table_span(lines, name, table)
     if span is None:
         return text
     start, end = span
@@ -200,7 +224,8 @@ def whoami(root: Path, session: str) -> dict:
     slot = bound_slot_for(config, session)
     return {"id": pager.agent_id(session), "slot": slot, "session": session[:8] + "...",
             "listener": bool(slot) and listener_live(root, slot), "self_join": config["onboard"]["self_join"],
-            "hooks": hooks_installed(root)}
+            "hooks": hooks_installed(root),
+            "clusters": sorted(n for n, c in config["clusters"].items() if slot in c["members"]) if slot else []}
 
 
 def roster(root: Path) -> list[dict]:
@@ -217,7 +242,8 @@ def roster(root: Path) -> list[dict]:
         session = body.get("session")
         rows.append({"slot": slot, "id": body.get("id"), "display": body.get("display"),
                      "bound": bool(session), "running": bool(session) and pager.session_live(session),
-                     "listener": listener_live(root, slot), "unread": pager.unread_count(root, slot)})
+                     "listener": listener_live(root, slot), "unread": pager.unread_count(root, slot),
+                     "clusters": sorted(n for n, c in config["clusters"].items() if slot in c["members"])})
     return rows
 
 

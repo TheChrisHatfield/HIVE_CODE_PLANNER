@@ -30,6 +30,7 @@ import json
 import os
 import re
 import time
+import tomllib
 from pathlib import Path
 
 from . import pager, pager_claims, pager_onboard
@@ -228,6 +229,9 @@ def plan(root: Path, *, idle_days: int | None = None, now: float | None = None, 
         "retire": retire,
         "duplicates": duplicates,
         "compact": _compact_plan(root, config, closed_cutoff),
+        # R106: cluster members that name no slot (a retired or removed slot); housekeeping in every scope
+        "dangling": [{"cluster": n, "members": c["dangling"]} for n, c in sorted(config["clusters"].items())
+                     if c["dangling"]],
         "orphans": sorted(str(p.relative_to(store["store"])).replace("\\", "/") for p in orphans),
         "expired": sorted(str(p.relative_to(store["store"])).replace("\\", "/")
                           for p in _expired(root, now - settings["history_days"] * 86400)),
@@ -253,13 +257,19 @@ def apply(root: Path, *, now: float | None = None, **kwargs) -> dict:
     with pager._slot_lock(root, pager_onboard._CONFIG_LOCK):
         steps = plan(root, now=now, **kwargs)
         retired = {r["slot"] for r in steps["retire"]}
-        if steps["unbind"] or retired:
+        if steps["unbind"] or retired or steps["dangling"]:
             text = pager_onboard._read_text(root)
             for row in steps["unbind"]:
                 if row["slot"] not in retired:
                     text = pager_onboard.set_session_text(text, row["slot"], None)
             for slot in retired:
                 text = pager_onboard.remove_table_text(text, slot)
+            # R106: drop cluster members that name no slot, retired slots included, in the same edit
+            parsed = pager.parse_config(tomllib.loads(text))
+            for name, cluster in parsed["clusters"].items():
+                if cluster["dangling"]:
+                    literal = "[" + ", ".join(json.dumps(m) for m in cluster["members"]) + "]"
+                    text = pager_onboard.set_key_text(text, "clusters", name, "members", literal)
             pager_onboard._write_config(root, text)
     store = pager.store_paths(root)["store"]
     removed = []
@@ -303,7 +313,7 @@ def apply(root: Path, *, now: float | None = None, **kwargs) -> dict:
             rotated = True
         except OSError:
             pass
-    result = {"scope": steps["scope"], "unbound": [r["slot"] for r in steps["unbind"] if r["slot"] not in retired],
+    result = {"scope": steps["scope"], "dangling": steps["dangling"], "unbound": [r["slot"] for r in steps["unbind"] if r["slot"] not in retired],
               "retired": sorted(retired), "compacted": compacted, "files": removed, "expired": expired,
               "claims": claims, "rotated_log": rotated}
     pager._log(root, "prune", **result)
@@ -354,6 +364,8 @@ def plan_text(steps: dict) -> str:
             lines.append(f"  {label}: {len(steps[key])} ({shown})")
     if steps["claims"]:
         lines.append(f"  wake claims of closed pages: {steps['claims']}")
+    for row in steps["dangling"]:
+        lines.append(f"  cluster {row['cluster']}: drop members that name no slot ({', '.join(row['members'])})")
     if steps["rotate_log"]:
         lines.append(f"  rotate pager.log (over {LOG_MAX_BYTES // (1024 * 1024)} MB)")
     if len(lines) == 1:

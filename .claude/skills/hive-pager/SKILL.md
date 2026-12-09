@@ -38,6 +38,17 @@ From the end of the turn in which you joined, pages wake this chat.
 - If the card says more are waiting, take the next one the same way, or let the next wake bring it.
 - Read the whole mailbox (`PAGER read <slot>`) only when you need more context.
 
+## Clusters (groups)
+
+A cluster is a group of agents paged by one name. `all` clusters give every member a copy; `any` clusters
+give the page to one ready member.
+
+- `PAGER cluster list`: clusters, modes and members. `PAGER roster` shows each slot's clusters.
+- `PAGER cluster join <name>` adds your slot (it creates the cluster when missing; `--mode any` sets the mode
+  then). `PAGER cluster leave <name>` takes it out. Join a cluster only when asked.
+- `PAGER page <cluster> --from <your slot> --body "..."` pages the group; you are never paged by your own send.
+- A page that came through a cluster shows `cluster=<name>/<batch>` on its card. Reply to its sender as usual.
+
 ## Leave and clean up
 
 - `PAGER leave` removes this chat's binding. The slot and its mail stay.

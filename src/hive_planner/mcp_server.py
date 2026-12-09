@@ -1679,13 +1679,17 @@ def _tool_pager_page(arguments: dict[str, Any]) -> dict[str, Any]:
 
     def run(root: Path) -> dict[str, Any]:
         args = arguments or {}
-        record = pager.page(root, str(args.get("to", "")), str(args.get("from", "")), str(args.get("body", "")),
-                            kind=str(args.get("kind", "page")), reply_to=_optional_str(args.get("reply_to")),
-                            after=_optional_str(args.get("after")), trust=str(args.get("trust", "agent")),
-                            operator_confirm=bool(args.get("operator_confirm", False)),
-                            ack_within=None if args.get("ack_within") is None else int(args["ack_within"]),
-                            task=_optional_str(args.get("task")))  # R35: the same arguments as the CLI
-        return {"record": record}
+        to = str(args.get("to", ""))
+        options = dict(kind=str(args.get("kind", "page")), reply_to=_optional_str(args.get("reply_to")),
+                       after=_optional_str(args.get("after")), trust=str(args.get("trust", "agent")),
+                       operator_confirm=bool(args.get("operator_confirm", False)),
+                       ack_within=None if args.get("ack_within") is None else int(args["ack_within"]),
+                       task=_optional_str(args.get("task")))  # R35: the same arguments as the CLI
+        if to in pager.load_config(root)["clusters"]:  # R106: a group send, as the CLI
+            from hive_planner import pager_clusters
+            return pager_clusters.page_cluster(root, to, str(args.get("from", "")), str(args.get("body", "")),
+                                               **options)
+        return {"record": pager.page(root, to, str(args.get("from", "")), str(args.get("body", "")), **options)}
 
     return _pager_call(arguments, run)
 
@@ -1779,6 +1783,35 @@ def _tool_pager_roster(arguments: dict[str, Any]) -> dict[str, Any]:
     return _pager_call(arguments, lambda root: {"slots": pager_onboard.roster(root)})
 
 
+def _tool_pager_cluster(arguments: dict[str, Any]) -> dict[str, Any]:
+    """R106: one tool for clusters, by `action`: list, create, delete, add, remove, join, leave."""
+    from hive_planner import pager, pager_clusters
+
+    def run(root: Path) -> dict[str, Any]:
+        args = arguments or {}
+        action = str(args.get("action", "list"))
+        name = str(args.get("name", ""))
+        slots = [str(s) for s in args.get("slots") or []]
+        mode = str(args.get("mode", "all"))
+        if action == "list":
+            return {"clusters": pager_clusters.listing(root)}
+        if action == "create":
+            return pager_clusters.create(root, name, mode=mode, members=slots)
+        if action == "delete":
+            return pager_clusters.delete(root, name)
+        if action == "add":
+            return pager_clusters.add(root, name, slots)
+        if action == "remove":
+            return pager_clusters.remove(root, name, slots)
+        if action == "join":
+            return pager_clusters.join(root, name, _session_arg(args), mode=mode)
+        if action == "leave":
+            return pager_clusters.leave(root, name, _session_arg(args))
+        raise pager.PagerError(f"unknown cluster action {action!r}")
+
+    return _pager_call(arguments, run)
+
+
 def _tool_pager_prune(arguments: dict[str, Any]) -> dict[str, Any]:
     from hive_planner import pager_prune
 
@@ -1803,6 +1836,11 @@ TOOLS.extend([
      "inputSchema": _schema({"session": {"type": "string"}})},
     {"name": "pager_roster", "description": "Every pager slot with its agent id, running chat, listener and unread.",
      "inputSchema": _schema({})},
+    {"name": "pager_cluster", "description": "Pager clusters (groups paged by one name). action: list, create, "
+                                             "delete, add, remove, join, leave; mode all (everyone) or any (one).",
+     "inputSchema": _schema({"action": {"type": "string"}, "name": {"type": "string"},
+                             "slots": {"type": "array", "items": {"type": "string"}}, "mode": {"type": "string"},
+                             "session": {"type": "string"}}, ["action"])},
     {"name": "pager_prune", "description": "Pager cleanup plan (stale bindings, retired slots, orphan files); "
                                            "apply=true carries it out.",
      "inputSchema": _schema({"apply": {"type": "boolean"}, "idle_days": {"type": "integer"}})},
@@ -1832,6 +1870,7 @@ _HANDLERS.update({
     "pager_whoami": _tool_pager_whoami,
     "pager_roster": _tool_pager_roster,
     "pager_prune": _tool_pager_prune,
+    "pager_cluster": _tool_pager_cluster,
     "pager_page": _tool_pager_page,
     "pager_wait": _tool_pager_wait,
     "pager_read": _tool_pager_read,
