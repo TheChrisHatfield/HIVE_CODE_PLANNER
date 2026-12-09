@@ -80,6 +80,10 @@ class PagerError(Exception):
     """A refusal with a message for the operator. Maps to exit code 1."""
 
 
+class LockBusy(PagerError):
+    """The lock stayed held for the whole bounded wait. Callers that own a longer deadline retry (TL58)."""
+
+
 def _now() -> dt.datetime:
     return dt.datetime.now(dt.timezone.utc)
 
@@ -286,15 +290,15 @@ def _acquire(fd: int, what: str, wait_s: float | None = None) -> None:
             return
         except OSError:
             if time.monotonic() >= deadline:
-                raise PagerError(f"{what} is locked by another writer; retry") from None
+                raise LockBusy(f"{what} is locked by another writer; retry") from None
             time.sleep(0.05)
 
 
 @contextmanager
-def _slot_lock(root: Path, slot: str) -> Iterator[None]:
+def _slot_lock(root: Path, slot: str, wait_s: float | None = None) -> Iterator[None]:
     lock_fd = os.open(ensure_store(root)["slots"] / f"{slot}.lock", os.O_RDWR | os.O_CREAT)
     try:
-        _acquire(lock_fd, f"slot {slot!r}", _lock_wait_s(root))
+        _acquire(lock_fd, f"slot {slot!r}", _lock_wait_s(root) if wait_s is None else wait_s)
         try:
             yield
         finally:
@@ -903,31 +907,43 @@ def ack(root: Path, name: str, upto: int) -> list[dict]:
     return acked
 
 
+def _take(root: Path, slot: str, lock_wait_s: float) -> list[dict]:
+    """One poll under the slot lock: take every unread page and advance the cursor (raises LockBusy)."""
+    with _slot_lock(root, slot, lock_wait_s):
+        records, _ = read_slot(slot_mailbox(root, slot))
+        cursor = read_cursor(root, slot)
+        fresh = sorted((r for r in latest_states(records).values() if _unread(r, cursor)), key=lambda r: r["seq"])
+        if not fresh:
+            return []
+        # Every unread page past the old cursor is in `fresh`, so moving to the newest one skips nothing.
+        after = max(r["seq"] for r in fresh)
+        _write_small(_state_file(root, slot, "cursor"), str(after))
+        taken = _unique(fresh)
+        session = os.environ.get("HIVE_PAGER_SESSION", "").strip()  # R87: set by the SessionStart hook
+        _log(root, "take", slot=slot, ids=[r["id"] for r in taken], cursor_before=cursor, cursor_after=after,
+             **({"session": session} if session else {}))
+        return taken
+
+
 def wait(root: Path, name: str, timeout: float) -> list[dict]:
     """Block until new pages arrive, then return them and advance the read cursor (R4, R5, R23).
 
-    Returns an empty list on timeout. Pages are returned in seq order, one per page id (R38).
+    Returns an empty list on timeout. Pages are returned in seq order, one per page id (R38). A held slot lock
+    is retried inside the wait deadline; held past it, the wait times out (exit 3), never refuses (TL58, R80).
     """
     _, slot = _resolve(root, name)
     deadline = time.monotonic() + timeout
     while True:
-        with _slot_lock(root, slot):
-            records, _ = read_slot(slot_mailbox(root, slot))
-            cursor = read_cursor(root, slot)
-            fresh = sorted((r for r in latest_states(records).values() if _unread(r, cursor)),
-                           key=lambda r: r["seq"])
-            if fresh:
-                # Every unread page past the old cursor is in `fresh`, so moving to the newest one skips nothing.
-                after = max(r["seq"] for r in fresh)
-                _write_small(_state_file(root, slot, "cursor"), str(after))
-                taken = _unique(fresh)
-                session = os.environ.get("HIVE_PAGER_SESSION", "").strip()  # R87: set by the SessionStart hook
-                _log(root, "take", slot=slot, ids=[r["id"] for r in taken], cursor_before=cursor, cursor_after=after,
-                     **({"session": session} if session else {}))
-                return taken
+        try:
+            taken = _take(root, slot, max(0.05, min(_lock_wait_s(root), deadline - time.monotonic())))
+        except LockBusy:
+            taken = None  # the lock wait already spent the time; poll again at once
+        if taken:
+            return taken
         if time.monotonic() >= deadline:
             return []
-        time.sleep(0.2)
+        if taken is not None:
+            time.sleep(0.2)
 
 
 def wait_reply(root: Path, name: str, page_id: str, timeout: float) -> list[dict]:

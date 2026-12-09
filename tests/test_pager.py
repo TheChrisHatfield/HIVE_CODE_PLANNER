@@ -976,6 +976,59 @@ def test_mcp_wait_reports_timeout_like_the_cli(tmp_path):
     assert got["ok"] is True and got["timeout"] is False and len(got["pages"]) == 1
 
 
+def _hold_slot_lock(root: Path, slot: str, seconds: float):
+    """Hold the slot lock from another thread for `seconds`; returns the thread and an event set once held."""
+    import threading
+    held = threading.Event()
+
+    def run():
+        with pager._slot_lock(root, slot):
+            held.set()
+            time.sleep(seconds)
+
+    th = threading.Thread(target=run, daemon=True)
+    th.start()
+    assert held.wait(5)
+    return th
+
+
+def test_wait_retries_a_held_lock_inside_its_deadline(tmp_path, capsys):
+    """TL58, R80: a lock held for less than the deadline still returns the pages (exit 0)."""
+    root = _root(tmp_path)
+    pager.page(root, "w5", "b9", "hello")
+    th = _hold_slot_lock(root, "w5", 0.6)
+    assert pager.main(["--root", str(root), "--json", "wait", "w5", "--timeout", "5"]) == 0
+    assert len(json.loads(capsys.readouterr().out)["pages"]) == 1
+    th.join()
+
+
+def test_wait_with_a_lock_held_past_the_deadline_times_out(tmp_path, capsys):
+    """TL58, R33: a lock held past the deadline exits 3 (timeout), never 1 (refused)."""
+    root = _root(tmp_path)
+    pager.page(root, "w5", "b9", "hello")
+    th = _hold_slot_lock(root, "w5", 2.0)
+    start = time.monotonic()
+    assert pager.main(["--root", str(root), "--json", "wait", "w5", "--timeout", "0.5"]) == 3
+    assert time.monotonic() - start < 1.8  # bounded by the wait deadline, not the 5 s lock wait
+    capsys.readouterr()
+    th.join()
+    assert len(pager.wait(root, "w5", 1)) == 1  # the page was not lost
+
+
+def test_mcp_wait_shapes_for_a_held_lock_and_a_refusal(tmp_path):
+    """TL58, R74: a lock held past the deadline is a timeout; a refusal is ok=false with error."""
+    from hive_planner import mcp_server
+    root = _root(tmp_path)
+    (root / "pyproject.toml").write_text('[project]\nname = "scratch"\n', encoding="utf-8")
+    pager.page(root, "w5", "b9", "hello")
+    th = _hold_slot_lock(root, "w5", 1.5)
+    held = mcp_server._tool_pager_wait({"root": str(root), "slot": "w5", "timeout": 0.3})
+    assert held["ok"] is False and held["timeout"] is True and held["pages"] == []
+    th.join()
+    refused = mcp_server._tool_pager_wait({"root": str(root), "slot": "no-such-slot", "timeout": 0})
+    assert refused["ok"] is False and "error" in refused and "timeout" not in refused
+
+
 def test_status_says_why_a_slot_cannot_be_reached(tmp_path):
     root = _root(tmp_path)
     pager.page(root, "w5", "b9", "waiting for a reader")
