@@ -1662,7 +1662,7 @@ _HANDLERS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
 }
 
 
-# --- pager tools (spec agents-cm-pager, R35): same functions as the hive-pager CLI ---
+# --- pager tools (spec pager_system, R35): same functions as the hive-pager CLI ---
 
 def _pager_call(arguments: dict[str, Any], run: Callable[[Path], dict[str, Any]]) -> dict[str, Any]:
     from hive_planner import pager
@@ -1692,7 +1692,9 @@ def _tool_pager_wait(arguments: dict[str, Any]) -> dict[str, Any]:
     from hive_planner import pager
 
     def run(root: Path) -> dict[str, Any]:
-        timeout = float((arguments or {}).get("timeout", 30))
+        given = (arguments or {}).get("timeout")
+        # TL60, R74: with no timeout the MCP default is the config's wait_timeout_s, the same as the CLI
+        timeout = float(given) if given is not None else float(pager.load_config(root)["timing"]["wait_timeout_s"])
         pages = pager.wait(root, str((arguments or {}).get("slot", "")), timeout)
         # Same contract as the CLI (exit 3): a timeout is ok=false with timeout=true, never a silent ok=true.
         return {"ok": bool(pages), "timeout": not pages, "pages": pages, "untrusted": True}
