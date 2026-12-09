@@ -65,7 +65,9 @@ WAKE_PATHS = ("listen", "mod")  # R96: the slot's idle path, W4 (Stop-hook liste
 MONITOR_MAX_MS = 1800000  # S23: the Monitor tool's effective timeout_ms ceiling
 DEFAULT_WAKE_PATH = "listen"  # W4 stays the v1 idle path (D42)
 SELF_JOIN_MODES = ("off", "request", "auto")  # R103: how chats join; `request` = only when asked
-ONBOARD_DEFAULTS = {"self_join": "request", "prune_idle_days": 14}
+ONBOARD_DEFAULTS = {"self_join": "request"}
+PRUNE_MODES = ("off", "safe", "full")  # R105: automatic prune scope; `safe` never touches bindings
+PRUNE_DEFAULTS = {"auto": "safe", "every_hours": 24, "idle_days": 14, "keep_closed_days": 7, "history_days": 90}
 AGENT_ID_PREFIX = "ag-"  # R102: agent ids are ag-<8 hex>, derived from the session id
 SCHEMA_VERSION = 1
 LOCK_WAIT_S = 5.0  # bounded retry for the per-slot lock (R3)
@@ -124,7 +126,7 @@ def ensure_store(root: Path) -> dict[str, Path]:
 
 def _check_int(name: str, value: object) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        raise PagerError(f"timing.{name} must be a positive integer, got {value!r}")
+        raise PagerError(f"{name} must be a positive integer, got {value!r}")
     return value
 
 
@@ -140,23 +142,24 @@ def agent_id(session: str) -> str:
     return AGENT_ID_PREFIX + hashlib.sha256(session.encode("utf-8")).hexdigest()[:8]
 
 
-def _parse_onboard(raw: object) -> dict:
-    """R103: the [onboard] table: self_join mode and the prune age. Unknown keys are refused."""
-    onboard = dict(ONBOARD_DEFAULTS)
+def _parse_table(raw: object, table: str, defaults: dict, modes: dict[str, tuple]) -> dict:
+    """An optional settings table: keys from `defaults`, mode keys from `modes`, every other key a positive
+    integer. Unknown keys are refused (R103 [onboard], R105 [prune])."""
+    out = dict(defaults)
     if raw is None:
-        return onboard
+        return out
     if not isinstance(raw, dict):
-        raise PagerError("onboard must be a table")
+        raise PagerError(f"{table} must be a table")
     for key, value in raw.items():
-        if key not in ONBOARD_DEFAULTS:
-            raise PagerError(f"unknown onboard key {key!r}; allowed: {', '.join(ONBOARD_DEFAULTS)}")
-        if key == "self_join":
-            if value not in SELF_JOIN_MODES:
-                raise PagerError(f"onboard.self_join must be one of {', '.join(SELF_JOIN_MODES)}, got {value!r}")
-            onboard[key] = value
+        if key not in defaults:
+            raise PagerError(f"unknown {table} key {key!r}; allowed: {', '.join(defaults)}")
+        if key in modes:
+            if value not in modes[key]:
+                raise PagerError(f"{table}.{key} must be one of {', '.join(modes[key])}, got {value!r}")
+            out[key] = value
         else:
-            onboard[key] = _check_int(key, value)
-    return onboard
+            out[key] = _check_int(f"{table}.{key}", value)
+    return out
 
 
 def parse_config(data: dict) -> dict:
@@ -165,8 +168,9 @@ def parse_config(data: dict) -> dict:
     for key, value in (data.get("timing") or {}).items():
         if key not in DEFAULTS:
             raise PagerError(f"unknown timing key {key!r}")
-        timing[key] = _check_int(key, value)
-    onboard = _parse_onboard(data.get("onboard"))
+        timing[key] = _check_int(f"timing.{key}", value)
+    onboard = _parse_table(data.get("onboard"), "onboard", ONBOARD_DEFAULTS, {"self_join": SELF_JOIN_MODES})
+    prune = _parse_table(data.get("prune"), "prune", PRUNE_DEFAULTS, {"auto": PRUNE_MODES})
     slots: dict[str, dict] = {r: {"aliases": [], "display": r.title(), "wake": None, "session": None,
                                   "wake_path": DEFAULT_WAKE_PATH} for r in RESERVED}
     seen_names: dict[str, str] = {r: r for r in RESERVED}  # alias or name -> canonical slot
@@ -217,7 +221,7 @@ def parse_config(data: dict) -> dict:
             seen_names[ident] = name
         elif owner != name and slots[owner].get("id") != ident:  # the id is another slot's name or alias
             raise PagerError(f"{ident!r} is already used by slot {owner!r}")
-    return {"timing": timing, "slots": slots, "_names": seen_names, "onboard": onboard,
+    return {"timing": timing, "slots": slots, "_names": seen_names, "onboard": onboard, "prune": prune,
             "_timing_set": frozenset((data.get("timing") or {}).keys())}
 
 
@@ -1372,6 +1376,12 @@ def serve_once(root: Path, now: dt.datetime | None = None) -> dict:
     pruned = pager_claims.prune(root)  # R97: claims of closed pages go; open pages keep theirs
     if pruned:
         _log(root, "claims_pruned", count=pruned)
+    try:  # R105: the throttled automatic prune (at most once per prune.every_hours, across all processes)
+        from hive_planner import pager_prune
+
+        pager_prune.auto(root)
+    except Exception as exc:  # noqa: BLE001 - housekeeping never stops the daemon cycle
+        _log(root, "prune_failed", error=str(exc)[:200])
     _beat(root, "daemon", "heartbeat")
     return report
 
@@ -1598,7 +1608,9 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("roster", help="every slot with its agent id, running chat, listener and unread (R102)")
     prune_p = sub.add_parser("prune", help="show (or --apply) the cleanup of stale bindings and files (R104)")
     prune_p.add_argument("--apply", action="store_true", help="carry out the plan")
-    prune_p.add_argument("--idle-days", type=int, default=None, help="default: onboard.prune_idle_days")
+    prune_p.add_argument("--idle-days", type=int, default=None, help="default: prune.idle_days")
+    prune_p.add_argument("--scope", choices=("safe", "full"), default="full",
+                         help="safe: housekeeping only, bindings untouched (the automatic default)")
     hooks_p = sub.add_parser("install-hooks", help="register the chat hooks once per project (R101)")
     hooks_p.add_argument("--shared", action="store_true", help=".claude/settings.json instead of settings.local.json")
     args = parser.parse_args(argv)
@@ -1609,9 +1621,9 @@ def main(argv: list[str] | None = None) -> int:
             if args.idle_days is not None and args.idle_days <= 0:
                 raise PagerError("--idle-days must be a positive integer")
             if args.apply:
-                payload = pager_prune.apply(root, idle_days=args.idle_days)
+                payload = pager_prune.apply(root, idle_days=args.idle_days, scope=args.scope)
             else:
-                payload = pager_prune.plan(root, idle_days=args.idle_days)
+                payload = pager_prune.plan(root, idle_days=args.idle_days, scope=args.scope)
                 if not args.json:
                     print(pager_prune.plan_text(payload))
                     return EXIT_OK

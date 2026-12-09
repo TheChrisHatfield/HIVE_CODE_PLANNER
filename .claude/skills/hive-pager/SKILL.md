@@ -41,5 +41,6 @@ From the end of the turn in which you joined, pages wake this chat.
 ## Leave and clean up
 
 - `PAGER leave` removes this chat's binding. The slot and its mail stay.
-- `PAGER prune` shows a cleanup plan: bindings of closed chats, retired agent-id slots, orphan files and old wake
-  claims. Run `PAGER prune --apply` only when the user asks you to clean up.
+- Housekeeping runs on its own about once a day (old closed pages move to history, orphan files and old
+  claims go). `PAGER prune` shows the full cleanup plan, which also covers bindings of closed chats and
+  idle agent-id slots. Run `PAGER prune --apply` only when the user asks you to clean up.

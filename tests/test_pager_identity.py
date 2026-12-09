@@ -78,11 +78,15 @@ def test_self_join_off_refuses_join(tmp_path: Path):
         onboard.join(root, "qa", "s1")
 
 
-@pytest.mark.parametrize("body, match", [('self_join = "always"', "self_join must be"),
-                                         ("prune_idle_days = 0", "positive"), ("colour = 1", "unknown onboard key")])
-def test_bad_onboard_settings_are_refused(tmp_path: Path, body: str, match: str):
+@pytest.mark.parametrize("text, match", [
+    ('[onboard]\nself_join = "always"\n', "self_join must be"),
+    ("[onboard]\nprune_idle_days = 14\n", "unknown onboard key"),  # moved to [prune] idle_days (R105)
+    ("[prune]\nidle_days = 0\n", "prune.idle_days must be a positive"),
+    ('[prune]\nauto = "sometimes"\n', "prune.auto must be"),
+    ("[prune]\ncolour = 1\n", "unknown prune key")])
+def test_bad_onboard_and_prune_settings_are_refused(tmp_path: Path, text: str, match: str):
     with pytest.raises(pager.PagerError, match=match):
-        pager.load_config(_config(tmp_path, f"[onboard]\n{body}\n"))
+        pager.load_config(_config(tmp_path, text))
 
 
 def test_auto_join_only_in_auto_mode_and_only_for_a_new_unbound_chat(tmp_path: Path):
@@ -237,8 +241,12 @@ def test_a_duplicate_binding_keeps_the_sorted_first_slot(world):
 def test_orphan_files_are_cleared_and_orphan_mail_is_kept(world):
     root = world[0]
     store = pager.ensure_store(root)
-    (store["slots"] / "ghost.jsonl").write_text('{"x": 1}\n', encoding="utf-8")
-    (store["slots"] / "ghost.cursor").write_text("3", encoding="utf-8")
+    _config(root, "[slots.ghost]\n[slots.lead]\n")
+    _closed_page(root, "ghost", "closed mail")  # a removed slot whose pages are all closed
+    _config(root, "[slots.lead]\n")
+    for path in store["slots"].glob("ghost.*"):
+        if path.suffix not in (".jsonl", ".cursor"):
+            path.unlink()  # keep the test's file list to the mailbox and cursor
     (store["store"] / "listen-ghost.beat").write_text("{}", encoding="utf-8")
     (store["slots"] / "_config.lock").write_text("", encoding="utf-8")
     steps = pager_prune.plan(root, **_kw(world))
@@ -257,3 +265,95 @@ def test_the_plan_changes_nothing_and_the_cli_shows_it(world, capsys):
     assert "prune plan" in capsys.readouterr().out
     assert (root / pager.CONFIG_NAME).read_bytes() == before
     assert pager.main(["--root", str(root), "prune", "--idle-days", "0"]) == 1
+
+
+def test_an_orphan_mailbox_with_open_pages_stays(world):
+    """R54: a removed slot's open pages stay visible until they close."""
+    root = world[0]
+    _config(root, "[slots.gone]\n[slots.lead]\n")
+    pager.page(root, "gone", "lead", "still open")
+    _config(root, "[slots.lead]\n")
+    steps = pager_prune.plan(root, **_kw(world))
+    assert not any(rel.startswith("slots/gone.") for rel in steps["orphans"])
+
+
+# --- R105: compaction, expiry, automatic prune ---
+
+def _closed_page(root: Path, slot: str, body: str) -> dict:
+    rec = pager.page(root, slot, "lead", body)
+    pager.wait(root, slot, 1)
+    pager.ack(root, slot, rec["seq"])
+    return rec
+
+
+def test_split_keeps_open_pinned_close_and_newest_records():
+    t_old, t_new = "2026-01-01T00:00:00Z", "2026-12-08T00:00:00Z"
+    recs = [
+        {"seq": 1, "id": "a", "status": "pending", "ts_utc": t_old},
+        {"seq": 2, "id": "a", "status": "acked", "ts_utc": t_old},          # old closed: dropped
+        {"seq": 3, "id": "b", "status": "acked", "ts_utc": t_old},          # old closed but pinned
+        {"seq": 4, "id": "c", "status": "pending", "ts_utc": t_old},        # open: kept
+        {"seq": 5, "id": "d", "status": "cancelled", "kind": "close", "ts_utc": t_old},  # thread close
+        {"seq": 6, "id": "e", "status": "acked", "ts_utc": t_new},          # closed recently: kept
+        {"seq": 7, "id": "f", "status": "acked", "ts_utc": t_old},          # newest record: seq floor
+    ]
+    cutoff = pager._parse("2026-12-01T00:00:00Z")
+    keep, drop = pager_prune.split_records(recs, cutoff, pinned={"b"})
+    assert [r["seq"] for r in drop] == [1, 2]
+    assert [r["seq"] for r in keep] == [3, 4, 5, 6, 7]
+
+
+def test_compaction_moves_old_closed_records_to_history_and_seqs_keep_rising(world):
+    root = world[0]
+    _config(root, "[slots.qa]\n[slots.lead]\n")
+    old = [_closed_page(root, "qa", f"old {i}") for i in range(3)]
+    live = pager.page(root, "qa", "lead", "open one")
+    later = time.time() + 30 * DAY  # a month later, the old pages are past keep_closed_days
+    steps = pager_prune.plan(root, now=later, scope="safe", **_kw(world))
+    assert steps["compact"] == [{"slot": "qa", "drop": 6, "keep": 1}] and steps["unbind"] == []
+    result = pager_prune.apply(root, now=later, scope="safe", **_kw(world))
+    assert result["compacted"] == {"qa": 6}
+    records, _ = pager.read_slot(pager.slot_mailbox(root, "qa"))
+    assert [r["id"] for r in records] == [live["id"]]
+    history = list((pager.store_paths(root)["store"] / "history").glob("qa-*.jsonl"))
+    assert len(history) == 1 and all(r["id"] in history[0].read_text(encoding="utf-8") for r in old)
+    nxt = pager.page(root, "qa", "lead", "after compaction")
+    assert nxt["seq"] > live["seq"] and pager.unread_count(root, "qa") == 2  # no seq reuse, nothing lost
+
+
+def test_old_history_and_retired_files_expire(world):
+    root = world[0]
+    store = pager.ensure_store(root)["store"]
+    for folder in ("history", "retired"):
+        (store / folder).mkdir()
+        (store / folder / "x-2026-01.jsonl").write_text("{}\n", encoding="utf-8")
+    later = time.time() + 120 * DAY
+    assert pager_prune.plan(root, now=later, **_kw(world))["expired"] == ["history/x-2026-01.jsonl",
+                                                                          "retired/x-2026-01.jsonl"]
+    pager_prune.apply(root, now=later, **_kw(world))
+    assert not list((store / "history").iterdir()) and not list((store / "retired").iterdir())
+
+
+def test_auto_prune_is_safe_by_default_and_runs_once_per_interval(world):
+    root = world[0]
+    onboard.join(root, "qa", "gone")  # a stale binding: only `full` would remove it
+    first = pager_prune.auto(root, **_kw(world))
+    assert first is not None and first["scope"] == "safe" and first["unbound"] == []
+    assert pager_prune.auto(root, **_kw(world)) is None  # inside every_hours
+    assert pager_prune.auto(root, now=time.time() + 25 * 3600, **_kw(world)) is not None
+    assert pager.load_config(root)["slots"]["qa"]["session"] == "gone"
+
+
+def test_auto_prune_full_mode_unbinds_and_off_mode_does_nothing(world):
+    root = world[0]
+    _config(root, '[prune]\nauto = "full"\n')
+    onboard.join(root, "qa", "gone")
+    assert pager_prune.auto(root, **_kw(world))["unbound"] == ["qa"]
+    _config(root, '[prune]\nauto = "off"\n')
+    assert pager_prune.auto(root, now=time.time() + 30 * DAY, **_kw(world)) is None
+
+
+def test_a_busy_prune_lock_skips_the_run(world):
+    root = world[0]
+    with pager._slot_lock(root, "_prune"):
+        assert pager_prune.auto(root, **_kw(world)) is None

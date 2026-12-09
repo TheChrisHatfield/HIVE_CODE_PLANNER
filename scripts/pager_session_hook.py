@@ -50,6 +50,13 @@ def main(argv: list[str]) -> int:
             auto_join(ROOT, session_id, str(payload.get("source") or ""))
         except Exception:  # noqa: BLE001 - a hook never blocks the session
             pass
+    if argv[1] == "session-start" and not payload.get("agent_id"):
+        try:  # R105: throttled automatic prune (once per prune.every_hours), so the store never grows unbounded
+            from hive_planner.pager_prune import auto
+
+            auto(ROOT)
+        except Exception:  # noqa: BLE001 - a hook never blocks the session
+            pass
     try:
         from hive_planner.pager_listen import slot_for_session
 
