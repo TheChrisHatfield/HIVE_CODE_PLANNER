@@ -129,7 +129,7 @@ Controls calls this loop **CodeSpec**. Use it after a feature already has `spec.
 
 CLI: `py -3.11 -m hive_planner implementation-loop` with `status`, `start`, `handoff`, `check`, `accept`, or `commit`. Init installs the loop only with `--implementation-loop-pack`.
 
-Do not merge, push to trunk, force-push, or deploy from this loop.
+Do not merge, force-push, or deploy from this loop. It runs on the main branch only after `implementation-loop settings --allow-trunk on`.
 """
 
 

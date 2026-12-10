@@ -24,4 +24,4 @@ If a bug hunt is already in progress, finish or pause it before starting this lo
 
 On checker fail or stall the stop hook pings this chat. Continue the current task. After a passing commit, if open tasks remain, the stop hook pings for the next task. Do not wait for the human to say continue.
 
-Do not merge, push to trunk, force-push, or deploy.
+Do not merge, force-push, or deploy. Do not push to trunk yourself; `commit` pushes there only when the `allow_trunk` setting is on.

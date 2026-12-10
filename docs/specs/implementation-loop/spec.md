@@ -84,7 +84,7 @@ The agent must not commit, increment round trips, or write the handoff by hand. 
 - `docs/delta/20_micro/<feature>.md` exists.
 - `tasks.md` contains at least one unchecked task (`- [ ]`).
 - `.hive/implementation-loop/commands.json` has non-empty `build`, `test:quick`, and `test:full`.
-- The current Git branch is not trunk.
+- The current Git branch is not trunk, unless `allow_trunk` is on (R5).
 - Pack is `1-pack` or `4-pack`.
 - The feature id is one of the `**feature-id**` names under `## Active feature` in `AGENTS.md`. More than one name may be listed. A listed name is active. A name that is not listed blocks readiness. Same-file plan targets still block `start` unless `--allow-overlap` is set. `--force-feature` does not set it.
 
@@ -92,7 +92,7 @@ Trunk is `git symbolic-ref --short refs/remotes/origin/HEAD` when that ref exist
 
 Status exit code is `0` when ready **or** when the feature is `complete` (every box checked and the other R1 files exist). Exit `2` when blocked. The blocked message names each missing piece. The command does not create spec, plan, or tasks. Status JSON includes `round_trips`, `current_task`, `pack`, `pr_url`, and `state_status` from `state.json` when that file exists.
 
-Install is allowed on trunk. Readiness still blocks until the current branch is not trunk.
+Install is allowed on trunk. Readiness still blocks on trunk unless `allow_trunk` is on.
 
 A Hive project whose `pyproject` or `ci-check` entry point is present may record `py -3.11 -m pytest` as `test:quick` and `py -3.11 -m hive_planner ci-check` as `test:full` during install. Any required command that cannot be read from CI, `pyproject`, Make, Task, or package scripts stays empty. Empty required commands block readiness. The installer does not invent a command.
 
@@ -173,7 +173,7 @@ The loop does not run Spec Kit `/specify`, `/plan`, or `/tasks`. If those files 
 
 ### R5 — Git
 
-The coordinator commits on the current non-trunk branch after a task passes. The message is `implementation-loop <feature> <task-id-or-slug>`.
+The coordinator commits on the current branch after a task passes. That branch must not be trunk unless `allow_trunk` is on. The message is `implementation-loop <feature> <task-id-or-slug>`.
 
 Commit the task's product files, `tasks.md`, and any approved `plan.md` edit. Leave `.hive/implementation-loop/` runtime files unstaged.
 
@@ -185,7 +185,9 @@ When `origin` is missing, or `"push": false`, the coordinator commits locally an
 
 A push failure keeps the commit, sets `status` to `blocked`, and asks the human. It does not retry silently.
 
-The loop does not merge, does not push to trunk, does not force-push, and does not deploy.
+**Trunk opt-in (decision 2026-12-10).** `.hive/implementation-loop/settings.json` may hold `"allow_trunk": true`, set with `implementation-loop settings --allow-trunk on|off`. The default is off, and a missing, unreadable or non-boolean value means off. When on, readiness and `commit` accept trunk, `commit` pushes trunk when push is enabled, and no pull request is opened. Saving one setting keeps the others.
+
+The loop does not merge, does not force-push, and does not deploy. It pushes to trunk only when `allow_trunk` is on.
 
 ### R6 — Slice pause
 
@@ -237,7 +239,7 @@ Python enforces coordinator rules. It does not edit product code and does not wr
 | `implementation-loop handoff --role <role>` | Writes `handoff.md` for the **current** task (not merely the first open checkbox). Replaces `result.md` on the first coder/coordinator handoff of a task. Increments `round_trips`. At 10, blocks unless `--continue-after-cap`. The role name is not rejected for belonging to the other pack (role names are case-insensitive). Checker requires last coder `pass`. Reviewer requires last checker `pass` **after** the last coder (a recode invalidates the previous checker). Checker `fail` without `question` requires the next handoff to be `coder`; after that coder result, checker is allowed again. A `fail` with `question` re-hands the same role. Reviewer `needs-sign-off` does not forbid coder handoff or commit. Current branch must match `state.branch`. Detached `HEAD` is not a branch. Feature comes from `state.json`. Controls passes the role for the step on the CodeSpec block. |
 | `implementation-loop check` | Runs the checker infrastructure for the current task. 4-pack: last coder outcome must be `pass`; checker `fail` without `question` still returns to the coder first. 1-pack: loop must be running. Runs `build`, then `test:quick`, then `wiring-audit check` when that project enforces the audit. Appends a checker `result.md` entry (`pass` or `fail`) with command evidence. `ok` is false and the CLI exits 2 when the checker outcome is `fail` (the entry is still written). Does not increment `round_trips`, does not edit product code, and does not write a reviewer entry. Then `accept --role checker` as today. |
 | `implementation-loop accept --role <role>` | Passes only when `result.md` has an entry for this task and role with `outcome` `pass`, `fail`, or `needs-sign-off`. Missing is a failed pass (exit 2). A role is not rejected for belonging to the other pack. `needs-sign-off` sets `slice_signoff`. Checker or reviewer `fail` without `question` sets `next_role` to `coder`. A `fail` with `question` sets `next_role` to the same role. Controls accepts the latest result for the current task. |
-| `implementation-loop commit` | Refuses when the current branch is trunk or is not `state.branch`. Requires last checker `pass` for the current task. In 4-pack, that checker `pass` must be after the last coder. Does not require reviewer `pass` or wait on `needs-sign-off`. Blocks on `Assumption: unresolved`. Root `AGENTS.md` dirt does not block commit (decision 2026-11-09). Checks off the **current** task, commits new product files plus `tasks.md` and changed `plan.md`, leaves `.hive/` unstaged, skips paths dirty at `start` and tool caches, resets `round_trips` to 0. If `git add` or `git commit` fails, restore the previous `tasks.md` checkbox and do not keep a partial checkoff. Message is `implementation-loop <feature> <task-id-or-slug>`. Does not merge, force-push, or push to trunk. When `push` is true and `origin` exists, pushes the current branch; on failure keeps the commit, sets `blocked`, does not advance `current_task`, and does not retry. After the first successful push, if `pr_url` is empty, run `gh pr create` when `gh` is available; store the URL in `state.json`. If `gh` is missing, leave `pr_url` empty and do not raise. Slice-end `test:full` failure (including a missing executable or a malformed command string) keeps the commit, sets `blocked`, and does not advance `current_task` or append a retrospective line. `handoff` and `accept` treat role names as case-insensitive. Advance to the next task (or `complete`) only after push and slice `test:full` succeed. When completed-feature count is at least 5 more than `last_retrospective_n`, write `docs/proposals/implementation-loop-candidates.md` if missing (`# operational` and `# behavioral`), set `last_retrospective_n`, and set `next_role` to `retrospective`. |
+| `implementation-loop commit` | Refuses when the current branch is trunk (unless `allow_trunk` is on) or is not `state.branch`. Requires last checker `pass` for the current task. In 4-pack, that checker `pass` must be after the last coder. Does not require reviewer `pass` or wait on `needs-sign-off`. Blocks on `Assumption: unresolved`. Root `AGENTS.md` dirt does not block commit (decision 2026-11-09). Checks off the **current** task, commits new product files plus `tasks.md` and changed `plan.md`, leaves `.hive/` unstaged, skips paths dirty at `start` and tool caches, resets `round_trips` to 0. If `git add` or `git commit` fails, restore the previous `tasks.md` checkbox and do not keep a partial checkoff. Message is `implementation-loop <feature> <task-id-or-slug>`. Does not merge or force-push. Pushes to trunk only when `allow_trunk` is on, and opens no pull request there. When `push` is true and `origin` exists, pushes the current branch; on failure keeps the commit, sets `blocked`, does not advance `current_task`, and does not retry. After the first successful push, if `pr_url` is empty, run `gh pr create` when `gh` is available; store the URL in `state.json`. If `gh` is missing, leave `pr_url` empty and do not raise. Slice-end `test:full` failure (including a missing executable or a malformed command string) keeps the commit, sets `blocked`, and does not advance `current_task` or append a retrospective line. `handoff` and `accept` treat role names as case-insensitive. Advance to the next task (or `complete`) only after push and slice `test:full` succeed. When completed-feature count is at least 5 more than `last_retrospective_n`, write `docs/proposals/implementation-loop-candidates.md` if missing (`# operational` and `# behavioral`), set `last_retrospective_n`, and set `next_role` to `retrospective`. |
 
 ### R11 — File overlap before start or switch
 

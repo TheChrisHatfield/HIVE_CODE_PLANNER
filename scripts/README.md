@@ -137,7 +137,7 @@ You can also type **implementation loop** or **code spec** in Cursor chat on tha
 
 New projects do not install this loop unless you pass `--implementation-loop-pack`.
 
-From this loop, do not merge, push to the main branch, force-push, or deploy.
+The loop refuses to run on the main branch unless you turn that on with `py -3.11 -m hive_planner implementation-loop settings --allow-trunk on`. It then commits and pushes straight to main. It never merges, force-pushes, or deploys.
 
 Command, if you prefer a terminal:
 

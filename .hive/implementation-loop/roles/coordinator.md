@@ -28,7 +28,7 @@ A role `fail` with `question` set: ask the human, then re-hand the same role (on
 
 Run `implementation-loop commit` after the checker outcome is `pass`. Do not wait for reviewer or sign-off. Do not `git commit` yourself. Python commits product files, `tasks.md`, and any `plan.md` edit, leaves `.hive/` unstaged, and uses a message with the feature id and task id or a 6–10 word slug.
 
-Do not merge, push to trunk, force-push, or deploy.
+Do not merge, force-push, or deploy. Do not push to trunk yourself; `commit` pushes there only when the `allow_trunk` setting is on.
 
 Python pushes when `push` is true and `origin` exists. If push fails, the commit is kept, `status` is `blocked`, and you ask the human. Do not retry silently.
 

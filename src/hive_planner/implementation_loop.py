@@ -310,7 +310,7 @@ def _require_non_trunk(root: Path, action: str) -> str:
     trunk = _resolve_trunk(root)
     if not branch or branch == "HEAD":
         raise CoordinatorError("no current git branch", action=action)
-    if branch == trunk:
+    if branch == trunk and not read_allow_trunk(root):
         raise CoordinatorError(
             f"current branch '{branch}' is trunk '{trunk}'",
             action=action,
@@ -551,7 +551,7 @@ If a bug hunt is already in progress, finish or pause it before starting this lo
 
 On checker fail or stall the stop hook pings this chat. Continue the current task. After a passing commit, if open tasks remain, the stop hook pings for the next task. Do not wait for the human to say continue.
 
-Do not merge, push to trunk, force-push, or deploy.
+Do not merge, force-push, or deploy. Do not push to trunk yourself; `commit` pushes there only when the `allow_trunk` setting is on.
 """
 
 
@@ -590,7 +590,7 @@ def render_role_coordinator(pack: str) -> str:
         "",
         "Run `implementation-loop commit` after the checker outcome is `pass`. Do not wait for reviewer or sign-off. Do not `git commit` yourself. Python commits product files, `tasks.md`, and any `plan.md` edit, leaves `.hive/` unstaged, and uses a message with the feature id and task id or a 6–10 word slug.",
         "",
-        "Do not merge, push to trunk, force-push, or deploy.",
+        "Do not merge, force-push, or deploy. Do not push to trunk yourself; `commit` pushes there only when the `allow_trunk` setting is on.",
         "",
         "Python pushes when `push` is true and `origin` exists. If push fails, the commit is kept, `status` is `blocked`, and you ask the human. Do not retry silently.",
         "",
@@ -876,7 +876,7 @@ def assess_implementation_readiness(root: Path, feature: str) -> ReadinessReport
     branch = _current_branch(root)
     if not branch or branch == "HEAD":
         missing.append("no current git branch")
-    elif branch == trunk:
+    elif branch == trunk and not read_allow_trunk(root):
         missing.append(f"current branch '{branch}' is trunk '{trunk}'")
 
     ready = not missing
@@ -973,15 +973,37 @@ def read_dirty_override(root: Path) -> str:
 
     Missing or unreadable settings fail closed to 'block'.
     """
-    path = _settings_path(root)
-    if not path.exists():
-        return "block"
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return "block"
-    mode = str(raw.get("dirty_override", "block")).strip().lower() if isinstance(raw, dict) else "block"
+    mode = str(_read_settings(root).get("dirty_override", "block")).strip().lower()
     return mode if mode in DIRTY_OVERRIDE_MODES else "block"
+
+
+def _read_settings(root: Path) -> dict[str, Any]:
+    """The settings object, or empty when the file is missing or unreadable."""
+    try:
+        raw = json.loads(_settings_path(root).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _write_setting(root: Path, key: str, value: Any) -> None:
+    """Store one setting and keep the others."""
+    settings = _read_settings(root)
+    settings[key] = value
+    path = _settings_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+
+
+def read_allow_trunk(root: Path) -> bool:
+    """True only when settings.json holds a literal true. Anything else keeps trunk closed."""
+    return _read_settings(root).get("allow_trunk") is True
+
+
+def set_allow_trunk(root: Path, allow: bool) -> bool:
+    """Persist whether the loop may run, commit and push on trunk."""
+    _write_setting(root, "allow_trunk", bool(allow))
+    return bool(allow)
 
 
 CONTINUE_REL = LOOP_DIR / "continue.json"
@@ -1100,9 +1122,7 @@ def set_dirty_override(root: Path, mode: str) -> str:
             "dirty_override must be block or allow",
             action="settings",
         )
-    path = _settings_path(root)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"dirty_override": mode}, indent=2) + "\n", encoding="utf-8")
+    _write_setting(root, "dirty_override", mode)
     return mode
 
 
@@ -1898,6 +1918,8 @@ def _gh(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 
 def _open_or_reuse_pull_request(root: Path, state: LoopState, feature: str) -> str:
+    if state.branch and state.branch == _resolve_trunk(root):
+        return ""
     existing = state.pr_url.strip()
     if existing:
         return existing

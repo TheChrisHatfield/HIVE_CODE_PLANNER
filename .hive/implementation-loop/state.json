@@ -1,11 +1,11 @@
 {
   "feature": "pager_system",
   "pack": "1-pack",
-  "branch": "pager_system",
+  "branch": "main",
   "current_task": "S1b Spike: the same two checks (watcher wake and stop-hook continuation) in Cursor on this machine. Open; Cursor reply shape is implemented but not run live.",
   "round_trips": 0,
   "status": "running",
-  "pr_url": "https://github.com/TheChrisHatfield/HIVE_CODE_PLANNER/pull/1",
+  "pr_url": "",
   "slice_signoff": "continue",
   "baseline_dirty": [
     ".cursor/commands/bug-hunt.md",

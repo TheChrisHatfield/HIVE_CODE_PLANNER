@@ -612,7 +612,13 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     impl_settings = impl_sub.add_parser(
         "settings",
-        help="Show or set the persistent dirty-file override (.hive/implementation-loop/settings.json)",
+        help="Show or set persistent loop settings (.hive/implementation-loop/settings.json)",
+    )
+    impl_settings.add_argument(
+        "--allow-trunk",
+        choices=["on", "off"],
+        default=None,
+        help="off (default): the loop refuses to run on trunk. on: it runs, commits and pushes on trunk",
     )
     impl_settings.add_argument(
         "--dirty-override",
@@ -1590,13 +1596,23 @@ def _cmd_implementation_loop(args: argparse.Namespace, paths: RepoPaths, root: P
         preview_agent_prompt,
         read_dirty_override,
         set_dirty_override,
+        read_allow_trunk,
+        set_allow_trunk,
     )
 
     if args.implementation_loop_command == "settings":
         try:
             if args.dirty_override is not None:
                 set_dirty_override(root, args.dirty_override)
-            print(json.dumps({"ok": True, "action": "settings", "dirty_override": read_dirty_override(root)}, indent=2))
+            if args.allow_trunk is not None:
+                set_allow_trunk(root, args.allow_trunk == "on")
+            shown = {
+                "ok": True,
+                "action": "settings",
+                "dirty_override": read_dirty_override(root),
+                "allow_trunk": read_allow_trunk(root),
+            }
+            print(json.dumps(shown, indent=2))
             return 0
         except CoordinatorError as exc:
             print(json.dumps({"ok": False, "action": "settings", "blocked_reason": str(exc)}, indent=2))
