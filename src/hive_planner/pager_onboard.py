@@ -63,7 +63,9 @@ def _dotted(table: str, name: str) -> str:
 
 
 def _header(name: str, table: str = "slots") -> re.Pattern:
-    path = re.escape(_dotted(table, name)).replace("\\.", "\\s*\\.\\s*")
+    # TOML lets each part be quoted ([slots."b"] is [slots.b]), as a person may have written it
+    parts = [re.escape(part) for part in _dotted(table, name).split(".")]
+    path = r"\s*\.\s*".join(f"(?:{part}|\"{part}\"|'{part}')" for part in parts)
     return re.compile(rf"^\s*\[\s*{path}\s*\]\s*(#.*)?$")
 
 
@@ -79,8 +81,12 @@ def _table_span(lines: list[str], name: str, table: str = "slots") -> tuple[int,
     return None
 
 
+_QUOTED = re.compile(r""""(?:\\.|[^"\\])*"|'[^']*'""")
+
+
 def _brackets(line: str) -> int:
-    code = line.split("#", 1)[0]
+    """How many brackets the line leaves open. A bracket or # inside a quoted value is text, not syntax."""
+    code = _QUOTED.sub("", line).split("#", 1)[0]
     return code.count("[") - code.count("]")
 
 
@@ -198,7 +204,7 @@ def save_settings(root: Path, *, self_join: str, prune_auto: str, nest_enabled: 
 def _read_text(root: Path) -> str:
     path = root / pager.CONFIG_NAME
     try:
-        return path.read_bytes().decode("utf-8") if path.exists() else ""
+        return path.read_bytes().decode("utf-8-sig") if path.exists() else ""
     except (OSError, UnicodeDecodeError) as exc:
         raise pager.PagerError(f"cannot read {pager.CONFIG_NAME}: {exc}") from exc
 
@@ -211,6 +217,9 @@ def remove_table_text(text: str, name: str, table: str = "slots") -> str:
     if span is None:
         return text
     start, end = span
+    # the comments and blank lines just above the next header introduce that section, not this one: keep them
+    while end > start + 1 and (not lines[end - 1].strip() or lines[end - 1].lstrip().startswith("#")):
+        end -= 1
     lines = lines[:start] + lines[end:]
     while start < len(lines) and start > 0 and not lines[start].strip() and not lines[start - 1].strip():
         del lines[start]
@@ -355,6 +364,21 @@ def leave(root: Path, session: str) -> list[str]:
 # --- hooks ------------------------------------------------------------------------
 
 
+def hook_root(fallback: Path) -> Path:
+    """The store a chat hook serves. `install_hooks` points other repos at this checkout's scripts, so the
+    script's own folder says nothing about which repo the chat is in: HIVE_PAGER_ROOT when set, else the
+    nearest hive-pager.toml at or above the chat's project folder, then its working folder, else `fallback`."""
+    given = os.environ.get("HIVE_PAGER_ROOT")
+    if given:
+        return Path(given)
+    for start in (os.environ.get("CLAUDE_PROJECT_DIR"), os.getcwd()):
+        if start:
+            found = pager.discover_root(Path(start))
+            if (found / pager.CONFIG_NAME).is_file():
+                return found
+    return fallback
+
+
 def scripts_dir() -> Path:
     return Path(__file__).resolve().parents[2] / "scripts"
 
@@ -383,7 +407,7 @@ def hooks_installed(root: Path) -> bool:
     """True when the idle listener hook is registered in this project's local or shared settings."""
     for shared in (False, True):
         try:
-            data = json.loads(settings_path(root, shared).read_text(encoding="utf-8"))
+            data = json.loads(settings_path(root, shared).read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             continue
         if isinstance(data, dict) and _has_script((data.get("hooks") or {}).get("Stop"), "pager_listen_hook.py", []):
@@ -395,7 +419,7 @@ def install_hooks(root: Path, *, shared: bool = False) -> dict:
     """Register the three chat hooks once per project; hooks already present are kept (R101)."""
     path = settings_path(root, shared)
     try:
-        data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        data = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
     except (OSError, ValueError) as exc:
         raise pager.PagerError(f"cannot read {path}: {exc}; fix it by hand first") from exc
     if not isinstance(data, dict):
@@ -403,6 +427,10 @@ def install_hooks(root: Path, *, shared: bool = False) -> dict:
     hooks = data.setdefault("hooks", {})
     if not isinstance(hooks, dict):
         raise pager.PagerError(f"`hooks` in {path} is not an object; fix it by hand first")
+    missing = sorted({script for script, _, _ in HOOK_SCRIPTS.values() if not (scripts_dir() / script).is_file()})
+    if missing:  # an installed package without the checkout: hooks pointing nowhere would fail on every turn
+        raise pager.PagerError(f"hook scripts not found in {scripts_dir()}: {', '.join(missing)}; run this from "
+                               "a Hive Planner source checkout")
     folder = scripts_dir().as_posix()
     python = _python()
     added, kept = [], []

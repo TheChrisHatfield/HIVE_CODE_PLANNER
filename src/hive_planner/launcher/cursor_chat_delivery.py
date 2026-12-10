@@ -176,6 +176,18 @@ def _loop_in_progress(repo: Path, phrase: str) -> bool:
     return actual == want
 
 
+def _busy_reason(repo: Path, phrase: str) -> str:
+    """Why this loop counts as already in progress. A blocked CodeSpec loop is not generating."""
+    if phrase == "code spec":
+        state = _read_json_object(repo / ".hive" / "implementation-loop" / "state.json") or {}
+        if state.get("status") == "blocked":
+            words = str(state.get("current_task") or "").split()
+            task = f" on task {words[0]}" if words else ""
+            why = str(state.get("blocked_reason") or "").strip()
+            return f"CodeSpec is blocked{task}. {why[:300] or 'Pick Status and press Run for details.'}"
+    return f"The {phrase} loop is already running on this project."
+
+
 def _command_missing(repo: Path, phrase: str) -> bool:
     rel = PHRASE_COMMANDS.get(phrase)
     if rel is None:
@@ -253,21 +265,28 @@ class CursorChatTarget:
         self.storage_root = storage_root
         self.on_request = on_request
         self.timeout = timeout
+        # Plain words for the last outcome that was not "sent"; the button shows them.
+        self.reason = ""
+
+    def _stop(self, outcome: str, reason: str) -> str:
+        self.reason = reason
+        return outcome
 
     def deliver(self, name: str, repo: Path, phrase: str) -> str:
+        self.reason = ""
         try:
             return self._deliver(name, repo, phrase)
-        except (OSError, sqlite3.Error, UnicodeError, json.JSONDecodeError, TypeError, ValueError):
-            return "failed"
+        except (OSError, sqlite3.Error, UnicodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
+            return self._stop("failed", f"Could not read Cursor's chat list ({type(exc).__name__}).")
 
     def _deliver(self, name: str, repo: Path, phrase: str) -> str:
         if phrase not in PHRASE_COMMANDS:
             return "failed"
         if self.db_path is None or self.storage_root is None or not self.db_path.is_file():
-            return "failed"
+            return self._stop("failed", "Cursor's chat list was not found on this computer.")
         workspace_ids = workspace_ids_for_repo(repo, self.storage_root)
         if not workspace_ids:
-            return "not_found"
+            return self._stop("not_found", "This project has not been opened in Cursor.")
         conn = _open_ro(self.db_path)
         try:
             placeholders = ", ".join("?" for _ in workspace_ids)
@@ -290,14 +309,20 @@ class CursorChatTarget:
                 continue
             matches.append((str(composer_id), stamp, draft))
         composer_id, early = _select_header(matches)
+        if early == "not_found":
+            if not name.strip():
+                return self._stop(early, "Type the chat's title in the Tab box first.")
+            return self._stop(early, f"No open chat in this project is titled \"{name.strip()}\".")
+        if early == "refused":
+            return self._stop(early, "That chat is an unsent draft. Send one message in it first.")
         if early:
-            return early
-        if _command_missing(repo, phrase) or _loop_in_progress(repo, phrase):
-            if _command_missing(repo, phrase):
-                return "refused"
-            return "already_generating"
+            return self._stop(early, "Two chats share that title. Rename one.")
+        if _command_missing(repo, phrase):
+            return self._stop("refused", "This loop is not enabled here. Pick Enable and press Run.")
+        if _loop_in_progress(repo, phrase):
+            return self._stop("already_generating", _busy_reason(repo, phrase))
         if _composer_status(self.db_path, composer_id) == "generating":
-            return "already_generating"
+            return self._stop("already_generating", "That chat is still replying. Try again when it finishes.")
         nonce = uuid.uuid4().hex
         request = {"nonce": nonce, "composerId": composer_id, "phrase": phrase}
         request_path = repo / REQUEST_REL
@@ -310,9 +335,9 @@ class CursorChatTarget:
             self.on_request(request_path)
         outcome = self._wait_result(result_path, nonce)
         if outcome != "sent":
-            return "failed"
+            return self._stop("failed", "Nothing in Cursor picked up the request.")
         if _composer_status(self.db_path, composer_id) != "generating":
-            return "failed"
+            return self._stop("failed", "The phrase was handed over, but the chat did not start.")
         return "sent"
 
     def _wait_result(self, result_path: Path, nonce: str) -> str:

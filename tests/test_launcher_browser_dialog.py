@@ -81,3 +81,33 @@ def test_a_found_browser_gets_no_hint(app, monkeypatch) -> None:
     dialogs = [c for c in root.winfo_children() if isinstance(c, tk.Toplevel)]
     texts = _labels(dialogs[-1], [])
     assert not any("No supported browser was found" in t for t in texts)
+
+
+def test_the_dialog_grows_to_show_the_steps_after_install(app, monkeypatch) -> None:
+    from pathlib import Path
+    from tkinter import ttk
+
+    from hive_planner import browser_ext
+
+    instance, root = app
+    detected = {k: None for k in browser_ext.BROWSERS}
+    detected["chrome"] = Path("C:/fake/chrome.exe")
+    folder = Path("C:/fake/HivePlanner/browser-extension/chatgpt-share-to-markdown")
+    steps = [f"Step {n}: a long instruction about what to do next in the browser window." for n in range(5)]
+    monkeypatch.setattr(browser_ext, "detect_browsers", lambda: detected)
+    monkeypatch.setattr(browser_ext, "set_up_for_browser", lambda key, found=None: (folder, steps))
+    monkeypatch.setattr(instance.root, "clipboard_clear", lambda: None)
+    monkeypatch.setattr(instance.root, "clipboard_append", lambda _s: None)
+    instance._on_install_browser_extension()
+    root.update()
+    dialog = [c for c in root.winfo_children() if isinstance(c, tk.Toplevel)][-1]
+
+    def buttons(widget):
+        for child in widget.winfo_children():
+            if isinstance(child, ttk.Button):
+                yield child
+            yield from buttons(child)
+
+    next(b for b in buttons(dialog) if str(b.cget("text")) == "Install").invoke()
+    dialog.update()
+    assert dialog.winfo_height() >= dialog.winfo_reqheight()

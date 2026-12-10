@@ -246,11 +246,12 @@ def test_the_operator_always_passes(hive: Path):
 def test_inside_a_cluster_the_gateway_is_skipped_and_every_member_is_paged(hive: Path):
     sent = clusters.page_cluster(hive, "backend", "dev", "team note")
     assert [r["to"] for r in sent["records"]] == ["qa"]  # the only other member
-    clusters.add(hive, "backend", ["ops"])
+    clusters.add(hive, "backend", ["ops"], operator_confirm=True)
     assert sorted(r["to"] for r in clusters.page_cluster(hive, "backend", "dev", "x")["records"]) == ["ops", "qa"]
 
 
 def test_cluster_to_cluster_goes_gateway_to_gateway_and_the_card_answers_as_a_cluster(hive: Path, capsys):
+    clusters.open_gate(hive, "backend", "frontend", operator_confirm=True)  # R117; the answer needs no gate
     sent = clusters.page_cluster(hive, "frontend", "dev", "need an API", as_cluster="backend")
     rec = sent["records"][0]
     assert rec["to"] == "ui" and rec["from_cluster"] == "backend" and rec["cluster"].startswith("frontend/")
@@ -274,7 +275,7 @@ def test_nested_clusters_route_through_each_childs_gateway(hive: Path):
     assert pager.load_config(hive)["clusters"]["hive"]["expanded"] == ["dev", "lead", "qa", "ui", "web"]
     sent = clusters.page_cluster(hive, "hive", "solo", "all hands")
     assert sorted(r["to"] for r in sent["records"]) == ["lead", "qa", "ui"]
-    clusters.configure(hive, "hive", silo=True)
+    clusters.configure(hive, "hive", silo=True, operator_confirm=True)
     assert pager.page(hive, "web", "qa", "sibling inside the parent silo")["to"] == "web"  # share silo hive
 
 
@@ -289,7 +290,7 @@ def test_a_cluster_cycle_is_refused(hive: Path):
 def test_gateway_must_be_inside_and_a_lost_gateway_is_pruned(hive: Path):
     with pytest.raises(pager.PagerError, match="not a slot inside"):
         clusters.configure(hive, "backend", gateway="ui")
-    clusters.remove(hive, "backend", ["qa"])  # the gateway left the cluster
+    clusters.remove(hive, "backend", ["qa"], operator_confirm=True)  # the gateway left the cluster
     cluster = pager.load_config(hive)["clusters"]["backend"]
     assert cluster["gateway"] is None and cluster["dangling"] == ["gateway:qa"]
     pager_prune.apply(hive, scope="safe")
@@ -298,7 +299,7 @@ def test_gateway_must_be_inside_and_a_lost_gateway_is_pruned(hive: Path):
 
 def test_deleting_a_child_leaves_it_dangling_in_the_parent_until_prune(hive: Path):
     clusters.create(hive, "hive", members=["backend", "frontend"])
-    clusters.delete(hive, "frontend")
+    clusters.delete(hive, "frontend", operator_confirm=True)
     assert pager.load_config(hive)["clusters"]["hive"]["dangling"] == ["frontend"]
     pager_prune.apply(hive, scope="safe")
     hive_cluster = pager.load_config(hive)["clusters"]["hive"]
@@ -308,7 +309,8 @@ def test_deleting_a_child_leaves_it_dangling_in_the_parent_until_prune(hive: Pat
 def test_roster_shows_silos_and_cli_set(hive: Path, capsys):
     rows = {r["slot"]: r for r in onboard.roster(hive)}
     assert rows["qa"]["silos"] == ["backend"] and rows["solo"]["silos"] == []
-    assert pager.main(["--root", str(hive), "--json", "cluster", "set", "backend", "--silo", "off", "--no-gateway"]) == 0
+    assert pager.main(["--root", str(hive), "--json", "cluster", "set", "backend", "--silo", "off", "--no-gateway",
+                       "--operator-confirm"]) == 0
     capsys.readouterr()
     assert pager.main(["--root", str(hive), "cluster", "list"]) == 0
     out = capsys.readouterr().out
@@ -363,16 +365,182 @@ def test_retarget_does_not_move_a_page_through_a_silo_wall(hive: Path):
 
 
 def test_a_chat_cannot_join_a_sealed_cluster_by_itself(hive: Path):
-    """R107: a seal any agent could step through would seal nothing; the operator adds members."""
+    """R107, R115: a seal any agent could step through would seal nothing; the user permits each change."""
     from hive_planner import pager_onboard
 
     pager_onboard.join(hive, "solo", "s-solo")
-    with pytest.raises(pager.PagerError, match="sealed in silo backend: a chat cannot join it by itself"):
+    with pytest.raises(pager.PagerError, match="permission needed.*sealed cluster 'backend'"):
         clusters.join(hive, "backend", "s-solo")
-    clusters.create(hive, "inner", members=["web"])
+    clusters.create(hive, "inner", members=["web"], operator_confirm=True)  # web is already sealed
     clusters.create(hive, "outer", members=["inner"], silo=True)
-    with pytest.raises(pager.PagerError, match="sealed in silo outer"):  # nested inside a silo is sealed too
+    with pytest.raises(pager.PagerError, match="permission needed.*sealed cluster 'outer'"):  # nested inside a silo is sealed too
         clusters.join(hive, "inner", "s-solo")
     assert clusters.join(hive, "open-room", "s-solo")["members"] == ["solo"]  # an open cluster still takes it
-    clusters.add(hive, "backend", ["solo"])  # the operator still can
+    clusters.add(hive, "backend", ["solo"], operator_confirm=True)  # with the user's permission (R115)
     assert "solo" in pager.load_config(hive)["clusters"]["backend"]["expanded"]
+
+
+def test_a_create_refused_for_its_gateway_leaves_no_cluster_behind(hive: Path):
+    before = (hive / pager.CONFIG_NAME).read_bytes()
+    with pytest.raises(pager.PagerError, match="not a slot inside cluster 'team'"):
+        clusters.create(hive, "team", members=["solo"], gateway="web")
+    assert (hive / pager.CONFIG_NAME).read_bytes() == before
+    assert clusters.create(hive, "team", members=["solo"], gateway="solo")["gateway"] == "solo"
+
+
+# --- R115: opening or entering a seal needs the user's permission ---
+
+@pytest.fixture
+def sealed(root: Path) -> Path:
+    clusters.create(root, "core", members=["lead", "qa"], silo=True)
+    return root
+
+
+SEAL_BREAKERS = {
+    "unseal": lambda root, **ok: clusters.configure(root, "core", silo=False, **ok),
+    "delete": lambda root, **ok: clusters.delete(root, "core", **ok),
+    "add": lambda root, **ok: clusters.add(root, "core", ["dev"], **ok),
+    "remove": lambda root, **ok: clusters.remove(root, "core", ["qa"], **ok),
+    "open cluster around a sealed agent": lambda root, **ok: clusters.create(root, "door", members=["qa"], **ok),
+    "second seal around a sealed agent": lambda root, **ok: clusters.create(
+        root, "side", members=["qa", "dev"], silo=True, **ok),
+}
+
+
+@pytest.mark.parametrize("how", sorted(SEAL_BREAKERS))
+def test_loosening_a_seal_is_refused_until_the_user_permits(sealed: Path, how: str):
+    before = _text(sealed)
+    with pytest.raises(pager.PagerError, match="permission needed"):
+        SEAL_BREAKERS[how](sealed)
+    assert _text(sealed) == before
+    SEAL_BREAKERS[how](sealed, operator_confirm=True)
+    assert _text(sealed) != before
+    assert '"event": "seal_change_permitted"' in pager.store_paths(sealed)["pager_log"].read_text(encoding="utf-8")
+
+
+def test_changes_that_leave_seals_alone_need_no_permission(sealed: Path):
+    clusters.create(sealed, "pair", members=["dev", "ops"])
+    clusters.configure(sealed, "core", mode="any", gateway="lead")
+    clusters.create(sealed, "other", members=["dev"], silo=True)
+    clusters.configure(sealed, "pair", mode="any")
+    clusters.delete(sealed, "pair")
+
+
+def test_a_chat_needs_permission_to_join_or_leave_a_sealed_cluster(sealed: Path):
+    onboard.join(sealed, "dev", "sess-dev")
+    with pytest.raises(pager.PagerError, match="permission needed"):
+        clusters.join(sealed, "core", "sess-dev")
+    clusters.join(sealed, "core", "sess-dev", operator_confirm=True)
+    with pytest.raises(pager.PagerError, match="permission needed"):
+        clusters.leave(sealed, "core", "sess-dev")
+    clusters.leave(sealed, "core", "sess-dev", operator_confirm=True)
+    assert "dev" not in pager.load_config(sealed)["clusters"]["core"]["members"]
+
+
+def test_the_cli_and_mcp_carry_the_permission(sealed: Path, capsys):
+    argv = ["--root", str(sealed), "cluster", "set", "core", "--silo", "off"]
+    assert pager.main(argv) != 0
+    assert "tell the user" in capsys.readouterr().err
+    call = {"action": "add", "name": "core", "slots": ["dev"], "root": str(sealed)}
+    refused = mcp_server._tool_pager_cluster({**call, "operator_confirm": "false"})
+    assert "permission needed" in json.dumps(refused)
+    assert "dev" not in pager.load_config(sealed)["clusters"]["core"]["members"]
+    mcp_server._tool_pager_cluster({**call, "operator_confirm": True})
+    assert "dev" in pager.load_config(sealed)["clusters"]["core"]["members"]
+    assert pager.main([*argv, "--operator-confirm"]) == 0
+    assert pager.load_config(sealed)["clusters"]["core"]["silo"] is False
+
+
+def test_an_outside_agent_cannot_make_its_own_door_into_a_seal(sealed: Path):
+    """R115: paging a cluster is always allowed, so a new cluster around a sealed agent would skip the seal."""
+    clusters.create(sealed, "room", members=["dev"])
+    with pytest.raises(pager.PagerError, match="reach 'qa' through cluster 'room'"):
+        clusters.add(sealed, "room", ["qa"])
+    clusters.create(sealed, "wrapper", members=["core"])  # the whole sealed cluster is still reached its own way
+
+
+def test_a_sealed_agent_as_nest_gateway_needs_permission(sealed: Path):
+    """R115: other repos can page a Nest gateway directly, past the seal."""
+    from hive_planner import pager_nests
+
+    with pytest.raises(pager.PagerError, match="lets other repos page sealed agent 'qa'"):
+        pager_nests.configure(sealed, gateway="qa")
+    assert pager.load_config(sealed)["nest"]["gateway"] is None
+    pager_nests.configure(sealed, gateway="core")  # a whole cluster keeps its seal
+    pager_nests.configure(sealed, gateway="dev")  # an agent that is not sealed
+    pager_nests.configure(sealed, gateway="qa", operator_confirm=True)
+    pager_nests.configure(sealed, gateway="qa")  # unchanged: nothing new is opened
+
+
+def test_absurdly_deep_nesting_is_refused_not_crashed():
+    clusters_table = {f"k{i}": {"members": [f"k{i + 1}"]} for i in range(1500)}
+    clusters_table["k1500"] = {"members": ["a"]}
+    with pytest.raises(pager.PagerError, match="nested more than"):
+        pager.parse_config({"slots": {"a": {}}, "clusters": clusters_table})
+
+
+# --- R117: a seal is closed outward too, until the user opens a gate ---
+
+def test_a_sealed_agent_cannot_get_out_through_a_new_cluster(sealed: Path):
+    clusters.create(sealed, "out", members=["dev"])  # making clusters still needs nobody's approval
+    with pytest.raises(pager.PagerError, match="ask the user to open a gate"):
+        clusters.page_cluster(sealed, "out", "qa", "x")
+    clusters.create(sealed, "walled", members=["ops"], silo=True)  # sealing the outsider is not a way out either
+    with pytest.raises(pager.PagerError, match="ask the user to open a gate"):
+        clusters.page_cluster(sealed, "walled", "qa", "x")
+
+
+def test_opening_a_gate_needs_permission_and_closing_does_not(sealed: Path):
+    clusters.create(sealed, "out", members=["dev"])
+    with pytest.raises(pager.PagerError, match="permission needed: this opens a gate from sealed cluster 'core'"):
+        clusters.open_gate(sealed, "core", "out")
+    clusters.open_gate(sealed, "core", "out", operator_confirm=True)
+    for body in ("one", "two"):  # open means open: no approval per message
+        assert [r["to"] for r in clusters.page_cluster(sealed, "out", "qa", body)["records"]] == ["dev"]
+    with pytest.raises(pager.PagerError, match="adds agents to 'out'"):
+        clusters.add(sealed, "out", ["ops"])
+    clusters.remove(sealed, "out", ["dev"])
+    clusters.close_gate(sealed, "core", "out")
+    clusters.add(sealed, "out", ["ops"])  # no gate leads there now
+    with pytest.raises(pager.PagerError, match="ask the user to open a gate"):
+        clusters.page_cluster(sealed, "out", "qa", "x")
+
+
+def test_a_sealed_agent_may_answer_whoever_paged_it_and_page_its_own(sealed: Path):
+    clusters.create(sealed, "out", members=["dev"])
+    clusters.page_cluster(sealed, "core", "lead", "inside is always fine")
+    asked = clusters.page_cluster(sealed, "core", "dev", "question", as_cluster="out")
+    to_qa = next(r for r in asked["records"] if r["to"] == "qa")
+    assert clusters.page_cluster(sealed, "out", "qa", "answer", as_cluster="core",
+                                 reply_to=to_qa["id"])["records"][0]["to"] == "dev"
+    with pytest.raises(pager.PagerError, match="ask the user to open a gate"):
+        clusters.page_cluster(sealed, "out", "qa", "a new message")
+
+
+def test_the_gate_commands_work_from_the_cli_and_mcp(sealed: Path, capsys):
+    clusters.create(sealed, "out", members=["dev"])
+    base = ["--root", str(sealed), "cluster"]
+    assert pager.main([*base, "open", "core", "out"]) != 0
+    assert pager.main([*base, "open", "core", "out", "--operator-confirm"]) == 0
+    capsys.readouterr()
+    assert pager.main([*base, "list"]) == 0
+    assert "gates open to: out" in capsys.readouterr().out
+    closed = mcp_server._tool_pager_cluster({"action": "close", "name": "core", "target": "out", "root": str(sealed)})
+    assert closed["ok"] and closed["opens"] == []
+
+
+def test_a_page_from_another_repo_opens_no_way_to_a_same_named_local_agent(tmp_path: Path):
+    from hive_planner import pager_nests
+
+    for name, slots in (("alpha", "[slots.qa]\n[slots.dev]\n"), ("beta", '[nest]\ngateway = "dev"\n[slots.dev]\n')):
+        (tmp_path / name).mkdir()
+        text = slots if name == "beta" else "[nest]\n" + slots
+        (tmp_path / name / pager.CONFIG_NAME).write_text(
+            text.replace("[nest]\n", "[nest]\nenabled = true\n"), encoding="utf-8")
+    alpha, beta = tmp_path / "alpha", tmp_path / "beta"
+    pager_nests.link(alpha, "beta", beta, both=True)
+    clusters.create(alpha, "core", members=["qa"], silo=True, gateway="qa")
+    clusters.create(alpha, "out", members=["dev"])
+    got = pager_nests.send(beta, "alpha:core", "dev", "hi")["records"][0]
+    with pytest.raises(pager.PagerError, match="ask the user to open a gate"):
+        clusters.page_cluster(alpha, "out", "qa", "x", reply_to=got["id"])

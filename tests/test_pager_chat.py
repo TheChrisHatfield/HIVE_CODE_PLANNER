@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import time
 import tkinter as tk
 from pathlib import Path
 
@@ -341,7 +342,7 @@ def test_member_chips_filter_and_open_a_private_chat(tk_root, repo: Path):
         assert "Showing dev only" in win.readonly_label.cget("text") and win.pill.winfo_ismapped()
         win.win.update()
         _tap_tag(win.chips, "chip-private", win._on_chip)
-        assert win.current == "new:dev" and win.chat["target"] == "dev" and win.member is None
+        assert win.current == chat.dm_key("dev") and win.chat["target"] == "dev" and win.member is None
         assert not win.chips.winfo_ismapped()  # no chips in a private chat
         win._draft.set("just you")
         win.on_send()
@@ -396,7 +397,7 @@ def test_new_message_to_an_agent_starts_a_chat(tk_root, repo: Path):
     try:
         win._new_target.set("qa")
         win._start_new()
-        assert win.current == "new:qa" and win.chat["target"] == "qa"
+        assert win.current == chat.dm_key("qa") and win.chat["target"] == "qa"
         win._draft.set("hello qa")
         win.on_send()
         assert win.current == "dm:operator|qa" and win.chat["messages"][-1]["body"] == "hello qa"
@@ -562,7 +563,7 @@ def test_tapping_an_agent_who_left_says_so_and_keeps_the_chat(tk_root, repo: Pat
         win.open_private("gone")
         assert win.current == "cluster:core" and "gone is no longer on the pager" in win._error.get()
         win.open_private("dev")
-        assert win.current in ("new:dev", chat.dm_key("dev"))
+        assert win.current == chat.dm_key("dev")
     finally:
         win.win.destroy()
 
@@ -589,3 +590,227 @@ def test_a_long_member_list_grows_the_header_instead_of_spilling_over(tk_root, t
         assert int(win.chips.cget("height")) < float(win.chips.cget("scrollregion").split()[3])
     finally:
         win.win.destroy()
+
+
+def test_each_chat_keeps_its_own_draft(tk_root, repo: Path):
+    """Text typed to one agent must never be waiting in another's compose box."""
+    pager.page(repo, pager.OPERATOR_SLOT, "dev", "from dev")
+    pager.page(repo, pager.OPERATOR_SLOT, "qa", "from qa")
+    win = mw.MessagesWindow(tk_root, lambda: repo)
+    try:
+        win.select(chat.dm_key("dev"))
+        win._draft.set("for dev only")
+        win.select(chat.dm_key("qa"))
+        assert win._draft.get() == ""
+        win._draft.set("for qa")
+        win.select(chat.dm_key("dev"))
+        assert win._draft.get() == "for dev only"
+        win.select(chat.dm_key("qa"))
+        assert win._draft.get() == "for qa"
+    finally:
+        win.win.destroy()
+
+
+def test_a_send_after_the_project_changed_goes_nowhere(tk_root, repo: Path, tmp_path_factory):
+    """The other project has a cluster of the same name: the words must not land there."""
+    other = tmp_path_factory.mktemp("other")
+    (other / pager.CONFIG_NAME).write_text("[slots.dev]\n", encoding="utf-8")
+    clusters.create(other, "core", members=["dev"])
+    active = [repo]
+    win = mw.MessagesWindow(tk_root, lambda: active[0])
+    try:
+        win.select("cluster:core")
+        win._draft.set("meant for the first project")
+        active[0] = other
+        win.on_send()
+        assert chat.messages(other) == [] and chat.messages(repo) == []
+        assert "nothing was sent" in win._error.get()
+        active[0] = repo
+        win.reload(force=True)
+        win.select("cluster:core")
+        assert win._draft.get() == "meant for the first project"  # kept for where it was typed
+    finally:
+        win.win.destroy()
+
+
+def test_a_chat_opened_as_new_turns_read_only_when_the_agent_leaves(tk_root, repo: Path):
+    win = mw.MessagesWindow(tk_root, lambda: repo)
+    try:
+        win.select("new:dev")
+        assert win.current == chat.dm_key("dev")
+        (repo / pager.CONFIG_NAME).write_text("[slots.main]\n[slots.qa]\n", encoding="utf-8")
+        win.reload(force=True)
+        assert win.chat["readonly"] == "This agent is no longer on the pager."
+    finally:
+        win.win.destroy()
+
+
+def test_the_window_recovers_when_the_project_comes_back(tk_root, repo: Path):
+    """No mailbox changed while no project was linked: it must still be read again."""
+    pager.page(repo, pager.OPERATOR_SLOT, "dev", "hello")
+    active = [repo]
+    win = mw.MessagesWindow(tk_root, lambda: active[0])
+    try:
+        active[0] = None
+        win.reload()
+        assert win.convs == [] and win.chat_canvas.find_all() == ()
+        active[0] = repo
+        win.reload()
+        assert win.chat is not None and win._error.get() == ""
+    finally:
+        win.win.destroy()
+
+
+def test_new_messages_do_not_move_a_reader_who_scrolled_up(tk_root, repo: Path, monkeypatch):
+    """The chat draws only its newest page: arrivals must not push the oldest drawn ones off the top."""
+    monkeypatch.setattr(mw, "CHAT_PAGE", 3)
+    for n in range(5):
+        pager.page(repo, pager.OPERATOR_SLOT, "dev", f"message {n}")
+    win = mw.MessagesWindow(tk_root, lambda: repo)
+    try:
+        win.select(chat.dm_key("dev"))
+        assert win.chat_limit == 3
+        monkeypatch.setattr(win.chat_canvas, "yview", lambda *a: (0.0, 0.5))  # reading further up
+        pager.page(repo, pager.OPERATOR_SLOT, "dev", "message 5")
+        pager.page(repo, pager.OPERATOR_SLOT, "dev", "message 6")
+        win.reload(force=True)
+        assert win.chat_limit == 5
+    finally:
+        win.win.destroy()
+
+
+def test_a_nest_named_like_a_local_agent_is_listed_apart(tk_root, repo: Path, tmp_path_factory):
+    """A bare name means the local one, so the Nest needs its own entry or it cannot be picked."""
+    from hive_planner import pager_nests
+
+    other = tmp_path_factory.mktemp("peer")
+    (other / pager.CONFIG_NAME).write_text('[nest]\nname = "dev"\n[slots.x]\n', encoding="utf-8")
+    pager_nests.link(repo, "dev", other, both=True)
+    win = mw.MessagesWindow(tk_root, lambda: repo)
+    try:
+        offered = list(win.new_combo.cget("values"))
+        assert offered.count("dev") == 1 and "dev (Nest)" in offered
+        win._new_target.set("dev (Nest)")
+        win._start_new()
+        assert win.chat["key"] == "nest:dev" and win.chat["kind"] == "nest"
+        win._new_target.set("dev")
+        win._start_new()
+        assert win.chat["key"] == chat.dm_key("dev")
+    finally:
+        win.win.destroy()
+
+
+def test_a_chat_asked_for_right_after_a_project_switch_opens(tk_root, repo: Path, tmp_path_factory):
+    other = tmp_path_factory.mktemp("switched")
+    (other / pager.CONFIG_NAME).write_text("[slots.dev]\n", encoding="utf-8")
+    clusters.create(other, "alpha", members=["dev"])
+    clusters.create(other, "zulu", members=["dev"])
+    active = [repo]
+    win = mw.MessagesWindow(tk_root, lambda: active[0])
+    try:
+        active[0] = other
+        win.select("cluster:zulu")  # before the timer has noticed the switch
+        assert win.chat["key"] == "cluster:zulu"
+    finally:
+        win.win.destroy()
+
+
+def test_a_message_still_queued_is_never_shown_as_read(repo: Path):
+    """The cursor passes a queued page's number while the agent has not seen it."""
+    first = pager.page(repo, "qa", pager.OPERATOR_SLOT, "first")
+    held = pager.page(repo, "qa", pager.OPERATOR_SLOT, "after the first", after=first["id"])
+    pager.page(repo, "qa", pager.OPERATOR_SLOT, "unrelated")
+    taken = pager.wait(repo, "qa", 5)
+
+    def receipt() -> str:
+        return next(m["receipt"] for m in chat.messages(repo) if m["id"] == held["id"])
+
+    assert receipt() == "Queued"
+    pager.ack(repo, "qa", taken[0]["seq"])  # releases it
+    assert receipt() == "Delivered"
+    pager.wait(repo, "qa", 5)
+    assert receipt() == "Read"
+
+
+def test_a_short_window_keeps_the_compose_box_and_leaves_the_chat_room(tk_root, repo: Path):
+    """Seen on screen: the box was cut off at the bottom, and a big cluster's chips left no chat."""
+    names = [f"agent-number-{n}" for n in range(12)]
+    (repo / pager.CONFIG_NAME).write_text("".join(f"[slots.{n}]\n" for n in names), encoding="utf-8")
+    clusters.create(repo, "big", members=names)
+    tk_root.deiconify()  # a popup of a hidden window is never laid out
+    win = mw.MessagesWindow(tk_root, lambda: repo)
+    try:
+        win.win.geometry("640x420")
+        win.select("cluster:big")
+        _spin(tk_root)
+        win.set_member(names[3])
+        _spin(tk_root)
+        assert win.pill.winfo_rooty() + win.pill.winfo_height() <= win.win.winfo_rooty() + win.win.winfo_height()
+        assert win.chat_canvas.winfo_height() >= 100
+    finally:
+        win.win.destroy()
+        tk_root.withdraw()
+
+
+def test_a_long_name_in_the_list_stops_before_the_time(tk_root, repo: Path):
+    clusters.create(repo, "a-cluster-with-a-very-long-name", members=["dev"])
+    clusters.page_cluster(repo, "a-cluster-with-a-very-long-name", pager.OPERATOR_SLOT, "hello")
+    win = mw.MessagesWindow(tk_root, lambda: repo)
+    try:
+        c = win.list_canvas
+        texts = {c.itemcget(i, "text"): c.bbox(i) for i in c.find_all() if c.type(i) == "text"}
+        title = next(box for text, box in texts.items() if text.startswith("a-cluster"))
+        times = [box for text, box in texts.items() if text.endswith(("AM", "PM")) and box[1] < title[3]
+                 and box[3] > title[1]]
+        assert times and title[2] < times[0][0]
+    finally:
+        win.win.destroy()
+
+
+def _spin(root, seconds: float = 0.8) -> None:
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        root.update()
+        time.sleep(0.02)
+
+
+def test_a_short_chat_list_cannot_be_wheeled_out_of_place(tk_root, repo: Path):
+    pager.page(repo, pager.OPERATOR_SLOT, "dev", "hello")
+    tk_root.deiconify()
+    win = mw.MessagesWindow(tk_root, lambda: repo)
+    try:
+        win.win.geometry("940x640")
+        _spin(tk_root)
+        win.list_canvas.yview_scroll(-5, "units")
+        _spin(tk_root, 0.2)
+        assert win.list_canvas.canvasy(0) == 0
+    finally:
+        win.win.destroy()
+        tk_root.withdraw()
+
+
+def test_one_failed_reload_does_not_stop_the_refresh_timer(tk_root, repo: Path, monkeypatch):
+    booked = []
+    win = mw.MessagesWindow(tk_root, lambda: repo)
+    try:
+        monkeypatch.setattr(win.win._root(), "after", lambda ms, action=None: booked.append(action))
+
+        def broken():
+            raise ValueError("a hand-edited record")
+
+        monkeypatch.setattr(win, "reload", broken)
+        with pytest.raises(ValueError):
+            win._tick()
+        assert booked == [win._tick]
+    finally:
+        monkeypatch.undo()
+        win.win.destroy()
+
+
+def test_an_empty_read_only_chat_does_not_invite_a_message(tk_root):
+    canvas = tk.Canvas(tk_root)
+    try:
+        mw.draw_chat(canvas, {"kind": "nest", "messages": [], "readonly": "Nest communication is off."}, 400)
+        assert [canvas.itemcget(i, "text") for i in canvas.find_all()] == ["No messages yet."]
+    finally:
+        canvas.destroy()

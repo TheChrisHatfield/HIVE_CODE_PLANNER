@@ -74,7 +74,7 @@ def _start(root: Path) -> None:
 
     def _on_console_event(event: int) -> bool:
         try:
-            pager._log(root, "console_event", pid=os.getpid(), event=_CONSOLE_EVENTS.get(event, str(event)),
+            pager._log(root, "console_event", pid=os.getpid(), control=_CONSOLE_EVENTS.get(event, str(event)),
                        console_pids=_console_pids())
         except Exception:  # noqa: BLE001 - a logging failure must never change how the event is handled
             pass
@@ -227,7 +227,8 @@ def analyze(root: Path) -> dict:
         per_slot[name] = {"records": len(records), "latest": counts, "cursor": cursor, "slot_work": depth}
         if name not in pager.RESERVED and depth >= timing["depth_limit"] * 0.8:
             add("warn", "near_depth_limit", name, f"{depth} of {timing['depth_limit']} slots of work in use")
-        bodies = [r["body"] for r in records if r.get("kind") == "escalation"]
+        # one per page id: every state change (delivered, acked) repeats the body in a new record
+        bodies = list({r["id"]: r["body"] for r in records if r.get("kind") == "escalation"}.values())
         dup = sorted({b for b in bodies if bodies.count(b) > 1})
         if dup:
             add("error", "duplicate_escalation", name, f"{len(dup)} escalation message(s) written more than once")
@@ -261,7 +262,7 @@ def analyze(root: Path) -> dict:
     if errors:
         add("warn", "daemon_errors", None, f"{len(errors)} error record(s); last: {errors[-1].get('event')} {errors[-1].get('error', '')[:120]}")
     if console:
-        add("info", "console_events", None, f"{len(console)} console control event(s) logged: {[c.get('event') for c in console][-5:]}")
+        add("info", "console_events", None, f"{len(console)} console control event(s) logged: {[c.get('control') for c in console][-5:]}")
     if len(starts) > len(exits) + 1:
         add("info", "unexplained_daemon_stops", None,
             f"{len(starts)} starts and {len(exits)} clean exit records: {len(starts) - len(exits)} stop(s) left no exit record")

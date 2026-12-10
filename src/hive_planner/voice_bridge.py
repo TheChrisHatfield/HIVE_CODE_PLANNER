@@ -64,6 +64,7 @@ Files written under `.hive/voice-bot/` while the bridge runs (removed on close):
 
 from __future__ import annotations
 
+import http.client
 import hmac
 import json
 import os
@@ -79,6 +80,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlencode
 
+from hive_planner.local_http import open_url
 from hive_planner.config import RepoPaths
 from hive_planner.voice_bot import TERMINAL_TASK_STATES, VOICE_BOT_DIR, VoiceBotError, _utc_now, same_workspace
 from hive_planner.voice_intent import KIND_APPROVAL, KIND_NONE, KIND_REPROMPT, parse_user_intent
@@ -929,11 +931,11 @@ def run_turn_via_bridge(
         if data is not None:
             req.add_header("Content-Type", "application/json")
         try:
-            with urllib.request.urlopen(req, timeout=max(timeout, 5.0)) as resp:
+            with open_url(req, max(timeout, 5.0)) as resp:
                 return resp.status, json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             return exc.code, json.loads(exc.read().decode("utf-8"))
-        except OSError as exc:
+        except (OSError, http.client.HTTPException) as exc:
             raise BridgeUnavailable(f"bridge not reachable: {exc}") from exc
 
     status, submitted = call("POST", "/v1/submit", {

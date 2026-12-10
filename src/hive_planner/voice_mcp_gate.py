@@ -107,13 +107,20 @@ def validate_mcp_arguments(schema: dict[str, Any], arguments: Any) -> str | None
     return _check(schema, arguments)
 
 
+def _is_type(name: str, value: Any) -> bool:
+    if name in ("integer", "number") and isinstance(value, bool):
+        return False
+    return isinstance(value, _JSON_TYPES[name])
+
+
 def _check(schema: dict[str, Any], value: Any) -> str | None:
     typ = schema.get("type")
     if typ is not None:
-        allowed = _JSON_TYPES.get(typ)
-        if allowed is None:
+        # A list means "any of these", e.g. ["string", "null"] for an optional field.
+        names = typ if isinstance(typ, list) else [typ]
+        if not names or not all(isinstance(name, str) and name in _JSON_TYPES for name in names):
             return REFUSAL_SCHEMA
-        if not isinstance(value, allowed) or (typ in ("integer", "number") and isinstance(value, bool)):
+        if not any(_is_type(name, value) for name in names):
             return REFUSAL_SCHEMA
     if isinstance(value, dict):
         props = schema.get("properties") or {}

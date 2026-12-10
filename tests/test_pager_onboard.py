@@ -240,3 +240,75 @@ def test_join_without_a_session_id_says_so(root: Path):
     for missing in ("", "   "):
         with pytest.raises(pager.PagerError, match="no chat session id"):
             onboard.join(root, "dev", missing)
+
+
+def test_editing_a_hand_written_config_keeps_the_next_sections_comment_and_reads_quoted_names(tmp_path: Path):
+    """A removed table takes only itself: the comment above the next header stays. [slots."b"] is slot b."""
+    text = '[slots.a]\ndisplay = "A"\n\n# note about b\n[slots."b"]\n\n# note about timing\n[timing]\nhop_limit = 9\n'
+    assert onboard.remove_table_text(text, "b") == (
+        '[slots.a]\ndisplay = "A"\n\n# note about b\n\n# note about timing\n[timing]\nhop_limit = 9\n')
+    assert "# note about b" in onboard.remove_table_text(text, "a")
+    (tmp_path / pager.CONFIG_NAME).write_text(text, encoding="utf-8")
+    assert onboard.join(tmp_path, "b", "sess-b")["created"] is False
+    assert pager.load_config(tmp_path)["slots"]["b"]["session"] == "sess-b"
+
+
+def test_a_config_saved_with_a_byte_order_mark_loads_and_edits(tmp_path: Path):
+    """Notepad adds one. Other encodings are refused with what to do, never a traceback."""
+    path = tmp_path / pager.CONFIG_NAME
+    path.write_text("# café\n[slots.a]\n", encoding="utf-8-sig")
+    assert "a" in pager.load_config(tmp_path)["slots"]
+    onboard.join(tmp_path, "a", "sess-a")
+    assert pager.load_config(tmp_path)["slots"]["a"]["session"] == "sess-a"
+    assert "# café" in path.read_text(encoding="utf-8")
+    path.write_text("# café\n[slots.a]\n", encoding="utf-16")
+    with pytest.raises(pager.PagerError, match="save it as UTF-8"):
+        pager.load_config(tmp_path)
+
+
+@pytest.mark.parametrize("from_project_var", [False, True])
+def test_the_installed_hooks_serve_the_repo_the_chat_is_in(root: Path, tmp_path_factory, from_project_var: bool):
+    """`join` installs this checkout's scripts into other repos: they must use that repo's store, found from the
+    project folder or the working folder, never the folder the script sits in."""
+    import os
+
+    onboard.join(root, "worker", "s-elsewhere")
+    pager.page(root, "worker", "operator", "wake up")
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("HIVE_PAGER", "CLAUDE_"))}
+    cwd = root
+    if from_project_var:  # the chat has changed folder: only the project folder still names the repo
+        env["CLAUDE_PROJECT_DIR"], cwd = str(root), tmp_path_factory.mktemp("elsewhere")
+    env_file = tmp_path_factory.mktemp("env") / "env.sh"
+    env["CLAUDE_ENV_FILE"] = str(env_file)
+    payload = json.dumps({"session_id": "s-elsewhere", "source": "startup"})
+
+    def run(*args: str) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, str(onboard.scripts_dir() / args[0]), *args[1:]], input=payload,
+                              cwd=cwd, env=env, capture_output=True, text=True, timeout=60)
+
+    assert run("pager_session_hook.py", "session-start", "auto").returncode == 0
+    assert "export HIVE_PAGER_SLOT=worker" in env_file.read_text(encoding="utf-8")
+    woke = run("pager_listen_hook.py", "auto", "5")
+    assert woke.returncode == 2 and "PAGE worker" in woke.stderr
+
+
+def test_a_bracket_or_hash_inside_a_value_does_not_swallow_the_lines_after_it():
+    text = '[nests.other]\nroot = "D:/work[#1"\n# keep me\n\n[slots.dev]\n'
+    out = onboard.set_key_text(text, "nests", "other", "root", onboard.toml_str("D:/new"))
+    assert "# keep me" in out and 'root = "D:/new"' in out
+
+
+def test_prune_refuses_an_idle_limit_below_one(tmp_path: Path):
+    from hive_planner import pager_prune
+
+    (tmp_path / pager.CONFIG_NAME).write_text("[slots.dev]\n", encoding="utf-8")
+    for days in (-1, 0):
+        with pytest.raises(pager.PagerError, match="positive"):
+            pager_prune.plan(tmp_path, idle_days=days)
+
+
+def test_install_hooks_refuses_when_the_scripts_are_not_there(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(onboard, "scripts_dir", lambda: tmp_path / "nowhere")
+    with pytest.raises(pager.PagerError, match="hook scripts not found"):
+        onboard.install_hooks(tmp_path)
+    assert not onboard.settings_path(tmp_path).exists()

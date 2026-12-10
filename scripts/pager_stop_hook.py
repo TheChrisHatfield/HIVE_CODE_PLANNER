@@ -22,7 +22,7 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent  # imports come from this hook's own checkout, not from cwd
-ROOT = Path(os.environ.get("HIVE_PAGER_ROOT") or Path.cwd())  # refined in main(): nearest hive-pager.toml
+ROOT = Path(os.environ.get("HIVE_PAGER_ROOT") or Path.cwd())  # refined in main(): the chat's pager repo
 
 
 def _stop_input() -> dict:
@@ -67,9 +67,10 @@ def main() -> int:
     global ROOT
     sys.path.insert(0, str(REPO / "src"))
     from hive_planner import pager, pager_claims
+    from hive_planner.pager_onboard import hook_root
 
-    if not os.environ.get("HIVE_PAGER_ROOT"):
-        ROOT = pager.discover_root(Path.cwd())  # a chat started in a subfolder reaches the same store as the CLI
+    # as the other two hooks: the chat's project first (its shell may have moved elsewhere), then the folder
+    ROOT = hook_root(pager.discover_root(Path.cwd()))
 
     runtime = (sys.argv[1] if len(sys.argv) > 1 else os.environ.get("HIVE_PAGER_RUNTIME", "claude")).strip().lower()
     slot = os.environ.get("HIVE_PAGER_SLOT", "").strip()
@@ -87,7 +88,7 @@ def main() -> int:
         return 0
     if won:
         # R100: one page at a time, each from its own short card
-        reason = (f"{len(won)} unread page(s) on slot {slot}; run `hive-pager wait {slot} --one` and handle that "
+        reason = (f"{len(won)} unread page(s) on slot {slot}; run `py -3.11 -m hive_planner.pager --root \"{ROOT}\" wait {slot} --one` and handle that "
                   "page, then the next the same way")
         print(_reply(runtime, reason))
     else:

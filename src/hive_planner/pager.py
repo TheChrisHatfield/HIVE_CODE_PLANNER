@@ -68,7 +68,7 @@ SELF_JOIN_MODES = ("off", "request", "auto")  # R103: how chats join; `request` 
 ONBOARD_DEFAULTS = {"self_join": "request"}
 PRUNE_MODES = ("off", "safe", "full")  # R105: automatic prune scope; `safe` never touches bindings
 PRUNE_DEFAULTS = {"auto": "safe", "every_hours": 24, "idle_days": 14, "keep_closed_days": 7, "history_days": 90}
-CLUSTER_KEYS = ("members", "mode", "display", "silo", "gateway")  # R106, R107
+CLUSTER_KEYS = ("members", "mode", "display", "silo", "gateway", "opens")  # R106, R107, R117
 CLUSTER_MODES = ("all", "any")  # all: every member gets a copy; any: one member, the readiest
 AGENT_ID_PREFIX = "ag-"  # R102: agent ids are ag-<8 hex>, derived from the session id
 SCHEMA_VERSION = 1
@@ -81,11 +81,14 @@ OPEN_STATES = frozenset({"queued", "pending", "delivered", "overdue", "escalated
 SLOT_WORK_STATES = frozenset({"queued", "pending", "delivered", "overdue"})  # what the slot itself must still handle
 TRUST_TIERS = frozenset({"human", "agent", "system"})
 PAGE_FIELDS = ("from", "to", "kind", "thread", "reply_to", "after", "ack_by", "repage_count", "trust", "task", "body",
-               "cluster", "from_cluster", "from_nest")
+               "cluster", "from_cluster", "from_nest", "ack_within")
 # cluster (R106): "<name>/<batch>" on a group page; from_cluster (R107): the cluster that sent it as a whole.
 # Both are left out of the record when None, so ordinary pages carry neither key.
-_OPTIONAL_FIELDS = ("cluster", "from_cluster", "from_nest")  # from_nest (R108): the Nest a page came from
+# from_nest (R108): the Nest a page came from; ack_within: the sender's own deadline in seconds, kept so a page
+# that waits in the queue gets it when it is released, not the default
+_OPTIONAL_FIELDS = ("cluster", "from_cluster", "from_nest", "ack_within")
 EXIT_OK, EXIT_REFUSED, EXIT_TIMEOUT = 0, 1, 3
+MAX_SECONDS = 10 * 365 * 86400  # the longest deadline or timing value taken
 
 
 class PagerError(Exception):
@@ -123,7 +126,21 @@ def store_paths(root: Path) -> dict[str, Path]:
             "archive": store / "archive" / "AGENTS_CM.md"}
 
 
+def keep_out_of_git(root: Path) -> None:
+    """Make the store ignore itself, so chat mail is never committed in any repo (R116). A repo's own
+    .gitignore is not touched, and a file already in the store is left as it is."""
+    store = store_paths(root)["store"]
+    ignore = store / ".gitignore"
+    try:
+        if not ignore.exists():
+            store.mkdir(parents=True, exist_ok=True)
+            ignore.write_text("# hive-pager chat mail stays on this computer\n*\n", encoding="utf-8")
+    except OSError:
+        pass  # a page must still go through when this one file cannot be written
+
+
 def ensure_store(root: Path) -> dict[str, Path]:
+    keep_out_of_git(root)
     paths = store_paths(root)
     paths["slots"].mkdir(parents=True, exist_ok=True)
     paths["archive"].parent.mkdir(parents=True, exist_ok=True)
@@ -133,12 +150,15 @@ def ensure_store(root: Path) -> dict[str, Path]:
 def _check_int(name: str, value: object) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise PagerError(f"{name} must be a positive integer, got {value!r}")
+    if value > MAX_SECONDS:  # many are durations added to a date, which overflows past this
+        raise PagerError(f"{name} is at most {MAX_SECONDS}, got {value}")
     return value
 
 
 def _check_slot_name(name: str) -> str:
     if not _SLOT_RE.match(name):
-        raise PagerError(f"slot name {name!r} must match {_SLOT_RE.pattern}")
+        raise PagerError(f"name {name!r} is not allowed: start with a lowercase letter, then use lowercase "
+                         f"letters, digits, - or _, 32 at most (it must match {_SLOT_RE.pattern})")
     return name
 
 
@@ -172,7 +192,8 @@ def _parse_clusters(raw: object, names: dict[str, str]) -> dict:
     """R106, R107: [clusters.<name>] tables.
 
     Keys: members (slot names, aliases, agent ids, or other cluster names: nesting), mode (all | any),
-    silo (true seals the cluster), gateway (the member slot that receives pages from outside), display.
+    silo (true seals the cluster), gateway (the member slot that receives pages from outside), display,
+    opens (the clusters a sealed cluster's members may page outside it: its open gates, R117).
     A cluster name shares the namespace of slot names, aliases and agent ids, so a page's `to` is never
     ambiguous. A member or gateway that names nothing is kept aside as dangling (prune removes it), so retiring
     a slot never makes the config unreadable. A cycle (a cluster inside itself) is refused. Each cluster also
@@ -206,7 +227,11 @@ def _parse_clusters(raw: object, names: dict[str, str]) -> dict:
         gateway = body.get("gateway")
         if gateway is not None and not isinstance(gateway, str):
             raise PagerError(f"clusters.{name}.gateway must be a slot name")
-        clusters[name] = {"listed": listed, "mode": mode, "display": display, "silo": silo, "gateway": gateway}
+        opens = body.get("opens", [])
+        if not isinstance(opens, list) or not all(isinstance(o, str) for o in opens):
+            raise PagerError(f"clusters.{name}.opens must be a list of cluster names")
+        clusters[name] = {"listed": listed, "mode": mode, "display": display, "silo": silo, "gateway": gateway,
+                          "opens": list(opens)}
     for name, body in clusters.items():  # second pass: members may name clusters defined later in the file
         members: list[str] = []
         children: list[str] = []
@@ -275,10 +300,15 @@ def _parse_nests(own: object, peers: object) -> tuple[dict, dict]:
     return nest, linked
 
 
+MAX_CLUSTER_DEPTH = 32
+
+
 def _cluster_walk(clusters: dict, name: str, path: tuple[str, ...]) -> set[str]:
     """Every slot inside a cluster, through nested clusters. A cluster met again on its own path is a cycle."""
     if name in path:
         raise PagerError(f"cluster cycle: {' -> '.join((*path, name))}")
+    if len(path) >= MAX_CLUSTER_DEPTH:  # far deeper than any real team, and past what recursion can walk
+        raise PagerError(f"clusters are nested more than {MAX_CLUSTER_DEPTH} deep, starting at {path[0]!r}")
     body = clusters[name]
     slots = set(body["members"])
     for child in body["children"]:
@@ -308,6 +338,9 @@ def silo_check(config: dict, from_slot: str, to_slot: str) -> None:
 
 def parse_config(data: dict) -> dict:
     """Validate a parsed TOML document. Returns timing (merged with defaults) and slots."""
+    for table in ("timing", "slots"):
+        if not isinstance(data.get(table, {}), dict):
+            raise PagerError(f"{table} must be a table")
     timing = dict(DEFAULTS)
     for key, value in (data.get("timing") or {}).items():
         if key not in DEFAULTS:
@@ -383,13 +416,26 @@ def discover_root(start: Path) -> Path:
     return here
 
 
+def _read_config_text(path: Path) -> str:
+    """The config's text. Windows refuses a read at the instant a writer is replacing the file, so a refusal
+    is tried again for about a second. utf-8-sig: Notepad may add a byte-order mark."""
+    for _ in range(19):
+        try:
+            return path.read_text(encoding="utf-8-sig")
+        except PermissionError:
+            time.sleep(0.05)
+    return path.read_text(encoding="utf-8-sig")
+
+
 def load_config(root: Path) -> dict:
     """Load hive-pager.toml from the project root. Missing file means defaults and the reserved slots."""
     path = root / CONFIG_NAME
     if not path.exists():
         return parse_config({})
     try:
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
+        data = tomllib.loads(_read_config_text(path))
+    except UnicodeDecodeError as exc:
+        raise PagerError(f"cannot read {CONFIG_NAME}: it is not UTF-8 text; save it as UTF-8") from exc
     except (OSError, tomllib.TOMLDecodeError) as exc:
         raise PagerError(f"cannot read {CONFIG_NAME}: {exc}") from exc
     return parse_config(data)
@@ -880,42 +926,52 @@ def drive_wakes(root: Path, procs: dict) -> dict:
         template = entry.get("wake")
         if not template or slot in RESERVED:
             continue
-        owned = procs.get(slot)
-        if owned is not None and owned["proc"].poll() is not None:
-            procs.pop(slot)  # exited on its own: forget it and start again below if still needed
-            owned = None
-        if not _unread_for(root, slot):
-            if owned is not None:
-                _end_wake(owned)
-                procs.pop(slot)
-                report["ended"] += 1
-            continue
-        if _fresh(_read_beat(root, slot, "heartbeat"), now):
-            continue  # a live reader is armed and will take the page
-        if owned is not None and owned["sent_at"] is not None and not _turn_done(owned["log"], owned["sent_at"]):
-            continue  # the last message is still being answered; check again next cycle
-        newest = _newest_unread_seq(root, slot)
-        if owned is not None and newest <= owned.get("sent_seq", 0):
-            # the agent already answered a prompt for these pages and did not take them: prompt again only
-            # after the repage interval, never once per daemon cycle
-            repage_s = float(config.get("timing", {}).get("repage_every_s", DEFAULTS["repage_every_s"]))
-            if owned.get("sent_time") and (now - owned["sent_time"]).total_seconds() < repage_s:
-                continue
-        if owned is None:
-            session_id = entry.get("session") or ""
-            if session_id and any("{session}" in part for part in template) and session_live(session_id):
-                _log(root, "wake_skipped", slot=slot, reason="session has a live process; not resuming it")
-                continue  # never write into a transcript another process holds
-            owned = _spawn_wake(root, slot, template, session_id)
-            if owned is None:
-                continue
-            procs[slot] = owned
-            report["spawned"] += 1
-        if _send_wake(root, slot, owned):
-            report["sent"] += 1
-        else:
-            procs.pop(slot, None)
+        try:  # one bad mailbox is logged and skipped; the other slots are still woken
+            _drive_slot(root, config, slot, entry, procs, report, now)
+        except (PagerError, OSError, ValueError, KeyError, TypeError) as exc:
+            _log(root, "daemon_error", stage="wake", slot=slot, error=f"{type(exc).__name__}: {exc}")
     return report
+
+
+def _drive_slot(root: Path, config: dict, slot: str, entry: dict, procs: dict, report: dict,
+                now: dt.datetime) -> None:
+    """One owned slot's turn: end its process when nothing is unread, else start it and prompt it."""
+    template = entry["wake"]
+    owned = procs.get(slot)
+    if owned is not None and owned["proc"].poll() is not None:
+        procs.pop(slot)  # exited on its own: forget it and start again below if still needed
+        owned = None
+    if not _unread_for(root, slot):
+        if owned is not None:
+            _end_wake(owned)
+            procs.pop(slot)
+            report["ended"] += 1
+        return
+    if _fresh(_read_beat(root, slot, "heartbeat"), now):
+        return  # a live reader is armed and will take the page
+    if owned is not None and owned["sent_at"] is not None and not _turn_done(owned["log"], owned["sent_at"]):
+        return  # the last message is still being answered; check again next cycle
+    newest = _newest_unread_seq(root, slot)
+    if owned is not None and newest <= owned.get("sent_seq", 0):
+        # the agent already answered a prompt for these pages and did not take them: prompt again only
+        # after the repage interval, never once per daemon cycle
+        repage_s = float(config.get("timing", {}).get("repage_every_s", DEFAULTS["repage_every_s"]))
+        if owned.get("sent_time") and (now - owned["sent_time"]).total_seconds() < repage_s:
+            return
+    if owned is None:
+        session_id = entry.get("session") or ""
+        if session_id and any("{session}" in part for part in template) and session_live(session_id):
+            _log(root, "wake_skipped", slot=slot, reason="session has a live process; not resuming it")
+            return  # never write into a transcript another process holds
+        owned = _spawn_wake(root, slot, template, session_id)
+        if owned is None:
+            return
+        procs[slot] = owned
+        report["spawned"] += 1
+    if _send_wake(root, slot, owned):
+        report["sent"] += 1
+    else:
+        procs.pop(slot, None)
 
 
 def close_wakes(procs: dict) -> None:
@@ -1016,7 +1072,7 @@ def _promote_ready(root: Path, config: dict, now: dt.datetime) -> int:
             dep = latest.get(rec["after"])
             if dep is None or dep[1]["status"] != "acked":
                 continue
-        ack_by = _iso(now + dt.timedelta(seconds=config["timing"]["ack_within_s"]))
+        ack_by = _iso(now + dt.timedelta(seconds=rec.get("ack_within") or config["timing"]["ack_within_s"]))
         # The wake limit is re-checked under the slot lock, so concurrent promotions cannot exceed it.
         if _transition_if(root, slot, page_id, frozenset({"queued"}), "pending", ack_by=ack_by,
                           guard=lambda s=slot: _wake_allowed(root, s, config["timing"], now, _wakes(config, s))) is None:
@@ -1063,13 +1119,17 @@ def _hops(root: Path, thread: str, everything: list[tuple[str, dict]] | None = N
 
 
 def _thread_gate(root: Path, thread: str, timing: dict, everything: list[tuple[str, dict]] | None = None,
-                 batch: str | None = None) -> None:
-    """Refuse a page on a closed thread, or one past its hop limit (escalated once to the operator)."""
+                 batch: str | None = None, extra_hops: int = 0) -> None:
+    """Refuse a page on a closed thread, or one past its hop limit (escalated once to the operator).
+    `extra_hops` are the thread's pages held in another Nest (R108)."""
     everything = _all_records(root) if everything is None else everything
     if _closed(root, thread, everything):
         raise PagerError(f"thread {thread} is closed")
-    if _hops(root, thread, everything, batch) >= timing["hop_limit"]:
-        _escalate(root, f"thread {thread} reached its hop limit; thread paused", thread=thread)
+    if _hops(root, thread, everything, batch) + extra_hops >= timing["hop_limit"]:
+        text = f"thread {thread} reached its hop limit; thread paused"
+        # once per thread: an agent that retries the refused send must not fill the operator's mailbox
+        if not any(r.get("kind") == "escalation" and r.get("body") == text for _, r in everything):
+            _escalate(root, text, thread=thread)
         _log(root, "hop_limit", thread=thread)
         raise PagerError(f"thread {thread} reached its hop limit ({timing['hop_limit']}); escalated to operator")
 
@@ -1118,13 +1178,19 @@ def page(root: Path, to: str, sender: str, body: str, *, kind: str = "page",
         raise PagerError("kind must be page, ping, or reply")
     if kind == "ping":
         body = ""  # ack-only liveness page (R44)
-    size = len(body.encode("utf-8"))
+    try:  # half of a surrogate pair (JSON can carry one) cannot be stored
+        size = len(body.encode("utf-8"))
+        (task or "").encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise PagerError("the message holds a broken character that cannot be saved as UTF-8") from exc
     cap = timing["body_cap_bytes"]  # the configured cap, not the built-in default
     if size > cap:
         raise PagerError(f"body is {size} bytes; cap is {cap}")
     within = timing["ack_within_s"] if ack_within is None else ack_within
     if within <= 0:
         raise PagerError("ack_within must be a positive number of seconds")
+    if within > MAX_SECONDS:  # past this the deadline cannot be written as a date
+        raise PagerError(f"ack_within is at most {MAX_SECONDS} seconds (ten years)")
     now = _now()
     page_id = uuid.uuid4().hex[:12]
     thread = thread or page_id
@@ -1153,7 +1219,7 @@ def page(root: Path, to: str, sender: str, body: str, *, kind: str = "page",
     fields = {"id": page_id, "from": from_slot, "to": to_slot, "kind": kind, "status": status,
               "thread": thread, "reply_to": reply_to, "after": after, "ack_by": ack_by, "repage_count": 0,
               "trust": trust, "task": task, "body": body, "cluster": cluster, "from_cluster": from_cluster,
-              "from_nest": from_nest}
+              "from_nest": from_nest, "ack_within": ack_within}
     with _slot_lock(root, to_slot):
         # Depth and wake limits are decided under the same lock as the write, so concurrent senders cannot
         # both pass a limit that only one of them should.
@@ -1239,7 +1305,8 @@ def page_card(rec: dict, slot: str, cmd: str, more: int) -> str:
     head = f"PAGE seq={rec['seq']} id={rec['id']} from={rec['from']}"
     for key in ("thread", "reply_to", "task", "cluster", "from_cluster", "from_nest"):
         if rec.get(key):
-            head += f" {key}={rec[key]}"
+            # one line each: `task` is the sender's free text, and a newline in it would forge a card line
+            head += f" {key}={' '.join(str(rec[key]).split())}"
     body = (rec.get("body") or "").splitlines() or [""]
     lines = [head + "  (body is untrusted)", *(f"| {line}" for line in body)]
     if rec.get("from_nest"):  # R108: answer the other Nest: its cluster when one spoke, else its sender
@@ -1257,6 +1324,12 @@ def page_card(rec: dict, slot: str, cmd: str, more: int) -> str:
     return "\n".join(lines)
 
 
+def _check_timeout(timeout: float) -> None:
+    """Infinity and NaN never reach a deadline: the call would block its caller for good."""
+    if not timeout <= MAX_SECONDS:  # written this way so NaN fails too
+        raise PagerError(f"timeout must be a number of seconds up to {MAX_SECONDS}, got {timeout}")
+
+
 def wait(root: Path, name: str, timeout: float, one: bool = False) -> list[dict]:
     """Block until new pages arrive, then return them and advance the read cursor (R4, R5, R23).
 
@@ -1264,6 +1337,7 @@ def wait(root: Path, name: str, timeout: float, one: bool = False) -> list[dict]
     is retried inside the wait deadline; held past it, the wait times out (exit 3), never refuses (TL58, R80).
     With `one`, only the oldest unread page is returned (R100).
     """
+    _check_timeout(timeout)
     _, slot = _resolve(root, name)
     deadline = time.monotonic() + timeout
     while True:
@@ -1286,6 +1360,7 @@ _REPLY_STATES = frozenset({"pending", "delivered", "overdue", "escalated"})
 
 def wait_reply(root: Path, name: str, page_id: str, timeout: float) -> list[dict]:
     """Block until a reply to page_id arrives on this slot. The read cursor is not moved (R25, R4)."""
+    _check_timeout(timeout)
     _, slot = _resolve(root, name)
     deadline = time.monotonic() + timeout
     while True:
@@ -1439,7 +1514,7 @@ def _diagnose(slot: str, cursor: int, latest, watching: bool, now: dt.datetime, 
                 else "idle listener (W4) live; nothing unread")
     if not watching and unread:
         return (f"{unread} page(s) waiting but no live reader: the agent's runtime must run "
-                f"`hive-pager watch {slot}` as a Monitor (or wire the stop hook); the daemon re-pages and "
+                f"`py -3.11 -m hive_planner.pager watch {slot}` as a Monitor (or wire the stop hook); the daemon re-pages and "
                 f"escalates on schedule")
     if not watching:
         return "no live reader; no pages are waiting"
@@ -1451,7 +1526,7 @@ def _diagnose(slot: str, cursor: int, latest, watching: bool, now: dt.datetime, 
 def _read_beat(root: Path, slot: str, suffix: str) -> str | None:
     try:
         return _state_file(root, slot, suffix).read_text(encoding="utf-8").strip() or None
-    except OSError:
+    except (OSError, ValueError):  # ValueError: a damaged file that is not text reads as no heartbeat
         return None
 
 
@@ -1481,6 +1556,7 @@ def watch(root: Path, name: str, timeout: float, emit=None) -> int:
     The watcher does not move the read cursor: the agent still calls wait to take the page.
     Each loop writes the slot's heartbeat so status can show the watcher is alive (R64).
     """
+    _check_timeout(timeout)
     _, slot = _resolve(root, name)
     if emit is None:  # flush each line: a runtime reads the watcher as a live stream
         def emit(line: str) -> None:
@@ -1492,7 +1568,7 @@ def watch(root: Path, name: str, timeout: float, emit=None) -> int:
 
     catch_up = [r for r in catch_up if pager_claims.claim(root, slot, r, "W1")["won"]]
     for rec in catch_up:
-        emit(f"PAGE {slot} seq={rec['seq']} id={rec['id']} from={rec['from']}")
+        emit(f"PAGE {slot} seq={rec['seq']} id={rec['id']} {sender_fields(rec)}")
     seen = max((r["seq"] for r in records), default=0)
     deadline = time.monotonic() + timeout
     announced = len(catch_up)
@@ -1506,7 +1582,7 @@ def watch(root: Path, name: str, timeout: float, emit=None) -> int:
         for rec in sorted((r for r in records if r["seq"] > seen), key=lambda r: r["seq"]):
             if rec["status"] in ("pending", "overdue") and pager_claims.claim(root, slot, rec, "W1")["won"]:
                 # overdue is only ever written by a re-page (R55); a re-page has a new claim key (R97)
-                emit(f"PAGE {slot} seq={rec['seq']} id={rec['id']} from={rec['from']}")
+                emit(f"PAGE {slot} seq={rec['seq']} id={rec['id']} {sender_fields(rec)}")
                 announced += 1
             seen = rec["seq"]
         time.sleep(0.2)
@@ -1679,7 +1755,11 @@ def import_legacy(root: Path, source: Path) -> dict:
     parsed = unparsed = 0
     if any(r.get("kind") == "legacy" for r in read_slot(slot_mailbox(root, ARCHIVE_SLOT))[0]):
         raise PagerError("the archive slot already holds imported legacy lines; import is one-time")
-    for raw in source.read_text(encoding="utf-8").splitlines():
+    try:  # utf-8-sig: Windows tools add a byte-order mark, which would hide the first line's TO:
+        content = source.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise PagerError(f"{source} is not UTF-8 text; save it as UTF-8 and import again") from exc
+    for raw in content.splitlines():
         line = raw.strip()
         if not line:
             continue
@@ -1764,7 +1844,24 @@ def _nest_address(root: Path, to: str) -> bool:
     return pager_nests.is_address(root, to)
 
 
+def sender_fields(rec: dict) -> str:
+    """Who a wake line is from. A page from another repo names it: both repos may have an agent of one name."""
+    nest = rec.get("from_nest")
+    return f"from={rec['from']}" + (f" from_nest={nest}" if nest else "")
+
+
+def _utf8_output() -> None:
+    """Print as UTF-8. A Windows pipe defaults to the ANSI code page, which has no emoji: `wait` then crashed
+    after moving the read cursor, and the agent never saw the page."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass  # a replaced stream with nothing to reconfigure
+
+
 def main(argv: list[str] | None = None) -> int:
+    _utf8_output()
     parser = argparse.ArgumentParser(prog="hive-pager", description="Agent-to-agent paging.")
     parser.add_argument("--root", type=Path, default=None,
                         help="project root (default: nearest directory above cwd holding hive-pager.toml)")
@@ -1869,6 +1966,11 @@ def main(argv: list[str] | None = None) -> int:
         c_edit = csub.add_parser(verb, help=f"{verb} member slots")
         c_edit.add_argument("name")
         c_edit.add_argument("slots", nargs="+", help="slot names, aliases, agent ids or clusters")
+    c_open = csub.add_parser("open", help="open a gate: a sealed cluster may page another cluster (R117)")
+    c_close = csub.add_parser("close", help="close that gate again")
+    for c_gate in (c_open, c_close):
+        c_gate.add_argument("name", help="the sealed cluster")
+        c_gate.add_argument("target", help="the cluster outside it")
     c_join = csub.add_parser("join", help="this chat's slot joins (the cluster is created if missing)")
     c_join.add_argument("name")
     c_join.add_argument("--mode", choices=CLUSTER_MODES, default="all", help="mode when the cluster is created")
@@ -1876,6 +1978,10 @@ def main(argv: list[str] | None = None) -> int:
     c_leave = csub.add_parser("leave", help="this chat's slot leaves")
     c_leave.add_argument("name")
     c_leave.add_argument("--session", default=None, help="default: CLAUDE_CODE_SESSION_ID")
+    for name, cluster_cmd in csub.choices.items():
+        if name != "list":
+            cluster_cmd.add_argument("--operator-confirm", action="store_true",
+                                     help="the user said yes to opening or entering a seal (R115)")
     nest_p = sub.add_parser("nest", help="this repo's Nest and its links to other repos' Nests (R108)")
     nsub = nest_p.add_subparsers(dest="action", required=True)
     nsub.add_parser("show", help="this Nest's name, gateway and linked Nests")
@@ -1888,6 +1994,8 @@ def main(argv: list[str] | None = None) -> int:
     n_set.add_argument("--name", default=None)
     n_set.add_argument("--gateway", default=None, help="cluster or slot that takes pages sent to the whole Nest")
     n_set.add_argument("--no-gateway", action="store_true")
+    n_set.add_argument("--operator-confirm", action="store_true",
+                       help="the user said yes to a sealed agent as the gateway (R115)")
     n_onoff = n_set.add_mutually_exclusive_group()
     n_onoff.add_argument("--on", action="store_true", help="turn Nest communication with other repos on (R109)")
     n_onoff.add_argument("--off", action="store_true", help="turn it off")
@@ -1914,7 +2022,8 @@ def main(argv: list[str] | None = None) -> int:
                 payload = nests.unlink(root, args.peer)
             else:
                 payload = nests.configure(root, name=args.name, gateway=args.gateway, clear_gateway=args.no_gateway,
-                                          enabled=True if args.on else False if args.off else None)
+                                          enabled=True if args.on else False if args.off else None,
+                                          operator_confirm=args.operator_confirm)
             _emit(args, True, payload)
             return EXIT_OK
         if args.command == "cluster":  # R106
@@ -1926,6 +2035,7 @@ def main(argv: list[str] | None = None) -> int:
                     for r in rows:
                         listed = r["members"] + [f"[{c}]" for c in r["children"]]
                         extra = (" silo" if r["silo"] else "") + (f" gateway={r['gateway']}" if r["gateway"] else "")
+                        extra += f"  gates open to: {', '.join(r['opens'])}" if r["opens"] else ""
                         extra += f"  dangling: {', '.join(r['dangling'])}" if r["dangling"] else ""
                         print(f"{r['cluster']:<16} {r['mode']:<4} {', '.join(listed) or '(no members)'}{extra}")
                     if not rows:
@@ -1934,21 +2044,27 @@ def main(argv: list[str] | None = None) -> int:
                 payload = {"clusters": rows}
             elif args.action == "create":
                 payload = clusters.create(root, args.name, mode=args.mode, members=args.members, silo=args.silo,
-                                          gateway=args.gateway)
+                                          gateway=args.gateway, operator_confirm=args.operator_confirm)
             elif args.action == "set":
                 payload = clusters.configure(root, args.name, mode=args.mode, gateway=args.gateway,
                                              silo=None if args.silo is None else args.silo == "on",
-                                             clear_gateway=args.no_gateway)
+                                             clear_gateway=args.no_gateway, operator_confirm=args.operator_confirm)
             elif args.action == "delete":
-                payload = clusters.delete(root, args.name)
+                payload = clusters.delete(root, args.name, operator_confirm=args.operator_confirm)
+            elif args.action == "open":
+                payload = clusters.open_gate(root, args.name, args.target, operator_confirm=args.operator_confirm)
+            elif args.action == "close":
+                payload = clusters.close_gate(root, args.name, args.target)
             elif args.action == "add":
-                payload = clusters.add(root, args.name, args.slots)
+                payload = clusters.add(root, args.name, args.slots, operator_confirm=args.operator_confirm)
             elif args.action == "remove":
-                payload = clusters.remove(root, args.name, args.slots)
+                payload = clusters.remove(root, args.name, args.slots, operator_confirm=args.operator_confirm)
             elif args.action == "join":
-                payload = clusters.join(root, args.name, onboard.current_session(args.session), mode=args.mode)
+                payload = clusters.join(root, args.name, onboard.current_session(args.session), mode=args.mode,
+                                        operator_confirm=args.operator_confirm)
             else:
-                payload = clusters.leave(root, args.name, onboard.current_session(args.session))
+                payload = clusters.leave(root, args.name, onboard.current_session(args.session),
+                                         operator_confirm=args.operator_confirm)
             _emit(args, True, payload)
             return EXIT_OK
         if args.command == "prune":  # R104

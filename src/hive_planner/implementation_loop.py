@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -151,6 +152,8 @@ class LoopState:
     slice_signoff: str = "continue"
     baseline_dirty: list[str] = field(default_factory=list)
     last_retrospective_n: int = 0
+    # Why `status` is "blocked", in words a person can act on. Empty otherwise.
+    blocked_reason: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -164,6 +167,7 @@ class LoopState:
             "slice_signoff": self.slice_signoff,
             "baseline_dirty": list(self.baseline_dirty),
             "last_retrospective_n": self.last_retrospective_n,
+            "blocked_reason": self.blocked_reason,
         }
 
     @classmethod
@@ -172,16 +176,17 @@ class LoopState:
         if not isinstance(baseline, list):
             baseline = []
         return cls(
-            feature=str(raw.get("feature", "")),
-            pack=str(raw.get("pack", "")),
-            branch=str(raw.get("branch", "")),
-            current_task=str(raw.get("current_task", "")),
+            feature=str(raw.get("feature") or ""),
+            pack=str(raw.get("pack") or ""),
+            branch=str(raw.get("branch") or ""),
+            current_task=str(raw.get("current_task") or ""),
             round_trips=_coerce_round_trips(raw.get("round_trips", 0)),
-            status=str(raw.get("status", "idle")),
-            pr_url=str(raw.get("pr_url", "")),
-            slice_signoff=str(raw.get("slice_signoff", "continue")),
+            status=str(raw.get("status") or "idle"),
+            pr_url=str(raw.get("pr_url") or ""),
+            slice_signoff=str(raw.get("slice_signoff") or "continue"),
             baseline_dirty=[str(p).replace("\\", "/") for p in baseline],
             last_retrospective_n=_coerce_round_trips(raw.get("last_retrospective_n", 0)),
+            blocked_reason=str(raw.get("blocked_reason") or ""),
         )
 
 
@@ -348,6 +353,11 @@ def _checkbox_body(stripped: str) -> str | None:
     return match.group(1).strip()
 
 
+def _opens_comment(line: str) -> bool:
+    """A line that starts an HTML comment and does not close it."""
+    return line.lstrip().startswith("<!--") and "-->" not in line
+
+
 def _is_wiring_checklist_line(stripped: str) -> bool:
     body = _checkbox_body(stripped)
     if body is None:
@@ -358,14 +368,22 @@ def _is_wiring_checklist_line(stripped: str) -> bool:
 def _without_wiring_audit_section(text: str) -> str:
     """Drop checklist boxes. Keep task-id boxes under that heading.
 
-    A heading or checkbox inside a code fence is an example, not a task.
+    A heading or checkbox inside a code fence is an example, not a task; inside an HTML
+    comment it is switched off.
     """
     lines = text.splitlines(keepends=True)
     out: list[str] = []
     in_audit = False
+    in_comment = False
     fence_marker = ""
     for line in lines:
         stripped = line.lstrip("\ufeff").rstrip("\r\n")
+        if in_comment:
+            in_comment = "-->" not in stripped
+            continue
+        if not fence_marker and _opens_comment(stripped):
+            in_comment = True
+            continue
         if fence_marker:
             if _closes_fence(stripped, fence_marker):
                 fence_marker = ""
@@ -548,7 +566,7 @@ def render_role_coordinator(pack: str) -> str:
         "",
         "## Startup",
         "",
-        "1. Run `py -3.11 -m hive_planner implementation-loop start --feature <feature>`. If it exits 2, report the blocked reason and stop.",
+        "1. Run `py -3.11 -m hive_planner implementation-loop start --feature <feature>`. If it exits 2, report the blocked reason and stop. `start` re-tests a block left by a failed push or end-of-section check, so once that cause is fixed, run `start` again; it needs no `--force-feature`. Any other block is the human's decision.",
         "2. Load `docs/specs/<feature>/spec.md`, `plan.md`, and `tasks.md`.",
         "3. Unrelated dirty paths are classified by scope and confidence. Feature-scoped paths are baseline; high/medium confidence starts automatically, while low-confidence executable or configuration dirt requires `--allow-dirty`. Do not stash or discard changes. Declared file overlap blocks start unless the human passed `--allow-overlap`. `--force-feature` and `--allow-dirty` do not skip that overlap block.",
         "",
@@ -765,6 +783,18 @@ def _state_report_fields(state: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
+UNKNOWN_BLOCK_REASON = (
+    "blocked, but the reason was not saved. Run the test:full command from "
+    ".hive/implementation-loop/commands.json to see what fails."
+)
+
+
+def _saved_block_reason(state: dict[str, Any] | None) -> str:
+    if not state or str(state.get("status", "")) != "blocked":
+        return ""
+    return str(state.get("blocked_reason") or "") or UNKNOWN_BLOCK_REASON
+
+
 def assess_implementation_readiness(root: Path, feature: str) -> ReadinessReport:
     root = root.resolve()
     feature = (feature or "").strip()
@@ -854,7 +884,7 @@ def assess_implementation_readiness(root: Path, feature: str) -> ReadinessReport
         ready=ready,
         feature=feature,
         missing=missing,
-        blocked_reason="; ".join(missing) if missing else "",
+        blocked_reason="; ".join(missing) if missing else _saved_block_reason(state),
         **_state_report_fields(state),
     )
 
@@ -899,6 +929,8 @@ class CoordinatorReport:
     next_role: str = ""
     pr_url: str = ""
     blocker: dict[str, Any] = field(default_factory=dict)
+    # What went wrong, when `blocked_reason` is only a code such as "fail".
+    detail: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -921,6 +953,7 @@ class CoordinatorReport:
             "next_role": self.next_role,
             "pr_url": self.pr_url,
             "blocker": self.blocker,
+            "detail": self.detail,
         }
 
 
@@ -1091,6 +1124,13 @@ def _read_feature_tasks(root: Path, feature: str, action: str) -> str:
         ) from exc
 
 
+def _not_running(state: LoopState) -> str:
+    if state.status == "blocked":
+        reason = _saved_block_reason(state.to_dict())
+        return f"loop is blocked: {reason} Fix that, then start with --force-feature."
+    return "loop is not running — start first"
+
+
 def _load_state(root: Path) -> LoopState:
     path = _loop_dir(root) / "state.json"
     try:
@@ -1103,16 +1143,26 @@ def _load_state(root: Path) -> LoopState:
 
 
 def _save_state(root: Path, state: LoopState) -> None:
+    if state.status != "blocked":
+        state.blocked_reason = ""
     try:
         _write_json(_loop_dir(root) / "state.json", state.to_dict())
     except OSError as exc:
         raise CoordinatorError(f"cannot write state.json: {exc}", action="save") from exc
 
 
+# The loop runs unattended: a password prompt would sit there with nobody to answer it.
+NO_PROMPT_ENV = {"GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never", "GH_PROMPT_DISABLED": "1"}
+NETWORK_TIMEOUT_S = 300
+# Far longer than any build or test run here; it only stops a hung one from holding the loop forever.
+COMMAND_TIMEOUT_S = 7200
+
+
 def _git(root: Path, *args: str, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-    env = os.environ.copy()
+    env = {**os.environ, **NO_PROMPT_ENV}
     if extra_env:
         env.update(extra_env)
+    limit = NETWORK_TIMEOUT_S if args[:1] == ("push",) else None
     try:
         return subprocess.run(
             ["git", *args],
@@ -1122,23 +1172,30 @@ def _git(root: Path, *args: str, extra_env: dict[str, str] | None = None) -> sub
             encoding="utf-8",
             errors="replace",
             env=env,
+            stdin=subprocess.DEVNULL,
+            timeout=limit,
         )
     except FileNotFoundError:
         return subprocess.CompletedProcess(["git", *args], 127, stdout="", stderr="git not found")
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(
+            ["git", *args], 124, stdout="", stderr=f"error: git {args[0]} gave no answer in {limit} seconds"
+        )
 
 
 def _dirty_paths(root: Path) -> list[str]:
-    proc = _git(root, "status", "--porcelain", "-uall")
+    # -z: paths come as written. The default form escapes any non-ASCII name ("caf\303\251.py").
+    proc = _git(root, "status", "--porcelain", "-z", "-uall")
     if proc.returncode != 0:
         raise CoordinatorError(proc.stderr.strip() or "git status failed", action="git")
     paths: list[str] = []
-    for line in proc.stdout.splitlines():
-        if len(line) < 4:
+    records = iter(proc.stdout.split("\0"))
+    for record in records:
+        if len(record) < 4:
             continue
-        raw = line[3:]
-        if " -> " in raw:
-            raw = raw.split(" -> ", 1)[1]
-        paths.append(raw.strip().strip('"').replace("\\", "/"))
+        paths.append(record[3:].replace("\\", "/"))
+        if "R" in record[:2] or "C" in record[:2]:
+            next(records, None)  # the old name of a rename or copy follows as its own record
     return paths
 
 
@@ -1157,7 +1214,23 @@ def _paths_for_commit(root: Path, feature: str, baseline: list[str]) -> list[str
         f"docs/specs/{feature}/tasks.md",
         f"docs/specs/{feature}/plan.md",
     }
-    return [path for path in now if path in keep or path not in baseline_set]
+    return [
+        path for path in now
+        if (path in keep or path not in baseline_set) and not _looks_secret(path)
+    ]
+
+
+def _looks_secret(path: str) -> bool:
+    """Files that hold keys. The loop commits and pushes unattended, so it never adds one."""
+    name = path.rsplit("/", 1)[-1].lower()
+    if name.endswith((".example", ".sample", ".template")):
+        return False
+    return (
+        name == ".env"
+        or name.startswith(".env.")
+        or name in {"credentials.json", "id_rsa", "id_ed25519"}
+        or name.endswith((".pfx", ".p12"))
+    )
 
 
 def _unrelated_dirty(paths: list[str]) -> list[str]:
@@ -1531,10 +1604,15 @@ def _check_off_task(text: str, task_id: str, body: str) -> str:
     lines = text.splitlines(keepends=True)
     done = False
     in_audit = False
+    in_comment = False
     fence_marker = ""
     out: list[str] = []
     for line in lines:
         stripped = line.lstrip("\ufeff").rstrip("\r\n")
+        if in_comment or (not fence_marker and _opens_comment(stripped)):
+            in_comment = "-->" not in stripped
+            out.append(line)
+            continue
         if fence_marker:
             if _closes_fence(stripped, fence_marker):
                 fence_marker = ""
@@ -1622,7 +1700,8 @@ def _set_result_field(entry: dict[str, str], key: str, value: str) -> None:
     name = key.strip().lower()
     text = value.strip()
     if name in {"role", "outcome"}:
-        text = text.lower()
+        # Agents write these as **pass**, `pass` or "pass." too; the word is what counts.
+        text = text.lower().strip(" *`_\"'.")
     entry[name] = text
 
 
@@ -1808,9 +1887,14 @@ def _gh(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
             text=True,
             encoding="utf-8",
             errors="replace",
+            env={**os.environ, **NO_PROMPT_ENV},
+            stdin=subprocess.DEVNULL,
+            timeout=NETWORK_TIMEOUT_S,
         )
     except FileNotFoundError:
         return subprocess.CompletedProcess(["gh", *args], 127, stdout="", stderr="gh not found")
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(["gh", *args], 124, stdout="", stderr="gh gave no answer in time")
 
 
 def _open_or_reuse_pull_request(root: Path, state: LoopState, feature: str) -> str:
@@ -1853,6 +1937,16 @@ def diagnose_checker_blocker(evidence: str) -> dict[str, Any]:
             "confidence": 0.94,
             "repairable": True,
             "next_action": "coder: verify the dependency is declared or restore the scoped test fixture",
+        }
+    if "wiring audit attestation" in lowered or "attestation stale" in lowered:
+        return {
+            "class": "wiring-audit-needed",
+            "confidence": 0.97,
+            "repairable": True,
+            "next_action": (
+                "coder: verify each wiring checklist line in tasks.md, tick it, then run "
+                "`hive_planner wiring-audit record --evidence \"<command you ran>\"`"
+            ),
         }
     if "generated" in lowered and (
         "stale" in lowered or "out of date" in lowered or "out-of-date" in lowered
@@ -2349,12 +2443,28 @@ def coordinator_start(
     report_ready = assess_implementation_readiness(root, feature)
     state = _load_state(root)
 
+    recovered = ""
     if state.status == "blocked" and not force_feature:
-        raise CoordinatorError(
-            "loop is blocked — pass --force-feature after the human agrees",
-            action="start",
-            feature=feature,
-        )
+        # A block raised after a commit can be re-tested. Any other block is the human's decision.
+        still = _retest_block(root, state) if state.feature == feature else None
+        if still is None:
+            raise CoordinatorError(
+                "loop is blocked — pass --force-feature after the human agrees. Why: "
+                + _saved_block_reason(state.to_dict()),
+                action="start",
+                feature=feature,
+            )
+        if still:
+            state.blocked_reason = still
+            _save_state(root, state)
+            raise CoordinatorError(
+                "loop is blocked. I re-ran what failed and it still fails: " + still,
+                action="start",
+                feature=feature,
+            )
+        recovered = "Was blocked; re-ran what failed, it passes now, so the loop continued."
+        state.status = "idle"
+        report_ready = assess_implementation_readiness(root, feature)
 
     if state.feature and state.feature != feature and not allow_overlap:
         shared = file_target_overlap(root, feature, state.feature)
@@ -2393,6 +2503,7 @@ def coordinator_start(
             blocked_reason="complete",
             next_role=next_role,
             pr_url=state.pr_url,
+            detail=recovered,
         )
 
     if not report_ready.ready:
@@ -2459,6 +2570,7 @@ def coordinator_start(
         dirty_confidence_reasons=confidence_reasons,
         dirty_auto_start=auto_start,
         next_role="coordinator" if state.pack == PACK_1 else "coder",
+        detail=recovered,
     )
 
 
@@ -2472,7 +2584,7 @@ def coordinator_handoff(
     state = _load_state(root)
     role = (role or "").strip().lower()
     if state.status != "running" or not state.feature:
-        raise CoordinatorError("loop is not running — start first", action="handoff", role=role)
+        raise CoordinatorError(_not_running(state), action="handoff", role=role)
     _require_loop_branch(root, state, "handoff")
     pack = state.pack if state.pack in VALID_PACKS else PACK_4
     if state.round_trips >= ROUND_TRIP_CAP and not continue_after_cap:
@@ -2569,7 +2681,7 @@ def coordinator_check(root: Path) -> CoordinatorReport:
     root = root.resolve()
     state = _load_state(root)
     if state.status != "running" or not state.feature:
-        raise CoordinatorError("loop is not running — start first", action="check")
+        raise CoordinatorError(_not_running(state), action="check")
     _require_loop_branch(root, state, "check")
     pack = state.pack if state.pack in VALID_PACKS else PACK_4
     entries = parse_result_entries(_read_result_text(root, "check"))
@@ -2595,6 +2707,7 @@ def coordinator_check(root: Path) -> CoordinatorReport:
     steps: list[str] = []
     outcome = "pass"
     blocker: dict[str, Any] = {}
+    detail = ""
     _mark_check_started(root)
     try:
         for key in ("build", "test:quick"):
@@ -2602,6 +2715,7 @@ def coordinator_check(root: Path) -> CoordinatorReport:
             steps.append(_evidence_line(key, proc))
             if proc.returncode != 0:
                 outcome = "fail"
+                detail = f"{key} failed (exit {proc.returncode}). {_failure_summary(proc, 300)}".strip()
                 raw_evidence = "\n".join((proc.stdout or "", proc.stderr or ""))
                 diagnosis = diagnose_checker_blocker(raw_evidence)
                 blocker = _save_blocker(root, state, diagnosis, raw_evidence)
@@ -2619,6 +2733,7 @@ def coordinator_check(root: Path) -> CoordinatorReport:
                 steps.append(line)
                 if not ok:
                     outcome = "fail"
+                    detail = line
                     diagnosis = diagnose_checker_blocker(line)
                     blocker = _save_blocker(root, state, diagnosis, line)
         if outcome == "pass":
@@ -2639,6 +2754,7 @@ def coordinator_check(root: Path) -> CoordinatorReport:
         role="checker",
         round_trips=state.round_trips,
         blocked_reason="fail" if failed else "",
+        detail=detail,
         next_role=(
             ("coordinator" if pack == PACK_1 else "coder")
             if failed
@@ -2653,7 +2769,7 @@ def coordinator_accept(root: Path, role: str) -> CoordinatorReport:
     state = _load_state(root)
     role = (role or "").strip().lower()
     if state.status != "running" or not state.feature:
-        raise CoordinatorError("loop is not running — start first", action="accept", role=role)
+        raise CoordinatorError(_not_running(state), action="accept", role=role)
     text = _read_result_text(root, "accept")
     if not text.strip():
         raise CoordinatorError("result.md is missing", action="accept", feature=state.feature, role=role)
@@ -2703,6 +2819,31 @@ def _push_enabled(commands: dict[str, Any] | None) -> bool:
     return False
 
 
+def _split_command(raw: str) -> list[str]:
+    """argv for a commands.json line, quoted the way this system's own shell reads it.
+
+    `shlex.split(posix=False)` keeps the quotes, so `py -c "raise SystemExit(1)"` handed Python a
+    string literal: it did nothing and exited 0, and a failing check passed.
+    """
+    if sys.platform != "win32":
+        return shlex.split(raw)
+    shlex.split(raw, posix=False)  # refuses an unclosed quote without treating \ as an escape
+    import ctypes
+    from ctypes import wintypes
+
+    parse = ctypes.windll.shell32.CommandLineToArgvW
+    parse.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int)]
+    parse.restype = ctypes.POINTER(wintypes.LPWSTR)
+    count = ctypes.c_int()
+    argv = parse(raw, ctypes.byref(count))
+    if not argv:
+        raise ValueError(f"cannot read command: {raw}")
+    try:
+        return [argv[i] for i in range(count.value)]
+    finally:
+        ctypes.windll.kernel32.LocalFree(argv)
+
+
 def _run_named_command(
     root: Path,
     key: str,
@@ -2727,9 +2868,13 @@ def _run_named_command(
             stderr=f"commands.json missing {key}",
         )
     try:
-        args = shlex.split(raw, posix=(sys.platform != "win32"))
+        args = _split_command(raw)
     except ValueError as exc:
         return subprocess.CompletedProcess([raw], 127, stdout="", stderr=str(exc))
+    # Find the program as a terminal would: on Windows `npm` is npm.cmd, which a bare
+    # process launch does not find. A path relative to the project is left as written.
+    if args and not any(sep in args[0] for sep in ("/", "\\")):
+        args = [shutil.which(args[0]) or args[0], *args[1:]]
     try:
         return subprocess.run(
             args,
@@ -2738,14 +2883,15 @@ def _run_named_command(
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=timeout_seconds,
+            stdin=subprocess.DEVNULL,
+            timeout=timeout_seconds or COMMAND_TIMEOUT_S,
         )
     except subprocess.TimeoutExpired as exc:
         return subprocess.CompletedProcess(
             args,
             124,
             stdout=str(exc.stdout or ""),
-            stderr=f"{key} timed out after {timeout_seconds} seconds",
+            stderr=f"error: {key} timed out after {timeout_seconds or COMMAND_TIMEOUT_S} seconds",
         )
     except OSError as exc:
         name = args[0] if args else raw
@@ -2756,6 +2902,112 @@ def _run_named_command(
             stdout="",
             stderr=f"{name} not found: {detail}",
         )
+
+
+def _failure_summary(result: subprocess.CompletedProcess[str], limit: int = 600) -> str:
+    """The lines of a failed command that name the failure, short enough to show in a panel."""
+    lines = [line.strip() for line in f"{result.stdout or ''}\n{result.stderr or ''}".splitlines() if line.strip()]
+    named = [line for line in lines if line.startswith(("FAIL", "ERROR", "error:", "fatal:", "! "))]
+    text = " | ".join(named[:6] or lines[-4:])
+    return text[:limit]
+
+
+def _refresh_generated_files(root: Path, feature: str) -> None:
+    """Redo the generated parts that `ci-check` (the usual test:full) insists on.
+
+    A source file missing from the change-impact maps, or a spec file without its navigation
+    block, has one mechanical fix and nothing for the human to decide. AGENTS.md is not touched.
+    """
+    from hive_planner.config import RepoPaths
+    from hive_planner.map_sync import sync_impact_maps
+    from hive_planner.rosetta_nav import DEPLOY_HANDOFF_NAV_LAYERS, ensure_handoff_rosetta_navigation
+    from hive_planner.spec_drift import handoff_artifacts_present
+
+    paths = RepoPaths(root=root)
+    try:
+        if (root / "docs" / "change-impact" / "project-map.md").is_file():
+            sync_impact_maps(paths)
+        if handoff_artifacts_present(paths, feature):
+            ensure_handoff_rosetta_navigation(paths, feature, promoted_layers=set(DEPLOY_HANDOFF_NAV_LAYERS))
+    except (OSError, UnicodeError, ValueError):
+        pass  # test:full still runs and names whatever is left
+
+
+def _done_task_heading(tasks_text: str, current: str) -> str | None:
+    """The section of `current` if its box is ticked (so it was committed), else None.
+
+    Examples and commented-out boxes do not count, and any open box with the same id means the
+    task is not done: a wrong "done" would clear a block that is the human's to decide.
+    """
+    wanted = _leading_task_id(current) or current.strip()
+    if not wanted:
+        return None
+    heading = ""
+    found = None
+    for line in _without_wiring_audit_section(tasks_text).splitlines():
+        if line.startswith("## "):
+            heading = line[3:].strip()
+            continue
+        match = re.match(r"^[ \t]{0,3}- \[([ xX])\][ \t]+(.*)", line)
+        if not match:
+            continue
+        body = match.group(2).strip()
+        if (_leading_task_id(body) or body) != wanted:
+            continue
+        if match.group(1) == " ":
+            return None
+        found = heading
+    return found
+
+
+def _retest_block(root: Path, state: LoopState) -> str | None:
+    """Try to clear a block that was raised after a commit (push or test:full failed).
+
+    Returns "" when the cause is gone, the fresh reason when it is not, and None when this block
+    is not that kind: the task was never committed, so someone stopped the loop on purpose.
+    """
+    try:
+        tasks_text = _read_feature_tasks(root, state.feature, "start")
+        heading = _done_task_heading(tasks_text, state.current_task)
+        if heading is None:
+            return None
+        commands = _read_existing_json_object(_loop_dir(root) / "commands.json", "commands.json") or {}
+    except (CoordinatorError, ValueError):
+        return None
+    if _current_branch(root) != state.branch:
+        return f"switch back to branch '{state.branch}' so the block can be re-tested."
+    if _push_enabled(commands) and _detect_push_default(root):
+        pushed = _git(root, "push", "-u", "origin", state.branch)
+        if pushed.returncode != 0:
+            return ("git push still fails. " + _failure_summary(pushed)).strip()
+        state.pr_url = _open_or_reuse_pull_request(root, state, state.feature) or state.pr_url
+    if not _slice_has_open_after(tasks_text, heading):
+        try:
+            before = set(_dirty_paths(root))
+            _refresh_generated_files(root, state.feature)
+            regenerated = [p for p in _unrelated_dirty(_dirty_paths(root)) if p not in before]
+        except CoordinatorError as exc:
+            return str(exc)
+        full = _run_named_command(root, "test:full")
+        if full.returncode != 0:
+            return ("The end-of-section check (test:full) fails. " + _failure_summary(full)).strip()
+        _commit_regenerated(root, state.feature, regenerated)
+    return ""
+
+
+def _commit_regenerated(root: Path, feature: str, paths: list[str]) -> None:
+    """Commit what the repair rewrote, and only that: files already edited stay uncommitted.
+
+    Left uncommitted, the next start would count them as someone else's work and never commit them.
+    """
+    if not paths or _git(root, "add", "--", *paths).returncode != 0:
+        return
+    done = _git(
+        root, "commit", "-m", f"implementation-loop {feature} refresh generated files", "--", *paths,
+        extra_env=GIT_IDENTITY,
+    )
+    if done.returncode != 0:
+        _git(root, "reset", "-q", "HEAD", "--", *paths)
 
 
 def _restore_tasks_after_git_failure(
@@ -2773,7 +3025,7 @@ def coordinator_commit(root: Path) -> CoordinatorReport:
     root = root.resolve()
     state = _load_state(root)
     if state.status != "running" or not state.feature:
-        raise CoordinatorError("loop is not running — start first", action="commit")
+        raise CoordinatorError(_not_running(state), action="commit")
     _require_non_trunk(root, "commit")
     _require_loop_branch(root, state, "commit")
     feature = state.feature
@@ -2819,6 +3071,10 @@ def coordinator_commit(root: Path) -> CoordinatorReport:
     # newline="" keeps the line endings as read (_read_text returns them as saved); text mode on
     # Windows would turn every saved \r\n into \r\r\n, one more \r on each commit.
     tasks_path.write_text(checked, encoding="utf-8", newline="")
+    if not _slice_has_open_after(checked, heading):
+        # test:full runs after this commit. Repair what is mechanical first, so it rides along.
+        _refresh_generated_files(root, feature)
+        checked = _read_feature_tasks(root, feature, "commit")
 
     to_add = _paths_for_commit(root, feature, state.baseline_dirty)
     if not to_add:
@@ -2867,6 +3123,9 @@ def coordinator_commit(root: Path) -> CoordinatorReport:
         pushed = _git(root, "push", "-u", "origin", state.branch or "HEAD")
         if pushed.returncode != 0:
             state.status = "blocked"
+            state.blocked_reason = (
+                "The task was committed, but git push failed. " + _failure_summary(pushed)
+            ).strip()
             _save_state(root, state)
             return CoordinatorReport(
                 ok=False,
@@ -2874,7 +3133,7 @@ def coordinator_commit(root: Path) -> CoordinatorReport:
                 feature=feature,
                 task=current,
                 round_trips=0,
-                blocked_reason=pushed.stderr.strip() or "git push failed",
+                blocked_reason=state.blocked_reason,
                 commit=sha,
                 pr_url=state.pr_url,
             )
@@ -2886,6 +3145,10 @@ def coordinator_commit(root: Path) -> CoordinatorReport:
         full = _run_named_command(root, "test:full")
         if full.returncode != 0:
             state.status = "blocked"
+            state.blocked_reason = (
+                "The task was committed, but the end-of-section check (test:full) failed. "
+                + _failure_summary(full)
+            ).strip()
             _save_state(root, state)
             return CoordinatorReport(
                 ok=False,
@@ -2893,7 +3156,7 @@ def coordinator_commit(root: Path) -> CoordinatorReport:
                 feature=feature,
                 task=current,
                 round_trips=0,
-                blocked_reason=full.stderr.strip() or full.stdout.strip() or "test:full failed",
+                blocked_reason=state.blocked_reason,
                 commit=sha,
                 pr_url=state.pr_url,
             )

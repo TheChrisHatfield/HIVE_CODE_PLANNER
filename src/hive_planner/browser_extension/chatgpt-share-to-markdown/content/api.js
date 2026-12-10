@@ -245,11 +245,9 @@
     let out = String(text ?? "");
     out = out.replace(/[\u{E0000}-\u{E007F}]+/gu, "");
     out = out.replace(/[ \t]*\uE200[^\uE201]*\uE201/g, "");
-    out = out.replace(/citeturn\d+\w*/g, "");
-    return out
-      .replace(/[ \t]+([,.;:!?])/g, "$1")
-      .replace(/\u00a0/g, " ")
-      .trim();
+    // Take the space before a citation with it. Never tidy spaces elsewhere: that rewrites code.
+    out = out.replace(/[ \t]*citeturn\d+\w*/g, "");
+    return out.replace(/\u00a0/g, " ").trim();
   }
 
   function apiContentToMarkdown(message) {
@@ -307,6 +305,7 @@
 
       const script = document.createElement("script");
       script.textContent = `(() => {
+        document.documentElement.setAttribute("data-cgpt-md-ran", ${JSON.stringify(requestId)});
         const requestId = ${JSON.stringify(requestId)};
         const url = ${JSON.stringify(url)};
         const headers = ${JSON.stringify(headers || {})};
@@ -343,6 +342,17 @@
         script
       );
       script.remove();
+
+      // An inline script runs as it is appended. No mark means the page's security policy
+      // blocked it, and no reply will ever come.
+      const ran =
+        document.documentElement.getAttribute("data-cgpt-md-ran") === requestId;
+      document.documentElement.removeAttribute("data-cgpt-md-ran");
+      if (!ran) {
+        clearTimeout(timeout);
+        window.removeEventListener("message", handler);
+        reject(new Error("The page blocked the helper script."));
+      }
     });
   }
 

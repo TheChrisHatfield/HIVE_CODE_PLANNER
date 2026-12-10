@@ -39,6 +39,7 @@ from hive_planner.voice_mcp_gate import (
 
 PROTOCOL_VERSION = "2024-11-05"
 MAX_TOOL_PAGES = 20
+CLIENT_TIMEOUT_ENV = "HIVE_MCP_CLIENT_TIMEOUT_S"
 _CLIENT_INFO = {"name": "hive-planner", "version": "voice-bot-m4b"}
 
 
@@ -152,7 +153,8 @@ def _start(config: VoiceBotConfig, root: Path, server: str, tool: str) -> _Stdio
     spec, refusal = mcp_stdio_spec(root, server)
     if refusal or spec is None:
         raise McpCallError(refusal or REFUSAL_TOOL_UNKNOWN, server)
-    env = {**os.environ, **spec["env"]}
+    # A server tool that blocks (pager_wait) reads this and answers before the client gives up.
+    env = {**os.environ, CLIENT_TIMEOUT_ENV: f"{config.mcp_timeout_s:g}", **spec["env"]}
     session = _StdioSession(
         spec["command"], spec["args"], cwd=Path(root), env=env, timeout=config.mcp_timeout_s
     )
@@ -207,6 +209,24 @@ def _open_checked(
         session.close()
         raise McpCallError(bad, f"{server}/{tool} arguments do not match the tool schema")
     return session
+
+
+def reports_failure(content: list[Any]) -> bool:
+    """True when a text block is a JSON object with `"ok": false`.
+
+    hive-planner keeps `isError` false for a tool that ran and refused (its R74), and says so in `ok`.
+    A wait that ended with nothing new (`"timeout": true`) is not a failure.
+    """
+    for block in content:
+        if not isinstance(block, dict) or not isinstance(block.get("text"), str):
+            continue
+        try:
+            payload = json.loads(block["text"])
+        except ValueError:
+            continue
+        if isinstance(payload, dict) and payload.get("ok") is False and payload.get("timeout") is not True:
+            return True
+    return False
 
 
 def preflight_mcp_call(

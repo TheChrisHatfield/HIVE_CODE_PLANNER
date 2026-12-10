@@ -419,3 +419,29 @@ def test_apply_request_records_failure_for_a_json_array(tmp_path: Path) -> None:
     saved = json.loads((repo / ".hive" / "controls-execute" / "result.json").read_text(encoding="utf-8"))
     assert saved["outcome"] == "failed"
     assert path.read_text(encoding="utf-8") == "[]\n"
+
+def test_every_miss_says_why(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _install(repo, "code spec")
+    db = tmp_path / "state.vscdb"
+    storage = _storage(tmp_path / "ws", "ws-a", repo)
+    _db(db, [_header("id", "ws-a", 3, "Chat")])
+    target = _target(db, storage, timeout=0.05)
+    assert target.deliver("", repo, "code spec") == "not_found" and "Tab box" in target.reason
+    assert target.deliver("Nope", repo, "code spec") == "not_found" and "Nope" in target.reason
+    assert target.deliver("Chat", repo, "bug hunt") == "refused" and "Enable" in target.reason
+    assert target.deliver("Chat", repo, "code spec") == "failed" and "picked up" in target.reason
+    state = repo / ".hive" / "implementation-loop"
+    state.mkdir(parents=True, exist_ok=True)
+    (state / "state.json").write_text(json.dumps({"status": "blocked", "current_task": "TL61 Re-offer"}), encoding="utf-8")
+    assert target.deliver("Chat", repo, "code spec") == "already_generating"
+    assert "blocked on task TL61" in target.reason
+
+
+def test_execute_waits_off_the_window_thread() -> None:
+    source = Path(__file__).resolve().parents[1] / "src" / "hive_planner" / "launcher" / "app.py"
+    after = source.read_text(encoding="utf-8").split("def _on_controls_execute", 1)[1]
+    body = after.split("def _on_controls_instance_run", 1)[0]
+    assert "self._run_bg(work, done)" in body
+    assert 'inst.get("_executing")' in body

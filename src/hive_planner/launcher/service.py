@@ -2025,6 +2025,8 @@ def run_project_implementation_loop_status(project_root: Path, feature: str | No
     payload["ok"] = bool(report.ready)
     payload["action"] = "status"
     payload["root"] = str(target)
+    if payload.get("state_status") == "blocked":
+        payload["ok"] = False  # ready to start is not the same as running
     if not payload["ok"]:
         payload["error"] = payload.get("blocked_reason") or "not ready"
     return payload
@@ -2101,7 +2103,7 @@ def run_project_implementation_loop_check(project_root: Path) -> dict:
         return _coordinator_error_payload(exc)
     payload = report.to_dict()
     if payload.get("ok") is False and not payload.get("error"):
-        payload["error"] = payload.get("blocked_reason") or "blocked"
+        payload["error"] = payload.get("detail") or payload.get("blocked_reason") or "blocked"
     return payload
 
 

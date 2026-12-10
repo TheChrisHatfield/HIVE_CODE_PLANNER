@@ -64,7 +64,7 @@ def test_moshi_http_up_opens_origin_not_chat_path(monkeypatch) -> None:
         seen.append(str(url))
         return _Resp()
 
-    monkeypatch.setattr("urllib.request.urlopen", fake_open)
+    monkeypatch.setattr("hive_planner.voice_moshi_server.open_url", fake_open)
     assert moshi_http_up("ws://127.0.0.1:8998/api/chat") is True
     assert seen == ["http://127.0.0.1:8998/"]
 

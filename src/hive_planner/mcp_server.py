@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any, Callable
@@ -1672,7 +1673,7 @@ def _pager_call(arguments: dict[str, Any], run: Callable[[Path], dict[str, Any]]
         return {"ok": True, **run(root)}
     except (pager.PagerError, _RootError) as exc:
         return {"ok": False, "error": str(exc)}
-    except (ValueError, TypeError) as exc:  # a number argument that is not one: a refusal, not a JSON-RPC error
+    except (ValueError, TypeError, OverflowError) as exc:  # not a usable number: a refusal, not a JSON-RPC error
         return {"ok": False, "error": f"bad argument: {exc}"}
     except OSError as exc:  # a held or missing store file, as the CLI reports it
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
@@ -1686,7 +1687,7 @@ def _tool_pager_page(arguments: dict[str, Any]) -> dict[str, Any]:
         to = str(args.get("to", ""))
         options = dict(kind=str(args.get("kind", "page")), reply_to=_optional_str(args.get("reply_to")),
                        after=_optional_str(args.get("after")), trust=str(args.get("trust", "agent")),
-                       operator_confirm=bool(args.get("operator_confirm", False)),
+                       operator_confirm=args.get("operator_confirm") is True,  # R115: never a string
                        ack_within=None if args.get("ack_within") is None else int(args["ack_within"]),
                        task=_optional_str(args.get("task")))  # R35: the same arguments as the CLI
         from hive_planner import pager_nests
@@ -1704,6 +1705,15 @@ def _tool_pager_page(arguments: dict[str, Any]) -> dict[str, Any]:
     return _pager_call(arguments, run)
 
 
+def _within_client_timeout(seconds: float) -> float:
+    """Shorten a blocking wait so the answer arrives before a client that stated its limit gives up."""
+    try:
+        limit = float(os.environ.get("HIVE_MCP_CLIENT_TIMEOUT_S", ""))
+    except ValueError:
+        return seconds
+    return min(seconds, max(0.0, limit - min(3.0, limit * 0.25))) if limit > 0 else seconds
+
+
 def _tool_pager_wait(arguments: dict[str, Any]) -> dict[str, Any]:
     from hive_planner import pager
 
@@ -1711,6 +1721,7 @@ def _tool_pager_wait(arguments: dict[str, Any]) -> dict[str, Any]:
         given = (arguments or {}).get("timeout")
         # TL60, R74: with no timeout the MCP default is the config's wait_timeout_s, the same as the CLI
         timeout = float(given) if given is not None else float(pager.load_config(root)["timing"]["wait_timeout_s"])
+        timeout = _within_client_timeout(timeout)
         slot = str((arguments or {}).get("slot", ""))
         one = not (arguments or {}).get("all")  # R100: one page per take unless all=true, like the CLI
         pages = pager.wait(root, slot, timeout, one=one)
@@ -1805,26 +1816,31 @@ def _tool_pager_cluster(arguments: dict[str, Any]) -> dict[str, Any]:
         # one slot given as a plain string is that slot, not its letters
         slots = [given] if isinstance(given, str) else [str(s) for s in given]
         mode = str(args.get("mode", "all"))
+        ok = args.get("operator_confirm") is True  # R115: only a real true counts, never a string
         if action == "list":
             return {"clusters": pager_clusters.listing(root)}
         if action == "create":
             return pager_clusters.create(root, name, mode=mode, members=slots, silo=bool(args.get("silo")),
-                                         gateway=_optional_str(args.get("gateway")))
+                                         gateway=_optional_str(args.get("gateway")), operator_confirm=ok)
         if action == "set":
             return pager_clusters.configure(root, name, mode=_optional_str(args.get("mode")),
                                             silo=None if args.get("silo") is None else bool(args["silo"]),
                                             gateway=_optional_str(args.get("gateway")),
-                                            clear_gateway=bool(args.get("clear_gateway")))
+                                            clear_gateway=bool(args.get("clear_gateway")), operator_confirm=ok)
         if action == "delete":
-            return pager_clusters.delete(root, name)
+            return pager_clusters.delete(root, name, operator_confirm=ok)
+        if action == "open":
+            return pager_clusters.open_gate(root, name, str(args.get("target", "")), operator_confirm=ok)
+        if action == "close":
+            return pager_clusters.close_gate(root, name, str(args.get("target", "")))
         if action == "add":
-            return pager_clusters.add(root, name, slots)
+            return pager_clusters.add(root, name, slots, operator_confirm=ok)
         if action == "remove":
-            return pager_clusters.remove(root, name, slots)
+            return pager_clusters.remove(root, name, slots, operator_confirm=ok)
         if action == "join":
-            return pager_clusters.join(root, name, _session_arg(args), mode=mode)
+            return pager_clusters.join(root, name, _session_arg(args), mode=mode, operator_confirm=ok)
         if action == "leave":
-            return pager_clusters.leave(root, name, _session_arg(args))
+            return pager_clusters.leave(root, name, _session_arg(args), operator_confirm=ok)
         raise pager.PagerError(f"unknown cluster action {action!r}")
 
     return _pager_call(arguments, run)
@@ -1848,7 +1864,8 @@ def _tool_pager_nest(arguments: dict[str, Any]) -> dict[str, Any]:
             return pager_nests.configure(root, name=_optional_str(args.get("name")),
                                          gateway=_optional_str(args.get("gateway")),
                                          clear_gateway=bool(args.get("clear_gateway")),
-                                         enabled=args["enabled"] if isinstance(args.get("enabled"), bool) else None)
+                                         enabled=args["enabled"] if isinstance(args.get("enabled"), bool) else None,
+                                         operator_confirm=args.get("operator_confirm") is True)
         raise pager.PagerError(f"unknown nest action {action!r}")
 
     return _pager_call(arguments, run)
@@ -1879,23 +1896,29 @@ TOOLS.extend([
     {"name": "pager_roster", "description": "Every pager slot with its agent id, running chat, listener and unread.",
      "inputSchema": _schema({})},
     {"name": "pager_cluster", "description": "Pager clusters (groups paged by one name, may nest). action: list, "
-                                             "create, set, delete, add, remove, join, leave; mode all or any; "
-                                             "silo seals it; gateway receives pages from outside.",
+                                             "create, set, delete, add, remove, join, leave, open, close (a gate from "
+                                             "sealed cluster name to target); mode all or any; "
+                                             "silo seals it; gateway receives pages from outside. Opening or "
+                                             "entering a seal needs the user's permission: ask them first, and set "
+                                             "operator_confirm only after they say yes.",
      "inputSchema": _schema({"action": {"type": "string"}, "name": {"type": "string"},
                              "slots": {"type": "array", "items": {"type": "string"}}, "mode": {"type": "string"},
                              "silo": {"type": "boolean"}, "gateway": {"type": "string"},
-                             "clear_gateway": {"type": "boolean"}, "session": {"type": "string"}}, ["action"])},
+                             "clear_gateway": {"type": "boolean"}, "session": {"type": "string"},
+                             "operator_confirm": {"type": "boolean"}, "target": {"type": "string"}}, ["action"])},
     {"name": "pager_nest", "description": "This repo's Nest (all its clusters) and links to other repos' Nests. "
                                           "action: show, link (peer, folder, both), unlink, set (name, gateway, "
                                           "enabled: Nest communication on or off). "
                                           "Page another Nest with pager_page to '<nest>:<cluster>'.",
      "inputSchema": _schema({"action": {"type": "string"}, "peer": {"type": "string"}, "folder": {"type": "string"},
                              "both": {"type": "boolean"}, "name": {"type": "string"}, "gateway": {"type": "string"},
-                             "clear_gateway": {"type": "boolean"}, "enabled": {"type": "boolean"}}, ["action"])},
+                             "clear_gateway": {"type": "boolean"}, "enabled": {"type": "boolean"},
+                             "operator_confirm": {"type": "boolean"}}, ["action"])},
     {"name": "pager_prune", "description": "Pager cleanup plan (stale bindings, retired slots, orphan files); "
                                            "apply=true carries it out.",
      "inputSchema": _schema({"apply": {"type": "boolean"}, "idle_days": {"type": "integer"}})},
-    {"name": "pager_page", "description": "Send a page to an agent slot (hive-pager).",
+    {"name": "pager_page", "description": "Send a page (hive-pager). `to` is an agent slot (`name`), a cluster "
+                                          "(`team`), or another repo's Nest (`nest` or `nest:team`).",
      "inputSchema": _schema({"to": {"type": "string"}, "from": {"type": "string"}, "body": {"type": "string"},
                              "kind": {"type": "string"}, "reply_to": {"type": "string"}, "after": {"type": "string"},
                              "trust": {"type": "string"}, "operator_confirm": {"type": "boolean"},

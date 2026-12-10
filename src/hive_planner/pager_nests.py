@@ -95,6 +95,19 @@ def _write_peer(root: Path, peer: str, peer_root: Path | None) -> None:
         pager_onboard._write_config(root, change(pager_onboard._read_text(root), config))
 
 
+def _check_name_free(root: Path, name: str, folder: Path) -> None:
+    """A link name already used for another live repo is not taken over: that repo's pages would start
+    bouncing with nothing to say why. A link to a folder that is gone (the repo moved) may be replaced."""
+    old = pager.load_config(root)["nests"].get(name)
+    if old is None:
+        return
+    held = root / old["root"]
+    if (held / pager.CONFIG_NAME).is_file() and not _same_folder(held, folder):
+        raise pager.PagerError(f"{root.resolve().name} already has a Nest called {name!r} linked, at "
+                               f"{held.resolve().as_posix()}. Unlink it first (`nest unlink {name}`), or give one "
+                               "of the two repos another name (`nest set --name`).")
+
+
 def link(root: Path, peer: str, peer_root: str | Path, *, both: bool = False) -> dict:
     """Link this Nest to the Nest in another repo folder. With `both`, the other repo links back too."""
     pager._check_slot_name(peer)
@@ -111,6 +124,9 @@ def link(root: Path, peer: str, peer_root: str | Path, *, both: bool = False) ->
     if theirs != peer:
         raise pager.PagerError(f"the Nest in {peer_root} is called {theirs!r}, not {peer!r}")
     me = nest_name(root)
+    _check_name_free(Path(root), peer, peer_root)  # both sides are checked before either is written
+    if both:
+        _check_name_free(peer_root, me, Path(root).resolve())
     _write_peer(root, peer, peer_root)
     if both:
         _write_peer(peer_root, me, Path(root).resolve())
@@ -126,7 +142,7 @@ def unlink(root: Path, peer: str) -> dict:
 
 
 def configure(root: Path, *, name: str | None = None, gateway: str | None = None,
-              clear_gateway: bool = False, enabled: bool | None = None) -> dict:
+              clear_gateway: bool = False, enabled: bool | None = None, operator_confirm: bool = False) -> dict:
     """Set this Nest's name, gateway or communication switch (R109). Renaming breaks peers' links until they
     link the new name."""
     def change(text: str) -> str:
@@ -140,8 +156,24 @@ def configure(root: Path, *, name: str | None = None, gateway: str | None = None
             text = pager_onboard.set_key_text(text, "nest", "", "gateway", pager_onboard.toml_str(gateway))
         return text
 
+    opened = []
     with pager._slot_lock(root, pager_onboard._CONFIG_LOCK):
+        if gateway is not None and not clear_gateway:
+            # a misspelled gateway would only show up later, as a refusal in the other repo
+            config = pager.load_config(root)
+            slot = config["_names"].get(gateway)
+            if gateway not in config["clusters"] and (slot is None or slot in pager.RESERVED):
+                raise pager.PagerError(f"gateway {gateway!r} is not a cluster or agent in this repo")
+            # a single agent as the gateway can be paged from other repos, past any seal around it
+            already = config["_names"].get(config["nest"]["gateway"]) == slot
+            if gateway not in config["clusters"] and pager.silos_of(config, slot) and not already:
+                from hive_planner import pager_clusters
+
+                opened = [f"lets other repos page sealed agent {slot!r} directly"]
+                pager_clusters.ask_user(opened, operator_confirm)
         pager_onboard._write_config(root, change(pager_onboard._read_text(root)))
+    if opened:
+        pager._log(root, "seal_change_permitted", changes=opened)
     return show(root)
 
 
@@ -173,7 +205,7 @@ def _note_sent(root: Path, rows: list[dict]) -> None:
 def _sent_by(root: Path, page_id: str) -> dict | None:
     """The outbox row for a page this Nest delivered elsewhere, or None."""
     try:
-        lines = _outbox(root).read_text(encoding="utf-8").splitlines()
+        lines = _outbox(root).read_text(encoding="utf-8", errors="replace").splitlines()  # damage spoils one row
     except OSError:
         return None
     for line in reversed(lines):
@@ -231,7 +263,10 @@ def send(root: Path, address: str, sender: str, body: str, *, as_cluster: str | 
     remote_root = Path(link_row["root"])
     if not (remote_root / pager.CONFIG_NAME).is_file():
         raise pager.PagerError(f"linked Nest {peer!r} is not reachable at {remote_root}")
-    remote = pager.load_config(remote_root)
+    try:
+        remote = pager.load_config(remote_root)
+    except pager.PagerError as exc:  # say whose file it is: "cannot read hive-pager.toml" reads as this repo's
+        raise pager.PagerError(f"linked Nest {peer!r} at {remote_root} has a settings problem: {exc}") from exc
     if nest_name(remote_root, remote) != peer:
         raise pager.PagerError(f"the Nest at {remote_root} is no longer called {peer!r}")
     back = remote["nests"].get(me)
@@ -253,6 +288,9 @@ def send(root: Path, address: str, sender: str, body: str, *, as_cluster: str | 
         if parent.get("from_nest") != peer:
             raise pager.PagerError(f"page {reply_to!r} did not come from Nest {peer!r}")
         thread = parent.get("thread") or parent["id"]
+        # Each repo holds only the pages delivered to it, so a conversation across two is judged on both:
+        # without this it ran to twice the hop limit, and closing it here did not stop replies from here.
+        pager._thread_gate(root, thread, config["timing"], extra_hops=pager._hops(remote_root, thread))
     kind, name = _target(remote_root, remote, me, target, reply_to)
     common = dict(reply_to=reply_to, thread=thread, from_nest=me, **kwargs)
     if kind == "cluster":
@@ -264,8 +302,12 @@ def send(root: Path, address: str, sender: str, body: str, *, as_cluster: str | 
         records = [pager.page(remote_root, name, from_slot, body, from_cluster=as_cluster, **common)]
         skipped = []
     now = pager._iso(pager._now())
-    _note_sent(root, [{"id": r["id"], "from": from_slot, "to_nest": peer, "to": r["to"], "thread": r["thread"],
-                       "ts": now} for r in records])
+    try:
+        _note_sent(root, [{"id": r["id"], "from": from_slot, "to_nest": peer, "to": r["to"], "thread": r["thread"],
+                           "ts": now} for r in records])
+    except (OSError, pager.PagerError) as exc:
+        # the page is already in the other repo: reporting a failure here would have the sender send it twice
+        pager._log(root, "nest_outbox_failed", to_nest=peer, ids=[r["id"] for r in records], error=str(exc))
     pager._log(root, "nest_send", to_nest=peer, target=name, ids=[r["id"] for r in records], **{"from": from_slot})
     pager._log(remote_root, "nest_receive", from_nest=me, target=name, ids=[r["id"] for r in records])
     return {"nest": peer, "target": name, "kind": kind, "records": records, "skipped": skipped}
@@ -277,7 +319,7 @@ def prune_outbox(root: Path, cutoff: dt.datetime, dry_run: bool = False) -> int:
     if not path.is_file():
         return 0
     with pager._slot_lock(root, _NEST_LOCK):
-        lines = path.read_text(encoding="utf-8").splitlines()
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
         keep = []
         for line in lines:
             try:

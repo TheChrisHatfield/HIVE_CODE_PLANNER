@@ -6,6 +6,7 @@ validates them, checks wiring and connectivity, and retrieves snippets. It never
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
@@ -16,6 +17,8 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from hive_planner.local_http import open_url
 
 KINDS: tuple[str, ...] = ("web", "custom_http", "sqlite", "postgres", "docs")
 NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
@@ -131,7 +134,7 @@ def _http_get(url: str, headers: dict[str, str], timeout: float) -> tuple[bool, 
     """Return (answered, status, body). Any HTTP status means the endpoint answered; connection errors do not."""
     req = urllib.request.Request(url, headers=headers, method="GET")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with open_url(req, timeout) as resp:
             return True, int(resp.status), resp.read(DOC_MAX_BYTES)
     except urllib.error.HTTPError as exc:
         try:
@@ -139,7 +142,7 @@ def _http_get(url: str, headers: dict[str, str], timeout: float) -> tuple[bool, 
         except OSError:
             body = None
         return True, int(exc.code), body
-    except (urllib.error.URLError, OSError, ValueError):
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
         return False, None, None
 
 

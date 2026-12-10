@@ -56,6 +56,9 @@ RESIZE_SETTLE_MS = 120  # a window drag's last <Configure> is followed by this p
 # --- pure helpers -----------------------------------------------------------------------------------------
 
 
+SHORT_WINDOW = 480  # window height under which the header and chips give their room to the chat
+
+
 def local_time(ts: str | None) -> dt.datetime | None:
     try:
         return dt.datetime.fromisoformat(ts).astimezone() if ts else None
@@ -145,8 +148,11 @@ def draw_avatar(canvas: tk.Canvas, x: float, y: float, r: float, name: str, kind
                                   outline="", tags=tags)
         return
     fill = MINE if name == "You" or kind == "nest" else AVATAR
+    ink = ON_MINE
+    if on_green and fill == MINE:  # a green hex would vanish into the selected row: turned inside out
+        fill, ink = ON_MINE, MINE
     canvas.create_polygon(hexagon_points(x, y, r), fill=fill, outline="", tags=tags)
-    canvas.create_text(x, y, text=initials(name), fill=ON_MINE, font=("Segoe UI", max(7, int(r * 0.5)), "bold"),
+    canvas.create_text(x, y, text=initials(name), fill=ink, font=("Segoe UI", max(7, int(r * 0.5)), "bold"),
                        tags=tags)
 
 
@@ -191,7 +197,8 @@ def draw_chat(canvas: tk.Canvas, chat: dict, width: int, now: dt.datetime | None
     left = 14 + ((2 * avatar_r + 6) if group else 0)
     y = 14.0
     if not rows:
-        canvas.create_text(width / 2, 60, text="No messages yet. Say hello below.", font=FONT_NAME, fill=SUBTLE)
+        hello = "No messages yet." if chat.get("readonly") else "No messages yet. Say hello below."
+        canvas.create_text(width / 2, 60, text=hello, font=FONT_NAME, fill=SUBTLE)
         return 120
     if hidden:
         canvas.create_text(width / 2, y, text=f"Show earlier messages ({hidden})", font=FONT_NAME,
@@ -256,13 +263,18 @@ class MessagesWindow:
         self._sig: tuple | None = None
         self._new_target = tk.StringVar(value="")
         self._draft = tk.StringVar(value="")
+        self._drafts: dict[tuple[str, str], str] = {}  # unsent text, per (project, chat)
+        self._draft_for: tuple[str, str] | None = None  # the chat the compose box belongs to now
+        self._shown: tuple | None = None  # (which chat and member, how many messages) at the last draw
         self._error = tk.StringVar(value="")
         self._read_failed = False
         self._drawn_width = -1  # the chat canvas width the bubbles were last wrapped for
         self._resize_job: str | None = None
+        self._short = False  # a short window gives the chat room: one row of chips, no member line
         self._build()
+        self.win.bind("<Configure>", self._on_window_resize)
         self.reload(force=True)
-        self.win.after(REFRESH_MS, self._tick)
+        self.win._root().after(REFRESH_MS, self._tick)  # on the root: see pager_panel._later
 
     # -- layout -------------------------------------------------------------------------------------------
 
@@ -299,6 +311,12 @@ class MessagesWindow:
         self.chips.bind("<Configure>", lambda e: self._draw_chips() if self.chat else None)
         self._chips_line = tk.Frame(main, bg=LINE, height=1)
         self._chips_line.pack(fill="x")
+        # packed before the chat, so a short window shrinks the chat and never cuts off the compose box
+        self.compose = tk.Frame(main, bg=SURFACE)
+        self.compose.pack(side="bottom", fill="x", padx=12, pady=(4, 10))
+        # the notices above the box wrap to its width: cut off, "you are writing to the whole cluster" is lost
+        self.compose.bind("<Configure>", lambda e: [w.configure(wraplength=max(160, e.width - 24))
+                                                    for w in (self.readonly_label, self.error_label)])
         body = tk.Frame(main, bg=SURFACE)
         body.pack(fill="both", expand=True)
         self.chat_canvas = tk.Canvas(body, bg=SURFACE, highlightthickness=0, bd=0)
@@ -311,8 +329,6 @@ class MessagesWindow:
         self.chat_canvas.tag_bind("earlier", "<ButtonRelease-1>", self._on_earlier)
         self._wheel(self.chat_canvas)
 
-        self.compose = tk.Frame(main, bg=SURFACE)
-        self.compose.pack(fill="x", padx=12, pady=(4, 10))
         self.readonly_label = tk.Label(self.compose, text="", bg=SURFACE, fg=SUBTLE, font=FONT_NAME)
         self.pill = tk.Canvas(self.compose, height=38, bg=SURFACE, highlightthickness=0, bd=0)
         self.entry = tk.Entry(self.pill, textvariable=self._draft, relief="flat", bd=0, font=FONT_BUBBLE,
@@ -351,13 +367,19 @@ class MessagesWindow:
 
         root = self.root_of()
         if root is None:
-            self.convs, self.chat = [], None
+            # forget what was read, so the project coming back is read again even though no mailbox changed
+            self.convs, self.chat, self.current, self.member, self._sig = [], None, None, None, None
+            self.chat_limit = CHAT_PAGE
+            self._read_failed = True  # the message below goes away with the next good read
             self._error.set("No project linked. Open Projects and set an active folder.")
             self._draw_list()
+            self._draw_header()
+            self._draw_chips()
+            self._draw_chat()
             self._show_compose(None)
             return
         try:
-            sig = (str(root), pager_chat.signature(root))
+            sig = (str(root), pager_chat.signature(root), touch_mode())  # touch switched: redraw at its sizes
             if sig == self._sig and not force:
                 return
             if self._sig is not None and self._sig[0] != sig[0]:
@@ -379,18 +401,37 @@ class MessagesWindow:
         if self._read_failed:  # the read works again: its error no longer applies
             self._read_failed = False
             self._error.set("")
+        if self.chat:
+            # "new:<name>" becomes the chat's own key: if that agent leaves, its history still opens, read-only
+            self.current = self.chat["key"]
+            self._keep_draft((str(root), self.chat["key"]))
         self._draw_list()
         self._draw_header()
         self._draw_chat(keep_bottom=True)
         self._show_compose(self.chat)
+        self._draw_pill()
+
+    def _keep_draft(self, chat_id: tuple[str, str]) -> None:
+        """Each chat keeps its own unsent text: switching chats must never carry words to someone else."""
+        if chat_id == self._draft_for:
+            return
+        if self._draft_for is not None:
+            self._drafts[self._draft_for] = self._draft.get()
+            self._draft.set(self._drafts.pop(chat_id, ""))
+        self._draft_for = chat_id
 
     def _tick(self) -> None:
         if not self.win.winfo_exists():
             return
+        # the next tick is booked first: one reload that fails unexpectedly must not freeze the window for good
+        self.win._root().after(REFRESH_MS, self._tick)  # on the root: see pager_panel._later
         self.reload()
-        self.win.after(REFRESH_MS, self._tick)
 
     def select(self, key: str) -> None:
+        root = self.root_of()
+        if self._sig is not None and root is not None and str(root) != self._sig[0]:
+            # asked for just after a project switch: open it there, not the new project's first chat
+            self._sig, self.current = None, None
         if key != self.current:
             self.member = None
             self.chat_limit = CHAT_PAGE
@@ -415,9 +456,14 @@ class MessagesWindow:
                 c.create_polygon(rounded_rect(8, y, width - 8, y + 64, 10), smooth=True, fill=MINE, outline="")
             ink, sub = (ON_MINE, ON_MINE) if chosen else (INK, SUBTLE)
             draw_avatar(c, 34, y + 32, 20, conv["title"], conv["kind"], on_green=chosen)
-            c.create_text(64, y + 14, text=conv["title"], font=FONT_ROW_TITLE, fill=ink, anchor="nw")
-            c.create_text(width - 16, y + 15, text=list_time(local_time(conv["last_ts"]), now), font=FONT_NAME,
-                          fill=sub, anchor="ne")
+            when = c.create_text(width - 16, y + 15, text=list_time(local_time(conv["last_ts"]), now),
+                                 font=FONT_NAME, fill=sub, anchor="ne")
+            stop = c.bbox(when)[0] - 8 if c.itemcget(when, "text") else width - 16
+            title = conv["title"]
+            name = c.create_text(64, y + 14, text=title, font=FONT_ROW_TITLE, fill=ink, anchor="nw")
+            while c.bbox(name)[2] > stop and len(title) > 1:  # a long name is shortened short of the time
+                title = title[:-1]
+                c.itemconfigure(name, text=title.rstrip() + "…")
             preview = conv["preview"] or conv["subtitle"]
             limit = max(10, int((width - 110) / 6.2))
             preview = preview if len(preview) <= limit else preview[: limit - 1] + "…"
@@ -432,7 +478,8 @@ class MessagesWindow:
         if not self.convs:
             c.create_text(width / 2, 40, text="No conversations yet.\nStart one with New message.", font=FONT_NAME,
                           fill=SUBTLE, justify="center")
-        c.configure(scrollregion=(0, 0, width, y + 8))
+        # never shorter than the view: Tk lets a short scroll area be wheeled down, leaving a gap above the list
+        c.configure(scrollregion=(0, 0, width, max(y + 8, c.winfo_height())))
 
     def _on_list_click(self, event) -> None:
         if touch_dragging():
@@ -453,6 +500,10 @@ class MessagesWindow:
         if not target:
             return
         self.new_row.pack_forget()
+        if target.endswith(NEST_MARK):  # a Nest sharing a local name: only its Nest key reaches it
+            self.select("nest:" + target[: -len(NEST_MARK)])
+            self.entry.focus_set()
+            return
         existing = [c["key"] for c in self.convs if c["key"] in (f"cluster:{target}", f"dm:{target}|operator",
                                                                   f"dm:operator|{target}")]
         self.select(existing[0] if existing else f"new:{target}")
@@ -469,9 +520,12 @@ class MessagesWindow:
         draw_avatar(c, width / 2, 30, 20, self.chat["title"], self.chat["kind"])
         c.create_text(width / 2, 58, text=self.chat["title"], font=FONT_HEADER, fill=INK)
         # a big cluster's member list wraps: anchored from its top, with the header grown to hold every line
-        sub = c.create_text(width / 2, 67, text=self.chat["subtitle"], font=FONT_NAME, fill=SUBTLE,
-                            width=width - 40, anchor="n", justify="center")
-        height = max(86, int(c.bbox(sub)[3]) + 8)
+        if self._short and self.chat["kind"] == "cluster" and self.chat["members"]:
+            height = 74  # the chips below name the members already
+        else:
+            sub = c.create_text(width / 2, 67, text=self.chat["subtitle"], font=FONT_NAME, fill=SUBTLE,
+                                width=width - 40, anchor="n", justify="center")
+            height = max(86, int(c.bbox(sub)[3]) + 8)
         if int(c.cget("height")) != height:
             c.configure(height=height)
         self._draw_chips()
@@ -519,7 +573,7 @@ class MessagesWindow:
             x += chip_w + gap
         # at most CHIP_ROWS rows show; a big cluster's other chips scroll (wheel or drag), so the chat keeps room
         total = int(y + chip_h + 6)
-        shown = min(total, int(CHIP_ROWS * (chip_h + gap) + 6))
+        shown = min(total, int((1 if self._short else CHIP_ROWS) * (chip_h + gap) + 6))
         c.configure(height=shown, scrollregion=(0, 0, width, total))
         if total <= shown:
             c.yview_moveto(0)
@@ -539,6 +593,9 @@ class MessagesWindow:
         """Narrow the cluster chat to one member (None: everyone). Writing still goes to the whole cluster."""
         self.member = member
         self._draw_header()
+        box = self.chips.bbox("chip-private")
+        if box:  # "Message … privately" is the last chip: bring its row into view, the notice points to it
+            self.chips.yview_moveto((box[1] - 6) / float(self.chips.cget("scrollregion").split()[3]))
         self._draw_chat(keep_bottom=False, to_bottom=True)
         self._show_compose(self.chat)
 
@@ -581,6 +638,14 @@ class MessagesWindow:
         self.select(key)
         self.entry.focus_set()
 
+    def _on_window_resize(self, event) -> None:
+        if event.widget is not self.win:
+            return  # every child's resize reaches the window's binding too
+        short = event.height < SHORT_WINDOW
+        if short != self._short:
+            self._short = short
+            self._draw_header()
+
     def _on_chat_resize(self, event) -> None:
         """A long chat takes a while to lay out (hundreds of ms for hundreds of messages), and a window drag sends
         a <Configure> per step. Only a new width changes how bubbles wrap: a height change just resizes the
@@ -592,8 +657,8 @@ class MessagesWindow:
                 c.configure(scrollregion=(0, 0, region[2], max(float(region[3]), event.height)))
             return
         if self._resize_job is not None:
-            c.after_cancel(self._resize_job)
-        self._resize_job = c.after(RESIZE_SETTLE_MS, self._redraw_after_resize)
+            c._root().after_cancel(self._resize_job)
+        self._resize_job = c._root().after(RESIZE_SETTLE_MS, self._redraw_after_resize)
 
     def _redraw_after_resize(self) -> None:
         self._resize_job = None
@@ -611,6 +676,11 @@ class MessagesWindow:
         width = max(c.winfo_width(), 320)
         self._drawn_width = c.winfo_width()
         shown = pager_chat.only_member(self.chat, self.member) if self.member else self.chat
+        view, count = (self._draft_for, self.member), len(shown["messages"])
+        if keep_bottom and not at_bottom and self._shown and self._shown[0] == view:
+            # reading older messages while new ones arrive: draw that many more, so none drops off the top
+            self.chat_limit += max(0, count - self._shown[1])
+        self._shown = (view, count)
         height = draw_chat(c, shown, width, limit=self.chat_limit)
         c.configure(scrollregion=(0, 0, width, max(height, c.winfo_height())))
         if to_bottom or (keep_bottom and at_bottom):
@@ -640,10 +710,15 @@ class MessagesWindow:
 
         root = self.root_of()
         text = self._draft.get()
-        if root is None or not self.current or not text.strip():
+        if root is None or not self.chat or not text.strip():
+            return
+        if self._draft_for is not None and self._draft_for[0] != str(root):
+            # the active project changed since this chat was drawn: the same chat name may exist there
+            self.reload()
+            self._error.set("The active project changed, so nothing was sent. Check the chat and send again.")
             return
         try:
-            out = pager_chat.send(root, self.current, text)
+            out = pager_chat.send(root, self.chat["key"], text)  # the chat on screen, which the text was typed in
         except (pager.PagerError, OSError) as exc:
             self._error.set(str(exc))
             return
@@ -653,13 +728,17 @@ class MessagesWindow:
             self._error.set(f"Not delivered to: {', '.join(s['slot'] for s in out['skipped'])}")
 
 
+NEST_MARK = " (Nest)"  # a name cannot hold a space, so no agent or cluster can end this way
+
+
 def _nest_targets(config: dict) -> list[str]:
     """New message targets in linked Nests (R114): each Nest (its gateway), then each of its clusters."""
     from hive_planner import pager
 
     out = []
     for peer, row in sorted(config["nests"].items()):
-        out.append(peer)
+        # a bare name means the local agent or cluster when there is one (R114), so the Nest is marked
+        out.append(peer + NEST_MARK if peer in config["_names"] or peer in config["clusters"] else peer)
         try:
             remote = pager.load_config(Path(row["root"]))
         except (pager.PagerError, OSError):

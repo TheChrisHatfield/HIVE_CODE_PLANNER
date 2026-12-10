@@ -82,6 +82,10 @@ exportBtn.addEventListener("click", async () => {
         setStatus("Export already in progress…", "error");
         return;
       }
+      if (result?.reason && result.reason !== "empty") {
+        setStatus(`Export failed: ${result.reason}`, "error");
+        return;
+      }
       setStatus("Nothing exported.", "error");
       return;
     }

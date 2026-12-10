@@ -10,6 +10,7 @@ only starts, waits for, and stops that process. It never imports the model.
 
 from __future__ import annotations
 
+import http.client
 import atexit
 import os
 import shutil
@@ -22,6 +23,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from hive_planner.local_http import open_url
 from hive_planner.gpu_router.voice import (
     encoder_conflicts_with_speech,
     occupy_voice_gpus,
@@ -77,10 +79,10 @@ def moshi_http_up(url: str, timeout: float = 1.5) -> bool:
         return False
     origin = f"{parsed.scheme}://{parsed.netloc}/"
     try:
-        urllib.request.urlopen(origin, timeout=timeout).close()
+        open_url(origin, timeout).close()
     except urllib.error.HTTPError:
         return True
-    except (urllib.error.URLError, OSError, ValueError):
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
         return False
     return True
 
@@ -475,11 +477,11 @@ def rag_llm_reachable(environ: Any, timeout: float = RAG_LLM_PROBE_TIMEOUT_S) ->
     if not base:
         return False
     try:
-        urllib.request.urlopen(f"{base}/models", timeout=timeout).close()
+        open_url(f"{base}/models", timeout).close()
     except urllib.error.HTTPError as exc:
         # 401/4xx: listening (api-key). 503 Loading model: not ready for q8 warmup.
         return exc.code != 503
-    except (urllib.error.URLError, OSError, ValueError):
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
         return False
     return True
 
@@ -490,10 +492,10 @@ def _any_http_answer(base: str, timeout: float) -> bool:
     import urllib.request
 
     try:
-        urllib.request.urlopen(base, timeout=timeout).close()
+        open_url(base, timeout).close()
     except urllib.error.HTTPError:
         return True  # a status code means something is listening (HTTPError subclasses URLError)
-    except (urllib.error.URLError, OSError, ValueError):
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
         return False
     return True
 

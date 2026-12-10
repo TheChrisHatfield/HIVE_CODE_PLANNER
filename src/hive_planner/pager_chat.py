@@ -62,8 +62,8 @@ def _history_records(paths: list[Path]) -> list[dict]:
         if cached is None or cached[0] != mark:
             parsed = []
             try:
-                lines = path.read_text(encoding="utf-8").splitlines()
-            except (OSError, UnicodeDecodeError):
+                lines = path.read_text(encoding="utf-8", errors="replace").splitlines()  # damage spoils one row
+            except OSError:
                 lines = []
             for line in lines:
                 try:
@@ -123,6 +123,9 @@ def _store_marks(root: Path) -> tuple:
     return cfg, tuple(marks)
 
 
+_RECEIVABLE = pager.UNREAD_STATES | {"delivered"}  # not queued or blocked: the cursor passes those unseen
+
+
 def _copies(root: Path) -> list[dict]:
     """Each page in each mailbox once: sent time and seq from its first line, status from its newest."""
     copies = []
@@ -137,9 +140,12 @@ def _copies(root: Path) -> list[dict]:
         cursor = pager.read_cursor(root, slot)
         first: dict[str, dict] = {}
         last: dict[str, dict] = {}
+        seen: set[str] = set()  # pages the agent received: its cursor passed a record it could take
         for rec in records:
             first.setdefault(rec["id"], rec)
             last[rec["id"]] = rec
+            if rec.get("status") in _RECEIVABLE and cursor >= int(rec.get("seq") or 0):
+                seen.add(rec["id"])
         for page_id, head in first.items():
             newest = last[page_id]
             copies.append({"id": page_id, "mailbox": slot, "from": head.get("from"), "to": head.get("to"),
@@ -147,10 +153,12 @@ def _copies(root: Path) -> list[dict]:
                            "seq": head.get("seq", 0), "thread": head.get("thread") or page_id,
                            "reply_to": head.get("reply_to"), "cluster": head.get("cluster"),
                            "from_cluster": head.get("from_cluster"), "from_nest": head.get("from_nest"),
-                           "body": head.get("body") or "", "trust": head.get("trust"),
+                           # a ping carries no text, and an empty bubble reads as a fault
+                           "body": head.get("body") or ("(ping)" if head.get("kind") == "ping" else ""),
+                           "trust": head.get("trust"),
                            # retargeted away: the page lives on in its new mailbox (same id)
                            "moved": newest.get("kind") == "retarget",
-                           "read": newest.get("status") == "acked" or cursor >= int(head.get("seq") or 0)})
+                           "read": newest.get("status") == "acked" or page_id in seen})
     return copies
 
 
@@ -223,8 +231,8 @@ def _outbox_ids(root: Path) -> dict[str, str]:
 
     ids: dict[str, str] = {}
     try:
-        lines = pager_nests._outbox(root).read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeDecodeError):
+        lines = pager_nests._outbox(root).read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
         return ids
     for line in lines:
         try:
@@ -469,26 +477,57 @@ def _send_to_nest(root: Path, chat: dict, rows: list[dict], answer: dict | None,
     peer = chat["peer"]
     if answer is not None and _spent_there(root, peer, answer["thread"]):
         answer = None  # its thread is closed or at its hop limit over there: write as a new text instead
-    if answer is not None and answer["open"] and chat["target"] == peer:  # a chosen cluster is written to as asked
+    target = chat["target"]  # a chosen cluster is written to as asked
+    # Nothing takes a page to a Nest with no gateway: without this, one answer after theirs and the chat was
+    # stuck until they wrote again. It goes on with whoever answered, answered or not.
+    stuck = target == peer and not _has_gateway(root, peer)
+    if answer is not None and (answer["open"] or stuck) and target == peer:
         reply_to = next(r["id"] for r in answer["recipients"] if r["slot"] == ME)
         out = pager_nests.send(root, f"{peer}:{answer['from']}", ME, body, reply_to=reply_to, **human)
     else:
-        out = pager_nests.send(root, chat["target"], ME, body, **human)
+        if stuck:  # their thread is spent: the cluster this chat last wrote to, if it wrote to one
+            last = next((m["cluster"] for m in reversed(rows) if m["to_nest"] and m["cluster"]), None)
+            target = f"{peer}:{last}" if last else target
+        if target == peer and stuck and (teams := _peer_clusters(root, peer)):
+            raise pager.PagerError(f"{peer} has nobody set to take messages for the whole repo. Press New message "
+                                   f"and pick one of its teams: {', '.join(f'{peer}:{t}' for t in teams)}")
+        out = pager_nests.send(root, target, ME, body, **human)
     _settle(root, rows)
     return {"conv": chat["key"], "records": out["records"], "skipped": out["skipped"]}
 
 
-def _spent_there(root: Path, peer: str, thread: str) -> bool:
-    """Would the other Nest refuse one more page on this thread (closed, or at its hop limit)? Its store keeps
-    that thread's pages to it, and its own hop limit applies there. Refusing at the limit would also escalate to
-    that repo's operator, so the answer turns into a new text before it gets that far (as R111 does here)."""
+def _peer_clusters(root: Path, peer: str) -> list[str]:
     try:
         peer_root = Path(pager.load_config(root)["nests"][peer]["root"])
-        limit = pager.load_config(peer_root)["timing"]["hop_limit"]
-        everything = pager._all_records(peer_root)
+        return sorted(pager.load_config(peer_root)["clusters"])
+    except (KeyError, pager.PagerError, OSError):
+        return []
+
+
+def _has_gateway(root: Path, peer: str) -> bool:
+    try:
+        peer_root = Path(pager.load_config(root)["nests"][peer]["root"])
+        return bool(pager.load_config(peer_root)["nest"]["gateway"])
+    except (KeyError, pager.PagerError, OSError):
+        return True  # unreachable: the send itself reports why
+
+
+def _spent_there(root: Path, peer: str, thread: str) -> bool:
+    """Would one more page across be refused on this thread: closed in either repo, or at the hop limit, which
+    counts the pages in both (R118)? Refusing would also escalate to the operator, so the answer turns into a new
+    text before it gets that far (as R111 does here)."""
+    try:
+        config = pager.load_config(root)
+        peer_root = Path(config["nests"][peer]["root"])
+        peer_limit = pager.load_config(peer_root)["timing"]["hop_limit"]
+        here, there = pager._all_records(root), pager._all_records(peer_root)
     except (KeyError, pager.PagerError, OSError):
         return False  # unreachable: the send itself reports why
-    return pager._closed(peer_root, thread, everything) or pager._hops(peer_root, thread, everything) >= limit - 1
+    if pager._closed(root, thread, here) or pager._closed(peer_root, thread, there):
+        return True
+    theirs = pager._hops(peer_root, thread, there)
+    total = pager._hops(root, thread, here) + theirs
+    return total >= config["timing"]["hop_limit"] - 1 or theirs >= peer_limit - 1
 
 
 _SETTLE_FROM = frozenset({"pending", "delivered", "overdue"})

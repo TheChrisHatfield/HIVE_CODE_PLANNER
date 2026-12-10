@@ -170,7 +170,7 @@ def test_mcp_nest_tool_and_page(two):
 
 def test_nest_set_name_and_gateway(two):
     a, b = two
-    shown = nests.configure(a, gateway="dev")
+    shown = nests.configure(a, gateway="dev", operator_confirm=True)  # dev is sealed (R115)
     assert shown["gateway"] == "dev"
     assert nests.configure(a, clear_gateway=True)["gateway"] is None
     with pytest.raises(pager.PagerError, match="has no gateway"):
@@ -401,3 +401,124 @@ def test_a_torn_outbox_line_that_parses_as_a_number_is_skipped(two):
     assert nests._sent_by(a, sent["id"])["from"] == "main"
     future = dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=1)
     assert nests.prune_outbox(a, future) == 1  # the real row goes; the torn line is kept, never misread
+
+
+def test_damaged_bytes_in_the_outbox_spoil_only_their_own_row(two):
+    import datetime as dt
+
+    a, _ = two
+    sent = nests.send(a, "voice", "main", "hello")["records"][0]
+    with open(nests._outbox(a), "ab") as fh:
+        fh.write(b"\xff\xfe junk\n")
+    assert nests._sent_by(a, sent["id"])["from"] == "main"
+    future = dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=1)
+    assert nests.prune_outbox(a, future) == 1
+
+
+def test_a_nest_gateway_must_name_a_cluster_or_agent_here(two):
+    a, _ = two
+    before = (a / pager.CONFIG_NAME).read_bytes()
+    for bad in ("nobody", "operator", "Bad Name!"):
+        with pytest.raises(pager.PagerError, match="is not a cluster or agent in this repo"):
+            nests.configure(a, gateway=bad)
+    assert (a / pager.CONFIG_NAME).read_bytes() == before
+    assert nests.configure(a, gateway="core")["gateway"] == "core"
+    assert nests.configure(a, gateway="dev", operator_confirm=True)["gateway"] == "dev"
+
+
+def test_prune_never_takes_the_outbox_lock_for_an_orphan(tmp_path: Path):
+    """Deleting a lock file that is held lets a second writer in (outside Windows)."""
+    from hive_planner import pager_prune
+
+    (tmp_path / pager.CONFIG_NAME).write_text("[slots.dev]\n", encoding="utf-8")
+    with pager._slot_lock(tmp_path, nests._NEST_LOCK):
+        pass
+    assert pager_prune.plan(tmp_path)["orphans"] == []
+
+
+def test_a_link_name_in_use_is_not_taken_over_but_a_moved_repo_relinks(tmp_path: Path):
+    def repo(path: str) -> Path:
+        folder = tmp_path / path
+        folder.mkdir(parents=True)
+        (folder / pager.CONFIG_NAME).write_text("[slots.main]\n", encoding="utf-8")
+        return folder
+
+    hub, first, second = repo("hub"), repo("x/web"), repo("y/web")
+    nests.link(hub, "web", first, both=True)
+    with pytest.raises(pager.PagerError, match="already has a Nest called 'web'"):
+        nests.link(hub, "web", second, both=True)
+    assert Path(pager.load_config(hub)["nests"]["web"]["root"]) == first.resolve()
+    assert "hub" not in pager.load_config(second)["nests"]  # nothing was half written
+    with pytest.raises(pager.PagerError, match="already has a Nest called 'web'"):
+        nests.link(second, "hub", hub, both=True)  # the way back would take the name over too
+    assert "hub" not in pager.load_config(second)["nests"]
+    (first / pager.CONFIG_NAME).unlink()  # the first repo is gone
+    nests.link(hub, "web", second, both=True)
+    assert Path(pager.load_config(hub)["nests"]["web"]["root"]) == second.resolve()
+
+
+def test_a_delivered_page_is_not_reported_as_failed_when_the_outbox_cannot_be_written(tmp_path: Path):
+    for name in ("home", "away"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / pager.CONFIG_NAME).write_text(
+            '[slots.main]\n[nest]\nenabled = true\ngateway = "main"\n', encoding="utf-8")
+    home, away = tmp_path / "home", tmp_path / "away"
+    nests.link(home, "away", away, both=True)
+    nests._outbox(home).mkdir(parents=True)  # a folder where the file should be: every write fails
+    assert len(nests.send(home, "away", "main", "hello")["records"]) == 1
+    assert "nest_outbox_failed" in pager.store_paths(home)["pager_log"].read_text(encoding="utf-8")
+
+
+def _two_repos(tmp_path: Path, hop_limit: int = 20) -> tuple[Path, Path]:
+    for name, slot in (("alpha", "a1"), ("beta", "b1")):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / pager.CONFIG_NAME).write_text(
+            f'[timing]\nhop_limit = {hop_limit}\n[nest]\nenabled = true\ngateway = "{slot}"\n[slots.{slot}]\n',
+            encoding="utf-8")
+    alpha, beta = tmp_path / "alpha", tmp_path / "beta"
+    nests.link(alpha, "beta", beta, both=True)
+    return alpha, beta
+
+
+def test_the_hop_limit_counts_a_conversation_across_both_repos(tmp_path: Path):
+    alpha, beta = _two_repos(tmp_path, hop_limit=4)
+    last = nests.send(alpha, "beta", "a1", "1")["records"][0]
+    for turn, (root, to, sender) in enumerate([(beta, "alpha:a1", "b1"), (alpha, "beta:b1", "a1")] * 3, start=2):
+        if turn > 4:
+            with pytest.raises(pager.PagerError, match="hop limit"):
+                nests.send(root, to, sender, str(turn), reply_to=last["id"])
+            break
+        last = nests.send(root, to, sender, str(turn), reply_to=last["id"])["records"][0]
+    assert turn == 5  # four were taken, the fifth refused
+
+
+def test_a_thread_closed_here_takes_no_more_replies_from_here(tmp_path: Path):
+    alpha, beta = _two_repos(tmp_path)
+    asked = nests.send(beta, "alpha", "b1", "hello")["records"][0]
+    assert pager.main(["--root", str(alpha), "close", asked["thread"]]) == 0
+    with pytest.raises(pager.PagerError, match="is closed"):
+        nests.send(alpha, "beta:b1", "a1", "still talking", reply_to=asked["id"])
+
+
+def test_the_person_can_keep_chatting_with_a_nest_that_has_no_gateway(tmp_path: Path):
+    from hive_planner import pager_chat
+
+    for name, slot in (("alpha", "a1"), ("beta", "b1")):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / pager.CONFIG_NAME).write_text(
+            f'[timing]\nhop_limit = 6\n[nest]\nenabled = true\n[slots.{slot}]\n[clusters.team]\nmembers = ["{slot}"]\n',
+            encoding="utf-8")
+    alpha, beta = tmp_path / "alpha", tmp_path / "beta"
+    nests.link(alpha, "beta", beta, both=True)
+    first = pager_chat.send(alpha, "nest:beta:team", "hello")["records"][0]
+    nests.send(beta, "alpha:operator", "b1", "hi", reply_to=first["id"])
+    for n in range(12):  # past one follow-up, and past the hop limit
+        assert [r["to"] for r in pager_chat.send(alpha, "nest:beta", f"more {n}")["records"]] == ["b1"]
+
+
+def test_a_ping_is_not_an_empty_bubble_in_messages(tmp_path: Path):
+    from hive_planner import pager_chat
+
+    (tmp_path / pager.CONFIG_NAME).write_text("[slots.a1]\n", encoding="utf-8")
+    pager.page(tmp_path, "operator", "a1", "", kind="ping")
+    assert [m["body"] for m in pager_chat.conversation(tmp_path, pager_chat.dm_key("a1"))["messages"]] == ["(ping)"]

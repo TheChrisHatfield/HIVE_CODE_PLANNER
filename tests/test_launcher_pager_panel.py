@@ -421,6 +421,25 @@ def test_tapping_a_linked_nest_opens_its_chat(panel, repo: Path, tmp_path: Path,
     assert opened == ["nest:voice"] and panel.peer_pick.get() == "voice"
 
 
+def test_no_button_acts_on_a_project_the_cards_are_not_showing(panel, repo: Path, tmp_path: Path):
+    """Delete pressed just after a project switch once removed the same-named cluster in the new project."""
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / pager.CONFIG_NAME).write_text("[slots.dev]\n", encoding="utf-8")
+    clusters.create(other, "core", members=["dev"])
+    before = (other / pager.CONFIG_NAME).read_bytes()
+    panel.into.set("core")
+    panel.pick.set("dev")
+    panel.root_of = lambda: other
+    for press in (panel.on_delete, panel.on_remove, panel.on_gateway, panel.on_add):
+        panel.snap = {**panel.snap, "root": str(repo)}  # each press arrives before the new snapshot
+        press()
+    assert (other / pager.CONFIG_NAME).read_bytes() == before
+    panel.snap = {**panel.snap, "root": str(repo)}
+    panel._apply(pp.snapshot(other), force=True)
+    assert panel.into.get() == "" and panel.pick.get() == ""  # nothing carries over
+
+
 def test_save_waits_while_a_switched_project_is_still_loading(panel, repo: Path):
     """The fields still hold the last project's values until its snapshot lands: Save must not write them here."""
     before = (repo / pager.CONFIG_NAME).read_bytes()
@@ -429,3 +448,96 @@ def test_save_waits_while_a_switched_project_is_still_loading(panel, repo: Path)
     panel.on_save_settings()
     assert panel.warnings and "still loading" in str(panel.warnings[-1])
     assert (repo / pager.CONFIG_NAME).read_bytes() == before
+
+
+def _overlaps(boxes: list[tuple]) -> list[tuple]:
+    return [(a, b) for i, a in enumerate(boxes) for b in boxes[i + 1:]
+            if a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]]
+
+
+def test_long_names_never_overlap_in_the_drawings(tk_root):
+    """Seen on screen: agent names ran together, and long cluster names were cut off and crossed each other."""
+    canvas = tk.Canvas(tk_root, width=700, height=600)
+    scaling = float(tk_root.tk.call("tk", "scaling"))
+    tk_root.tk.call("tk", "scaling", scaling * 1.5)  # a screen at 150%
+    try:
+        agents = [{"slot": s, "active": True, "unread": 0}
+                  for s in ("documentation", "orchestrator", "reviewers", "mmmmmmmm", "wwwwwww")]
+        pp.draw_agents(canvas, agents, 700)
+        names = [canvas.bbox(i) for i in canvas.find_all() if canvas.type(i) == "text"]
+        assert len(names) == 5 and _overlaps(names) == []
+        canvas.delete("all")
+        drawn = [{"name": n, "members": [], "silo": silo, "mode": "all", "active": 0, "size": 0}
+                 for n, silo in (("a-cluster-with-a-very-long-name", False),
+                                 ("another-quite-long-cluster-name", True), ("qa", False))]
+        spots, _ = pp.layout_clusters(drawn, 700, label_width=lambda text: pp.text_width(canvas, text, pp.FONT_BOLD))
+        for cluster, (x, y) in zip(drawn, spots):
+            pp.draw_cluster(canvas, x, y, cluster)
+        labels = [canvas.bbox(i) for i in canvas.find_all()
+                  if canvas.type(i) == "text" and "· all" in canvas.itemcget(i, "text")]
+        assert len(labels) == 3 and _overlaps(labels) == [] and min(box[0] for box in labels) >= 0
+    finally:
+        tk_root.tk.call("tk", "scaling", scaling)
+        canvas.destroy()
+
+
+def test_a_timer_outlives_the_widget_that_asked_for_it(tk_root):
+    """A widget's own timer loses its callback with the widget, and the name can pass to another handler."""
+    frame, ran = tk.Frame(tk_root), []
+    pp._later(frame, 10, lambda: ran.append(True))
+    frame.destroy()
+    deadline = time.time() + 2
+    while not ran and time.time() < deadline:
+        tk_root.update()
+        time.sleep(0.01)
+    assert ran == [True]
+
+
+def test_a_choice_does_not_carry_over_through_having_no_project(tk_root, repo: Path, tmp_path_factory):
+    other = tmp_path_factory.mktemp("later")
+    (other / pager.CONFIG_NAME).write_text("[slots.dev]\n", encoding="utf-8")
+    panel = pp.PagerPanel(lambda: repo)
+    panel._apply(pp.snapshot(repo), force=True)
+    panel.into.set("core")
+    panel._apply({"error": "No project linked."}, True)
+    panel._apply(pp.snapshot(other), force=True)
+    assert panel.into.get() == ""
+
+
+def test_delete_does_nothing_when_the_project_switches_during_the_question(tk_root, repo: Path, tmp_path_factory,
+                                                                           monkeypatch):
+    other = tmp_path_factory.mktemp("during")
+    (other / pager.CONFIG_NAME).write_text("[slots.dev]\n", encoding="utf-8")
+    clusters.create(other, "core", members=["dev"])
+    active = [repo]
+    panel = pp.PagerPanel(lambda: active[0])
+    panel._apply(pp.snapshot(repo), force=True)
+    panel.into.set("core")
+
+    def switch_then_yes(*args, **kwargs):
+        active[0] = other
+        panel._apply(pp.snapshot(other), force=True)
+        return True
+
+    monkeypatch.setattr(pp.messagebox, "askyesno", switch_then_yes)
+    monkeypatch.setattr(pp.messagebox, "showwarning", lambda *a, **k: None)
+    panel.on_delete()
+    assert "core" in pager.load_config(other)["clusters"]
+
+
+def test_a_forced_refresh_keeps_unsaved_settings(tk_root, repo: Path):
+    """Seen live: typing a Nest name, then pressing Link, put the old values back."""
+    panel = pp.PagerPanel(lambda: repo)
+    panel._apply(pp.snapshot(repo), force=True)
+    panel.self_join.set("off")
+    panel.nest_name.set("half-typed")
+    panel._apply(pp.snapshot(repo), force=True)
+    assert (panel.self_join.get(), panel.nest_name.get()) == ("off", "half-typed")
+
+
+def test_create_with_no_name_asks_for_one(panel, repo: Path):
+    before = pager.load_config(repo)["clusters"].keys()
+    panel.new_name.set("   ")
+    panel.on_create()
+    assert "Type a name" in str(panel.warnings[-1])
+    assert pager.load_config(repo)["clusters"].keys() == before

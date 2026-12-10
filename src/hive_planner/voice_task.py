@@ -80,7 +80,7 @@ from hive_planner.voice_bot import (
     speech_adapter,
 )
 from hive_planner.voice_moshi import MOSHI_SPOKEN, moshi_listen_gate
-from hive_planner.voice_mcp_client import McpCallError, call_mcp_tool as _mcp_call_tool, preflight_mcp_call
+from hive_planner.voice_mcp_client import McpCallError, call_mcp_tool as _mcp_call_tool, preflight_mcp_call, reports_failure
 from hive_planner.voice_mcp_gate import MCP_REFUSALS
 from hive_planner.voice_retrieval import (  # R40: caps and line builder shared with the Moshi turn
     collect_lines,
@@ -2353,7 +2353,8 @@ class VoiceTaskRunner:
             if exc.code in MCP_REFUSALS:
                 raise DelegationError(exc.code, str(exc)) from exc
             return {"status": "failed", "server": server, "tool": tool, "reason": exc.code, "message": str(exc)}
-        return {"status": "ok" if not out["is_error"] else "tool_error", **out}
+        failed = out["is_error"] or reports_failure(out["content"])
+        return {"status": "tool_error" if failed else "ok", **out}
 
     # -- playback, call end (T010) -----------------------------------------
 

@@ -38,7 +38,7 @@ from . import pager, pager_claims, pager_nests, pager_onboard
 LOG_MAX_BYTES = 5 * 1024 * 1024
 _STORE_FILE = re.compile(r"^(listen|wake|watch)-([a-z][a-z0-9_-]{0,31})\.(beat|json|log)$")
 _PRUNE_LOCK = "_prune"
-_KEEP_STEMS = {"daemon", "_config", pager.WAKE_LOCK, _PRUNE_LOCK}
+_KEEP_STEMS = {"daemon", pager_onboard._CONFIG_LOCK, pager.WAKE_LOCK, pager_nests._NEST_LOCK, _PRUNE_LOCK}
 SCOPES = ("safe", "full")
 
 
@@ -181,6 +181,8 @@ def plan(root: Path, *, idle_days: int | None = None, now: float | None = None, 
     config = pager.load_config(root)
     settings = config["prune"]
     days = idle_days if idle_days is not None else settings["idle_days"]
+    if days < 1:  # as the config and the CLI: at 0 or below, every chat that is not running counts as idle
+        raise pager.PagerError("idle_days must be a positive integer")
     now = time.time() if now is None else now
     cutoff = now - days * 86400
     unbind, retire, duplicates = [], [], []

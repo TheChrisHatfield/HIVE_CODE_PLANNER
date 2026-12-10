@@ -33,6 +33,7 @@ RING_RATIO = 0.27 / 0.145
 HEX_R = 24  # one member hex on the Controls canvas
 TOUCH_HEX_R = 28  # touch mode (launcher-shell-style R12): a hex at least 48 px across, a finger's width
 AGENT_R, TOUCH_AGENT_R = 18, 25
+LABEL_NAME = 28  # a longer cluster name is shortened in its drawing; the pickers show it whole
 NEST_HEX_R = 30
 NEST_RING = 128
 REFRESH_MS = 5000
@@ -108,6 +109,13 @@ def agent_r() -> float:
     return TOUCH_AGENT_R if touch_mode() else AGENT_R
 
 
+def _later(widget: tk.Misc, ms: int, action: Callable[[], None]) -> None:
+    """A timer kept on the application root. A widget's own timer stays queued after the widget is destroyed,
+    but its callback is deleted and the name (made from a memory address) can be reused: the old timer then
+    runs whatever new handler got that name. Each action checks that its widget still exists."""
+    widget._root().after(ms, action)
+
+
 def snapshot(root: Path) -> dict:
     """Everything the panel draws, read once: agents, clusters, this Nest and its peers, and the settings.
     A config that cannot be read comes back as {"error": ...} so the panel can say so instead of failing."""
@@ -178,6 +186,20 @@ def draw_member(canvas: tk.Canvas, x: float, y: float, r: float, member: dict | 
                            fill=COLORS["warning"], outline=COLORS["card"], tags=tags)
 
 
+def text_width(canvas: tk.Canvas, text: str, font) -> int:
+    """How wide `text` draws on this screen: display scaling changes it, so it is measured, not guessed."""
+    probe = canvas.create_text(0, 0, text=text, font=font)
+    box = canvas.bbox(probe)
+    canvas.delete(probe)
+    return box[2] - box[0]
+
+
+def cluster_label(cluster: dict) -> str:
+    """The line under a cluster drawing: its name, whether it is sealed, and its mode."""
+    silo = "  · silo" if cluster.get("silo") else ""
+    return _short(cluster.get("name", ""), LABEL_NAME) + silo + f"  · {cluster.get('mode', 'all')}"
+
+
 def draw_cluster(canvas: tk.Canvas, cx: float, cy: float, cluster: dict, r: float = HEX_R) -> None:
     """A cluster as the logo: member hexes around a centre that holds active/size, the name beneath."""
     members = cluster["members"]
@@ -190,19 +212,21 @@ def draw_cluster(canvas: tk.Canvas, cx: float, cy: float, cluster: dict, r: floa
     canvas.create_text(cx, cy, text=f"{cluster['active']}/{cluster['size']}", font=FONT_BOLD,
                        fill=COLORS["primary"] if cluster["active"] else COLORS["muted"],
                        tags=("pick", f"cluster:{cluster['name']}"))
-    label = cluster["name"] + ("  · silo" if cluster["silo"] else "") + f"  · {cluster['mode']}"
+    label = cluster_label(cluster)
     canvas.create_text(cx, cy + cluster_box(cluster, r)[2] + 12, text=label, font=FONT_BOLD, fill=COLORS["fg"],
                        tags=("pick", f"cluster:{cluster['name']}"))
 
 
-def layout_clusters(clusters: list[dict], width: int, r: float = HEX_R) -> tuple[list[tuple[float, float]], int]:
-    """Flow the cluster drawings left to right, wrapping at `width`. Returns their centres and the height."""
+def layout_clusters(clusters: list[dict], width: int, r: float = HEX_R,
+                    label_width: Callable[[str], float] = lambda text: 0) -> tuple[list[tuple[float, float]], int]:
+    """Flow the cluster drawings left to right, wrapping at `width`, each as wide as its ring or its name
+    (`label_width` measures one). Returns their centres and the height."""
     spots: list[tuple[float, float]] = []
     x = y = 12.0
     row_h = 0.0
     for cluster in clusters:
         half, top, bottom = cluster_box(cluster, r)
-        half = max(half, 48)  # room for the name beneath a small ring
+        half = max(half, 48, label_width(cluster_label(cluster)) / 2 + 2)  # room for the name beneath
         box_w, box_h = 2 * half, bottom - top + 28
         if x > 12 and x + box_w > width:
             x, y, row_h = 12.0, y + row_h + 8, 0.0
@@ -214,10 +238,12 @@ def layout_clusters(clusters: list[dict], width: int, r: float = HEX_R) -> tuple
 
 def draw_agents(canvas: tk.Canvas, agents: list[dict], width: int, r: float = AGENT_R) -> int:
     """Every agent on the pager as a row of hexes (wrapping), so one can be picked and added to a cluster."""
-    step = math.sqrt(3) * r + 6
+    # a name is often wider than a small hex: hexes stand as far apart as the widest name needs
+    widest = max((text_width(canvas, _short(a["slot"]), FONT_SMALL_BOLD) for a in agents), default=0)
+    step = max(math.sqrt(3) * r + 6, widest + 6)
     per_row = max(1, int((width - 24) // step))
     for i, agent in enumerate(agents):
-        x = 12 + r + (i % per_row) * step
+        x = 12 + step / 2 + (i % per_row) * step
         y = 12 + r + (i // per_row) * (2 * r + 18)
         draw_member(canvas, x, y, r, {"name": agent["slot"], "kind": "slot", "active": agent["active"],
                                       "gateway": False, "unread": agent["unread"]}, "")
@@ -239,9 +265,6 @@ def draw_nests(canvas: tk.Canvas, snap: dict, width: int) -> int:
         ok = peer["handshake"] and snap["nest"]["enabled"]
         canvas.create_line(cx, cy, x, y, fill=COLORS["primary"] if ok else COLORS["muted"],
                            width=3 if ok else 1, dash=() if ok else (4, 4))
-        if not ok:
-            gap = peer["gap"] or "switched off here"
-            canvas.create_text((cx + x) / 2, (cy + y) / 2 - 8, text=gap, font=FONT_SMALL, fill=COLORS["muted"])
     me_on = snap["nest"]["enabled"]
     canvas.create_polygon(hexagon_points(cx, cy, NEST_HEX_R), fill=COLORS["primary"] if me_on
                           else COLORS["secondary"], outline=COLORS["fg"], width=2)
@@ -254,12 +277,15 @@ def draw_nests(canvas: tk.Canvas, snap: dict, width: int) -> int:
                               else COLORS["secondary"], outline=COLORS["primary"] if lit else COLORS["border"],
                               width=2, tags=tags)
         canvas.create_text(x, y + NEST_HEX_R + 8, text=peer["nest"], font=FONT_BOLD, fill=COLORS["fg"], tags=tags)
+        if not (lit and snap["nest"]["enabled"]):  # why, under its own name: on the lines they ran together
+            canvas.create_text(x, y + NEST_HEX_R + 24, text=peer["gap"] or "switched off here", font=FONT_SMALL,
+                               fill=COLORS["muted"], tags=tags)
     if not peers:
         canvas.create_text(cx, cy + NEST_HEX_R + 30, text="No linked Nests. Link another repo in Settings.",
                            font=FONT, fill=COLORS["muted"])
         return int(cy + NEST_HEX_R + 48)
     lowest = max(max(y for _, y in spots), cy)
-    return int(lowest + NEST_HEX_R + 28)
+    return int(lowest + NEST_HEX_R + 40)
 
 
 # --- the panel --------------------------------------------------------------------------------------------
@@ -274,6 +300,7 @@ class PagerPanel:
         self.open_messages = open_messages  # R111: the Messages window, at a cluster's chat when one is picked
         self.snap: dict = {}
         self._sig = ""
+        self._project: str | None = None  # the last project shown, remembered while none is linked
         self._width = 0
         self._busy = False
         self._again = ""  # "", "yes" or "force": another read was asked for while one was in flight
@@ -314,8 +341,11 @@ class PagerPanel:
             primary_button(top_row, "Messages…", self.on_messages,
                            tooltip="Read and write the pager's traffic as text messages. Opens the picked "
                                    "cluster's group chat when one is picked.")
-        tk.Label(top_row, textvariable=self.summary, bg=COLORS["card"], fg=COLORS["muted"], font=FONT,
-                 anchor="w", justify="left", wraplength=640).pack(side="left", fill="x", expand=True)
+        summary = tk.Label(top_row, textvariable=self.summary, bg=COLORS["card"], fg=COLORS["muted"], font=FONT,
+                           anchor="w", justify="left", wraplength=640)
+        summary.pack(side="left", fill="x", expand=True)
+        # wraps to the room it really has: a fixed wrap was cut off at the launcher's narrowest
+        summary.bind("<Configure>", lambda e: summary.configure(wraplength=max(120, e.width - 8)))
 
         new_row = tk.Frame(panel, bg=COLORS["card"])
         new_row.pack(fill="x", padx=12, pady=2)
@@ -343,11 +373,15 @@ class PagerPanel:
         into = ttk.Combobox(member_row, textvariable=self.into, state="readonly", width=14)
         into.pack(side="left", padx=6)
         self._combos = [pick, into]
-        secondary_button(member_row, "Add", self.on_add, tooltip="Add the agent or cluster to the cluster.")
-        secondary_button(member_row, "Remove", self.on_remove, tooltip="Take it out of the cluster.")
-        secondary_button(member_row, "Gateway", self.on_gateway,
+        # their own row: beside the pickers the last button was cut off at the launcher's narrowest
+        action_row = tk.Frame(panel, bg=COLORS["card"])
+        action_row.pack(fill="x", padx=12)
+        tk.Label(action_row, text="", width=12, bg=COLORS["card"], font=FONT).pack(side="left")
+        secondary_button(action_row, "Add", self.on_add, tooltip="Add the agent or cluster to the cluster.")
+        secondary_button(action_row, "Remove", self.on_remove, tooltip="Take it out of the cluster.")
+        secondary_button(action_row, "Gateway", self.on_gateway,
                          tooltip="Make this agent the cluster's gateway: it takes every page from outside.")
-        secondary_button(member_row, "Delete cluster", self.on_delete,
+        secondary_button(action_row, "Delete cluster", self.on_delete,
                          tooltip="Remove the cluster. Its agents and their mail stay.")
 
         tk.Label(panel, text="Agents  (green = active: chat running or listening)", bg=COLORS["card"],
@@ -362,7 +396,7 @@ class PagerPanel:
         self.nest_canvas.tag_bind("nestpick", "<ButtonRelease-1>",
                                   lambda e: None if touch_dragging() else self._on_nest_pick())
         self.refresh(force=True)
-        panel.after(REFRESH_MS, lambda: self._tick(panel))
+        _later(panel, REFRESH_MS, lambda: self._tick(panel))
         return panel
 
     def _canvas(self, parent: tk.Misc, height: int) -> tk.Canvas:
@@ -408,12 +442,13 @@ class PagerPanel:
         current = self.controls_card if kind == "controls" else self.settings_card
         if card_ is not current or not card_.winfo_exists():
             return
+        # booked first: one refresh that fails unexpectedly must not stop the card updating for good
+        _later(card_, REFRESH_MS, lambda: self._tick(card_, kind))
         if card_.winfo_ismapped():
             controls_showing = (self.controls_card is not None and self.controls_card.winfo_exists()
                                 and self.controls_card.winfo_ismapped())
             if kind == "controls" or not controls_showing:
                 self.refresh()
-        card_.after(REFRESH_MS, lambda: self._tick(card_, kind))
 
     # -- reading ----------------------------------------------------------------------------------------
 
@@ -448,7 +483,7 @@ class PagerPanel:
                      if w is not None and w.winfo_exists()), None)
         if self._result is None:
             if host is not None and host.winfo_exists():
-                host.after(POLL_MS, lambda: self._poll(force))
+                _later(host, POLL_MS, lambda: self._poll(force))
             else:
                 self._busy = False
             return
@@ -463,8 +498,14 @@ class PagerPanel:
         sig = signature(snap)
         if sig == self._sig and not force:
             return
-        settings_changed = (snap.get("settings"), snap.get("nest")) != (self.snap.get("settings"),
-                                                                        self.snap.get("nest"))
+        # the saved settings, or whose they are: only then do the fields reload, so a forced refresh (any
+        # button, "Link both ways" included) does not wipe what was typed and not yet saved
+        settings_changed = any(snap.get(k) != self.snap.get(k) for k in ("root", "settings", "nest"))
+        if snap.get("root"):
+            if self._project and snap["root"] != self._project:
+                for var in (self.pick, self.into, self.peer_pick, self.peer_name, self.peer_folder, self.new_name):
+                    var.set("")  # another project: nothing chosen in the last one carries over
+            self._project = snap["root"]
         self._sig, self.snap = sig, snap
         if "error" in snap:
             self.summary.set(snap["error"])
@@ -476,11 +517,10 @@ class PagerPanel:
                              f"Nest {snap['nest']['name']}: communication {'on' if snap['nest']['enabled'] else 'off'}"
                              f", {shakes}/{len(snap['peers'])} handshakes")
             names = [a["slot"] for a in snap["agents"]] + [c["name"] for c in snap["clusters"]]
-            if self._combos:
+            if self._combos and self._combos[0].winfo_exists():  # gone while the tabs are being rebuilt
                 self._combos[0].configure(values=names)
                 self._combos[1].configure(values=[c["name"] for c in snap["clusters"]])
-            if force or settings_changed:
-                self._load_settings(snap)
+            self._load_settings(snap, fields=settings_changed)
         self.draw()
 
     # -- drawing ----------------------------------------------------------------------------------------
@@ -497,10 +537,11 @@ class PagerPanel:
             self.agents_canvas.configure(height=draw_agents(self.agents_canvas, snap["agents"], width, agent_r()))
         else:
             self.agents_canvas.create_text(12, 20, anchor="w", font=FONT, fill=COLORS["muted"],
-                                           text="No agents yet. A chat joins with: hive-pager join")
+                                           text="No agents yet. In a chat, ask it to join the pager.")
             self.agents_canvas.configure(height=40)
         if snap["clusters"]:
-            spots, height = layout_clusters(snap["clusters"], width, hex_r())
+            spots, height = layout_clusters(snap["clusters"], width, hex_r(),
+                                            lambda text: text_width(self.canvas, text, FONT_BOLD))
             for cluster, (x, y) in zip(snap["clusters"], spots):
                 draw_cluster(self.canvas, x, y, cluster, hex_r())
             self.canvas.configure(height=height)
@@ -520,6 +561,8 @@ class PagerPanel:
         if root is None:
             messagebox.showwarning("Pager", "Link a project first (Projects tab).")
             return False
+        if self._stale(root):
+            return False
         try:
             action(root)
         except (pager.PagerError, OSError) as exc:
@@ -528,12 +571,26 @@ class PagerPanel:
         self.refresh(force=True)
         return True
 
+    def _stale(self, root: Path) -> bool:
+        """True (and says so) while the cards still show another project: what is selected and typed there must
+        not act on this one, where the same cluster or agent names may exist."""
+        if self.snap.get("root") == str(root):
+            return False
+        messagebox.showwarning("Pager", "The active project changed and is still loading. Nothing was done; "
+                                        "try again in a moment.")
+        self.refresh(force=True)
+        return True
+
     def on_create(self) -> None:
         from hive_planner import pager_clusters
 
         name = self.new_name.get().strip()
+        if not name:
+            messagebox.showwarning("Pager", "Type a name for the new cluster first.")
+            return
         if self._run(lambda root: pager_clusters.create(root, name, mode=self.new_mode.get(),
-                                                        silo=bool(self.new_silo.get()))):
+                                                        silo=bool(self.new_silo.get()),
+                                                        operator_confirm=True)):  # the user pressed it (R115)
             self.into.set(name)
             self.new_name.set("")
 
@@ -549,14 +606,14 @@ class PagerPanel:
 
         pair = self._member_and_cluster()
         if pair:
-            self._run(lambda root: pager_clusters.add(root, pair[1], [pair[0]]))
+            self._run(lambda root: pager_clusters.add(root, pair[1], [pair[0]], operator_confirm=True))
 
     def on_remove(self) -> None:
         from hive_planner import pager_clusters
 
         pair = self._member_and_cluster()
         if pair:
-            self._run(lambda root: pager_clusters.remove(root, pair[1], [pair[0]]))
+            self._run(lambda root: pager_clusters.remove(root, pair[1], [pair[0]], operator_confirm=True))
 
     def on_gateway(self) -> None:
         from hive_planner import pager_clusters
@@ -572,8 +629,13 @@ class PagerPanel:
         if not cluster:
             messagebox.showwarning("Pager", "Pick the cluster to delete.")
             return
-        if messagebox.askyesno("Pager", f"Delete cluster {cluster!r}? Its agents and their mail stay."):
-            self._run(lambda root: pager_clusters.delete(root, cluster))
+        shown = self.snap.get("root")
+        if not messagebox.askyesno("Pager", f"Delete cluster {cluster!r}? Its agents and their mail stay."):
+            return
+        if self.snap.get("root") != shown:  # the project switched while the question was open
+            messagebox.showwarning("Pager", "The active project changed, so nothing was deleted.")
+            return
+        self._run(lambda root: pager_clusters.delete(root, cluster, operator_confirm=True))
 
     # -- Settings ---------------------------------------------------------------------------------------
 
@@ -631,13 +693,15 @@ class PagerPanel:
         self._peers_label = tk.Label(panel, text="", bg=COLORS["card"], fg=COLORS["muted"], font=FONT,
                                      anchor="w", justify="left")
         self._peers_label.pack(fill="x", padx=12, pady=(0, 12))
+        # folder paths are long: wrap to the card, or their ends are cut off
+        self._peers_label.bind("<Configure>", lambda e: e.widget.configure(wraplength=max(200, e.width - 8)))
         self.settings_card = panel
         if self.controls_card is None:
             self.refresh(force=True)
         else:
-            self._load_settings(self.snap)
+            self._load_settings(self.snap)  # a rebuilt card: fill it from what was last read
         # Its own timer: with the Controls tab never opened, Settings still follows a project switch.
-        panel.after(REFRESH_MS, lambda: self._tick(panel, "settings"))
+        _later(panel, REFRESH_MS, lambda: self._tick(panel, "settings"))
         return panel
 
     def _combo_row(self, parent: tk.Misc, label: str, var: tk.StringVar, values: list[str], tip: str) -> None:
@@ -649,14 +713,16 @@ class PagerPanel:
         combo.pack(side="left")
         attach_hover_tooltip(combo, tip)
 
-    def _load_settings(self, snap: dict) -> None:
+    def _load_settings(self, snap: dict, fields: bool = True) -> None:
+        """Show the linked Nests; with `fields`, also put the saved settings into the editable fields."""
         if not snap or "error" in snap:
             return
         self.settings_note.set(f"Nest {snap['nest']['name']} · {len(snap['peers'])} linked")
-        self.self_join.set(snap["settings"]["self_join"])
-        self.prune_auto.set(snap["settings"]["prune_auto"])
-        self.nest_on.set(bool(snap["nest"]["enabled"]))
-        self.nest_name.set(snap["nest"]["name"] if snap["nest"]["named"] else "")
+        if fields:
+            self.self_join.set(snap["settings"]["self_join"])
+            self.prune_auto.set(snap["settings"]["prune_auto"])
+            self.nest_on.set(bool(snap["nest"]["enabled"]))
+            self.nest_name.set(snap["nest"]["name"] if snap["nest"]["named"] else "")
         if self._peer_combo is not None and self._peer_combo.winfo_exists():
             self._peer_combo.configure(values=[p["nest"] for p in snap["peers"]])
         if self._peers_label is not None and self._peers_label.winfo_exists():
@@ -668,10 +734,7 @@ class PagerPanel:
         from hive_planner import pager_onboard
 
         root = self.root_of()
-        if root is not None and self.snap.get("root") != str(root):
-            # the project changed and its settings are still being read: these fields are the last project's
-            messagebox.showwarning("Pager", "This project's settings are still loading. Try again in a moment.")
-            self.refresh(force=True)
+        if root is not None and self._stale(root):  # before the fields, which are the last project's, are read
             return
         name = self.nest_name.get().strip()
         current = self.snap.get("nest", {})

@@ -2195,6 +2195,11 @@ class HivePlannerApp:
             except tk.TclError:
                 copied_note = f"(Could not copy the path. It is: {folder})"
             status_var.set("\n".join(steps) + "\n" + copied_note)
+            # The steps are longer than the dialog: grow it so they and the buttons stay on screen.
+            dialog.update_idletasks()
+            width = max(dialog.winfo_width(), dialog.winfo_reqwidth())
+            height = max(dialog.winfo_height(), dialog.winfo_reqheight())
+            dialog.geometry(f"{width}x{height}")
 
         row = tk.Frame(panel, bg=COLORS["card"])
         row.pack(anchor="w", padx=8, pady=(8, 8))
@@ -3378,10 +3383,10 @@ class HivePlannerApp:
             self._apply_controls_instance_settings(inst)
         self._refresh_codespec_steps(inst)
 
-    def _show_execute_outcome(self, inst: dict, outcome: str) -> None:
+    def _show_execute_outcome(self, inst: dict, outcome: str, detail: str = "") -> None:
         from hive_planner.launcher.chat_target import outcome_text
 
-        text = outcome_text(outcome)
+        text = "sending…" if outcome == "sending" else outcome_text(outcome)
         if "execute_outcome" not in inst:
             inst["execute_outcome"] = tk.StringVar(value="")
         try:
@@ -3391,15 +3396,26 @@ class HivePlannerApp:
         if "last" not in inst:
             inst["last"] = tk.StringVar(value="")
         try:
-            inst["last"].set(text)
+            inst["last"].set(f"{text}: {detail}" if detail else text)
         except tk.TclError:
             pass
 
+    def _copy_execute_phrase(self, phrase: str) -> str:
+        """Put the start phrase on the clipboard so a failed Execute is one paste from done."""
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(phrase)
+        except tk.TclError:
+            return f"Type \"{phrase}\" in the chat yourself."
+        return f"\"{phrase}\" is copied: paste it into the chat and press Enter."
+
     def _on_controls_execute(self, inst: dict) -> None:
-        from hive_planner.launcher.chat_target import execute_controls
+        from hive_planner.launcher.chat_target import EXECUTE_PHRASES, execute_controls
         from hive_planner.launcher.cursor_chat_delivery import CursorChatTarget
         from hive_planner.launcher.service import linked_install_directory
 
+        if inst.get("_executing"):
+            return  # a second press while the first is waiting would send twice
         link = self._require_active_link()
         if link is None:
             # The block still shows the last Execute result; a skipped submit
@@ -3417,10 +3433,27 @@ class HivePlannerApp:
         except (tk.TclError, AttributeError, TypeError):
             name = ""
         if error or repo is None:
-            self._show_execute_outcome(inst, "failed")
+            self._show_execute_outcome(inst, "failed", str(error or ""))
             return
-        outcome = execute_controls(loop, name, repo, CursorChatTarget())
-        self._show_execute_outcome(inst, outcome)
+        adapter = CursorChatTarget()
+        inst["_executing"] = True
+        self._show_execute_outcome(inst, "sending")
+
+        def work() -> dict:
+            # Waits up to 10 s for the IDE, so it runs off the window's thread.
+            try:
+                return {"outcome": execute_controls(loop, name, repo, adapter)}
+            finally:
+                inst["_executing"] = False
+
+        def done(result: dict) -> None:
+            outcome = str(result.get("outcome") or "failed")
+            detail = adapter.reason or str(result.get("error") or "")
+            if outcome == "failed" and loop in EXECUTE_PHRASES:
+                detail = f"{detail} {self._copy_execute_phrase(EXECUTE_PHRASES[loop])}".strip()
+            self._show_execute_outcome(inst, outcome, detail)
+
+        self._run_bg(work, done)
 
     def _on_controls_instance_run(self, inst: dict) -> None:
         self._alias_primary_controls_instance(inst)
@@ -6353,6 +6386,9 @@ class HivePlannerApp:
         err = result.get("error")
         if err and result.get("blocked_reason") != err:
             parts.append(str(err))
+        detail = result.get("detail")
+        if detail and detail != err:
+            parts.append(str(detail))
         if parts:
             return "CodeSpec: " + "; ".join(parts)
         return "CodeSpec: " + str(result)
