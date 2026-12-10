@@ -37,6 +37,26 @@ def test_stage_source4s_accepts_txt_and_pdf(tmp_path: Path) -> None:
     assert any("skip.md" in w for w in warnings)
 
 
+def test_stage_source4s_case_different_name_uses_existing_library_path(tmp_path: Path) -> None:
+    paths = RepoPaths(root=tmp_path)
+    paths.ensure_dirs()
+    dest = paths.sources / SOURCE4S_DIR_NAME / "Notes.TXT"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text("OLD", encoding="utf-8")
+    if not (dest.parent / "notes.txt").exists():
+        pytest.skip("case-sensitive filesystem keeps both names")
+    incoming = tmp_path / "notes.txt"
+    incoming.write_text("NEW text for the library.\n", encoding="utf-8")
+
+    result = run_source4s(paths, [incoming], update_cartridge=False)
+
+    assert result.ok
+    assert result.error is None
+    assert result.copied == ["context-library/sources/source4s/Notes.TXT"]
+    assert result.indexed_staged == 1
+    assert dest.read_text(encoding="utf-8") == "NEW text for the library.\n"
+
+
 def test_stage_source4s_refreshes_existing_basename(tmp_path: Path) -> None:
     paths = RepoPaths(root=tmp_path)
     paths.ensure_dirs()
@@ -96,6 +116,24 @@ def test_stage_source4s_warns_on_duplicate_basename_in_batch(tmp_path: Path) -> 
     )
 
 
+def test_stage_warns_when_a_new_file_replaces_the_already_staged_basename(tmp_path: Path) -> None:
+    paths = RepoPaths(root=tmp_path)
+    paths.ensure_dirs()
+    staged = paths.sources / SOURCE4S_DIR_NAME / "notes.txt"
+    staged.parent.mkdir(parents=True, exist_ok=True)
+    staged.write_text("old version", encoding="utf-8")
+    incoming = tmp_path / "fresh" / "notes.txt"
+    incoming.parent.mkdir()
+    incoming.write_text("new version", encoding="utf-8")
+
+    copied, warnings = stage_source4s_files(paths, [staged, incoming])
+
+    assert copied == ["context-library/sources/source4s/notes.txt"]
+    assert len(warnings) == 1
+    assert "duplicate basename" in warnings[0]
+    assert staged.read_text(encoding="utf-8") == "new version"
+
+
 def test_run_source4s_fails_on_duplicate_basename_shortfall(tmp_path: Path) -> None:
     paths = RepoPaths(root=tmp_path)
     paths.ensure_dirs()
@@ -138,11 +176,63 @@ def test_discover_source4s_files_in_folder_non_recursive(tmp_path: Path) -> None
     assert [path.name for path in found] == ["top.txt"]
 
 
+def test_discover_does_not_enter_a_cloud_placeholder_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Operator decision 2026-12-07 (spec R9): a scan stays on this device."""
+    folder = tmp_path / "refs"
+    cloud = folder / "cloud"
+    cloud.mkdir(parents=True)
+    (folder / "local.txt").write_text("local", encoding="utf-8")
+    (cloud / "remote.txt").write_text("remote", encoding="utf-8")
+
+    assert sorted(path.name for path in discover_source4s_files_in_folder(folder)) == ["local.txt", "remote.txt"]
+
+    monkeypatch.setattr("hive_planner.source4s._is_reparse_dir", lambda path: path.name == "cloud")
+
+    assert [path.name for path in discover_source4s_files_in_folder(folder)] == ["local.txt"]
+    # The folder the user picked is read even when it is itself a cloud folder.
+    assert [path.name for path in discover_source4s_files_in_folder(cloud)] == ["remote.txt"]
+
+
+def test_source4s_uses_the_one_shared_link_check() -> None:
+    from hive_planner import fs_links, source4s
+
+    assert source4s._is_reparse_dir is fs_links.is_reparse_dir
+
+
+def test_discover_source4s_files_does_not_loop_on_a_directory_junction(tmp_path: Path) -> None:
+    folder = tmp_path / "notes"
+    folder.mkdir()
+    (folder / "a.txt").write_text("hi", encoding="utf-8")
+    link = folder / "again"
+    try:
+        link.symlink_to(folder, target_is_directory=True)
+    except OSError:
+        pytest.skip("directory symlink is not permitted")
+
+    found = discover_source4s_files_in_folder(folder)
+    assert [path.name for path in found] == ["a.txt"]
+
+
 def test_discover_source4s_files_in_folder_skips_common_vendor_dirs(tmp_path: Path) -> None:
     folder = tmp_path / "refs"
     (folder / "node_modules" / "pkg").mkdir(parents=True)
     (folder / "good").mkdir()
     (folder / "node_modules" / "pkg" / "bad.pdf").write_bytes(b"%PDF")
+    (folder / "good" / "keep.txt").write_text("keep", encoding="utf-8")
+
+    found = discover_source4s_files_in_folder(folder)
+    assert [path.name for path in found] == ["keep.txt"]
+
+
+def test_discover_skips_vendor_dirs_regardless_of_case(tmp_path: Path) -> None:
+    folder = tmp_path / "refs"
+    (folder / "Node_Modules" / "pkg").mkdir(parents=True)
+    (folder / "Tests").mkdir()
+    (folder / "good").mkdir()
+    (folder / "Node_Modules" / "pkg" / "bad.txt").write_text("bad", encoding="utf-8")
+    (folder / "Tests" / "fixture.txt").write_text("fixture", encoding="utf-8")
     (folder / "good" / "keep.txt").write_text("keep", encoding="utf-8")
 
     found = discover_source4s_files_in_folder(folder)
@@ -229,6 +319,80 @@ def test_source4s_needs_pdf_support_when_folder_argument_contains_pdf(tmp_path: 
     assert source4s_needs_pdf_support(paths, [folder / "brief.txt"]) is False
 
 
+def test_list_source4s_files_does_not_loop_on_a_directory_junction(tmp_path: Path) -> None:
+    import subprocess
+
+    paths = RepoPaths(root=tmp_path)
+    paths.ensure_dirs()
+    staged = paths.sources / SOURCE4S_DIR_NAME
+    staged.mkdir(parents=True)
+    (staged / "note.txt").write_text("hi", encoding="utf-8")
+    link = staged / "again"
+    created = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(link), str(staged)],
+        capture_output=True,
+        text=True,
+    )
+    if created.returncode != 0:
+        pytest.skip("directory junction is not permitted")
+
+    assert list_source4s_files(paths) == ["context-library/sources/source4s/note.txt"]
+    assert source4s_needs_pdf_support(paths, []) is False
+
+
+def test_list_source4s_files_skips_a_junction_to_another_folder(tmp_path: Path) -> None:
+    import subprocess
+
+    paths = RepoPaths(root=tmp_path)
+    paths.ensure_dirs()
+    staged = paths.sources / SOURCE4S_DIR_NAME
+    staged.mkdir(parents=True)
+    (staged / "note.txt").write_text("hi", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.pdf").write_bytes(b"%PDF")
+    link = staged / "jump"
+    created = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(link), str(outside)],
+        capture_output=True,
+        text=True,
+    )
+    if created.returncode != 0:
+        pytest.skip("directory junction is not permitted")
+
+    listed = list_source4s_files(paths)
+    assert listed == ["context-library/sources/source4s/note.txt"]
+    assert [path.name for path in discover_source4s_files_in_folder(staged)] == ["note.txt"]
+
+
+def test_source4s_needs_pdf_support_ignores_a_missing_pdf_path(tmp_path: Path) -> None:
+    paths = RepoPaths(root=tmp_path)
+    paths.ensure_dirs()
+    txt = tmp_path / "notes.txt"
+    txt.write_text("notes only", encoding="utf-8")
+    missing_pdf = tmp_path / "gone.pdf"
+
+    assert source4s_needs_pdf_support(paths, [txt, missing_pdf]) is False
+    assert source4s_needs_pdf_support(paths, [missing_pdf]) is False
+
+
+def test_run_source4s_stages_txt_when_a_missing_pdf_path_is_selected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("hive_planner.source4s.pdf_support_available", lambda: False)
+    paths = RepoPaths(root=tmp_path)
+    paths.ensure_dirs()
+    txt = tmp_path / "notes.txt"
+    txt.write_text("notes only", encoding="utf-8")
+    missing_pdf = tmp_path / "gone.pdf"
+
+    result = run_source4s(paths, [txt, missing_pdf], update_cartridge=False)
+
+    assert result.ok
+    assert result.copied == ["context-library/sources/source4s/notes.txt"]
+    assert any("Skipped (not a file)" in w for w in result.warnings)
+
+
 def test_merge_source4s_selection_dedupes_paths(tmp_path: Path) -> None:
     first = tmp_path / "a.txt"
     second = tmp_path / "b.pdf"
@@ -237,6 +401,18 @@ def test_merge_source4s_selection_dedupes_paths(tmp_path: Path) -> None:
 
     merged = merge_source4s_selection([first, second], [first, second])
     assert merged == [first, second]
+
+
+def test_merge_source4s_selection_keeps_explicit_file_in_skipped_dir(tmp_path: Path) -> None:
+    folder = tmp_path / "refs"
+    paper = folder / "tests" / "paper.pdf"
+    paper.parent.mkdir(parents=True)
+    paper.write_bytes(b"%PDF")
+    (folder / "brief.txt").write_text("hi", encoding="utf-8")
+
+    merged = merge_source4s_selection([paper], [folder])
+    assert folder in merged
+    assert paper.resolve() in {path.resolve() for path in merged}
 
 
 def test_merge_source4s_selection_drops_files_covered_by_added_folder(tmp_path: Path) -> None:
@@ -627,6 +803,86 @@ def test_staged_pdf_ocr_warnings_reads_normalized_metadata(tmp_path: Path) -> No
     assert "unresolved" in warnings[0]
     assert "Tesseract unavailable" in warnings[1]
     assert "OCR disabled" in warnings[2]
+
+
+def test_staged_pdf_ocr_warnings_reads_utf16_metadata(tmp_path: Path) -> None:
+    paths = RepoPaths(root=tmp_path)
+    paths.ensure_dirs()
+    rel = "context-library/sources/source4s/mixed.pdf"
+    meta_path = paths.normalized_meta / f"{doc_id_for_path(rel)}.json"
+    meta_path.parent.mkdir(parents=True, exist_ok=True)
+    meta_path.write_text(
+        json.dumps(
+            {
+                "content_hash": "current-hash",
+                "ocr_unresolved_pages": [2],
+            }
+        ),
+        encoding="utf-16",
+    )
+    paths.document_index.parent.mkdir(parents=True, exist_ok=True)
+    paths.document_index.write_text(
+        json.dumps(
+            {
+                "documents": [
+                    {
+                        "doc_id": doc_id_for_path(rel),
+                        "source_path": rel,
+                        "format": "pdf",
+                        "title": "Mixed",
+                        "content_hash": "current-hash",
+                        "category": "source4s",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    warnings = staged_pdf_ocr_warnings(paths, [rel])
+    assert len(warnings) == 1
+    assert "unresolved" in warnings[0]
+
+
+def test_staged_pdf_ocr_warnings_reads_utf16_le_metadata_without_a_bom(tmp_path: Path) -> None:
+    paths = RepoPaths(root=tmp_path)
+    paths.ensure_dirs()
+    rel = "context-library/sources/source4s/mixed.pdf"
+    meta_path = paths.normalized_meta / f"{doc_id_for_path(rel)}.json"
+    meta_path.parent.mkdir(parents=True, exist_ok=True)
+    meta_path.write_bytes(
+        json.dumps(
+            {
+                "content_hash": "current-hash",
+                "ocr_unresolved_pages": [2],
+            }
+        ).encode("utf-16-le")
+    )
+    before = meta_path.read_bytes()
+    paths.document_index.parent.mkdir(parents=True, exist_ok=True)
+    paths.document_index.write_text(
+        json.dumps(
+            {
+                "documents": [
+                    {
+                        "doc_id": doc_id_for_path(rel),
+                        "source_path": rel,
+                        "format": "pdf",
+                        "title": "Mixed",
+                        "content_hash": "current-hash",
+                        "category": "source4s",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    warnings = staged_pdf_ocr_warnings(paths, [rel])
+
+    assert len(warnings) == 1
+    assert "unresolved" in warnings[0]
+    assert meta_path.read_bytes() == before
 
 
 def test_pdf_ocr_quality_warnings_filters_pdf_ocr_messages() -> None:

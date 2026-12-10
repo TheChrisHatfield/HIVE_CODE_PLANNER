@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -10,6 +9,8 @@ from pathlib import Path
 from hive_planner.cartridge_promote import _is_cartridge_draft
 from hive_planner.config import FEATURE_ID_RE, RepoPaths, validate_feature_id
 from hive_planner.delta_emit import DRAFT_MARKER
+from hive_planner.fs_links import is_reparse_dir as _is_reparse_dir
+from hive_planner.text_files import read_json_object, read_text_lf
 from hive_planner.translator import DRAFT_BANNER, classify_segment, segment_text
 
 STANDARD_LAYER_FILES = frozenset({"holistic.md", "macro.md", "memory.md"})
@@ -114,6 +115,14 @@ def infer_feature_id(
     raise ValueError("Could not infer feature id — enter a Feature id or add features[] to manifest.json.")
 
 
+def _read_markdown(path: Path) -> str | None:
+    """Read a note as UTF-8 or UTF-16. Unreadable bytes stay unread."""
+    try:
+        return read_text_lf(path)
+    except (OSError, UnicodeError):
+        return None
+
+
 def _filename_layer_hint(filename: str) -> LayerName | None:
     lowered = filename.lower()
     if lowered.endswith(".specseed.md") or ".specseed." in lowered:
@@ -129,30 +138,17 @@ def _filename_layer_hint(filename: str) -> LayerName | None:
 
 
 def _load_manifest_layer_map(cart_root: Path) -> dict[str, LayerName]:
-    manifest_path = cart_root / "manifest.json"
-    if not manifest_path.is_file():
+    data = read_json_object(cart_root / "manifest.json") or {}
+    layer_map = data.get("layer_map")
+    # A list or a string here is not a map. Calling .items() on it crashed the import.
+    if not isinstance(layer_map, dict):
         return {}
-    try:
-        data = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    layer_map = data.get("layer_map") or {}
     result: dict[str, LayerName] = {}
     for key, value in layer_map.items():
         layer = str(value).strip().lower()
         if layer in {"holistic", "macro", "micro", "memory", "specseed"}:
             result[str(key).replace("\\", "/")] = layer
     return result
-
-
-def _load_manifest(cart_root: Path) -> dict | None:
-    manifest_path = cart_root / "manifest.json"
-    if not manifest_path.is_file():
-        return None
-    try:
-        return json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
 
 
 def _is_standard_layer_path(rel: Path) -> bool:
@@ -231,6 +227,26 @@ def import_needs_cartridge_adapt(paths: RepoPaths, written: list[str]) -> bool:
     return False
 
 
+def _markdown_in_cartridge(cart: Path) -> list[Path]:
+    found: list[Path] = []
+
+    def scan(current: Path) -> None:
+        try:
+            entries = sorted(current.iterdir())
+        except OSError:
+            return
+        for path in entries:
+            if path.is_dir():
+                if not _is_reparse_dir(path):
+                    scan(path)
+                continue
+            if path.is_file() and path.suffix.lower() == ".md":
+                found.append(path)
+
+    scan(cart)
+    return sorted(found)
+
+
 def adapt_cartridge_for_promote(
     paths: RepoPaths,
     feature: str,
@@ -242,7 +258,6 @@ def adapt_cartridge_for_promote(
     feature = validate_feature_id(feature.strip())
     result = CartridgeAdaptResult(feature=feature)
     cart = paths.cartridge
-    manifest = _load_manifest(cart)
     layer_map = _load_manifest_layer_map(cart)
 
     candidates: list[Path] = []
@@ -252,7 +267,7 @@ def adapt_cartridge_for_promote(
             if path.is_file() and path.suffix.lower() == ".md":
                 candidates.append(path)
     else:
-        candidates = sorted(p for p in cart.rglob("*.md") if p.is_file())
+        candidates = _markdown_in_cartridge(cart)
 
     layer_bodies: dict[LayerName, list[tuple[str, str]]] = {
         "holistic": [],
@@ -273,7 +288,11 @@ def adapt_cartridge_for_promote(
             continue
 
         mapped = layer_map.get(rel) or layer_map.get(path.name)
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text = _read_markdown(path)
+        if text is None:
+            result.skipped.append(rel)
+            result.warnings.append(f"Skipped (unreadable): {rel}")
+            continue
         if mapped:
             layer = mapped
         elif _is_standard_layer_path(Path(rel)):

@@ -1,0 +1,10 @@
+# Pod pip extras for PP-T10b export. Install on a RunPod *CUDA* PyTorch image.
+# Do not pip-install CPU torch or Hugging Face weights.
+# bitsandbytes is not in NVIDIA moshi/requirements.txt (einops==0.7 and safetensors pin match that file).
+# sentencepiece / sounddevice / huggingface-hub are serve-time, not this export.
+bitsandbytes>=0.43.0,<0.46
+safetensors>=0.4.0,<0.5
+einops==0.7
+# lm.py imports sphn/tqdm at module load; export never uses audio I/O.
+sphn>=0.1.4,<0.2
+tqdm>=4.66,<5

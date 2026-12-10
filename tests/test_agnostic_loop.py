@@ -16,7 +16,9 @@ from hive_planner.agnostic_loop import (
     is_agnostic_loop_request,
     missing_agnostic_loop_artifacts,
     observe,
+    parse_catalog,
     parse_open,
+    render_kit_entry,
     review,
     reward_tables,
     rewards,
@@ -76,6 +78,17 @@ def test_catalog_is_generic_not_source_repo_or_hive_work() -> None:
     lowered = blob.lower()
     for phrase in SOURCE_PHRASES:
         assert phrase.lower() not in lowered
+
+
+def test_null_hook_is_not_a_step() -> None:
+    catalog = parse_catalog(
+        {
+            "rewards": {
+                "inspect": {"hooks": ["inspect.00", None, "  ", "inspect.01"]},
+            }
+        }
+    )
+    assert catalog.rewards["inspect"][0] == ("inspect.00", "inspect.01")
 
 
 def test_arm_begin_review_cycle(tmp_path: Path) -> None:
@@ -147,6 +160,75 @@ def test_corrupt_policy_does_not_crash_choose(tmp_path: Path) -> None:
     assert payload["ok"] is True
 
 
+def test_nonfinite_policy_weight_is_reset_and_choose_still_runs(tmp_path: Path) -> None:
+    root = tmp_path / "proj"
+    root.mkdir()
+    folder = root / ".hive" / "agnostic-loop"
+    folder.mkdir(parents=True)
+    names = rewards(root)
+    policy = {
+        "arms": {
+            "inspect": {"alpha": "nan", "beta": 1.0},
+            "fill": {"alpha": 4.0, "beta": 1.0},
+        },
+        "last_reward": "fill",
+        "observations": 3,
+    }
+    (folder / "policy.json").write_text(json.dumps(policy), encoding="utf-8")
+    opens = parse_open(None, names)
+    payload, code = choose(root, opens, sims=8, horizon=2, seed=1)
+    assert code == 0
+    assert payload["ok"] is True
+    hit, code = observe(root, "inspect", True)
+    assert code == 0
+    assert hit["arm"]["alpha"] == 2.0
+    saved = json.loads((folder / "policy.json").read_text(encoding="utf-8"))
+    assert saved["arms"]["fill"]["alpha"] == 4.0
+    assert saved["observations"] == 4
+
+
+def test_json_true_state_counts_do_not_skip_the_first_hook(tmp_path: Path) -> None:
+    root = tmp_path / "proj"
+    root.mkdir()
+    folder = root / ".hive" / "agnostic-loop"
+    folder.mkdir(parents=True)
+    (folder / "state.json").write_text(
+        json.dumps(
+            {
+                "completed": True,
+                "max_cycles": True,
+                "status": "paused",
+                "hook_index": True,
+                "hook": "inspect.01",
+                "reward": "inspect",
+            }
+        ),
+        encoding="utf-8",
+    )
+    started, code = begin(root)
+    assert code == 0
+    assert started["ok"] is True
+    assert started["hook"] == "inspect.00"
+    assert started["cycle"] == 1
+    assert started["max_cycles"] == 30
+
+
+def test_json_true_observation_count_starts_at_one_after_one_reward(tmp_path: Path) -> None:
+    root = tmp_path / "proj"
+    root.mkdir()
+    folder = root / ".hive" / "agnostic-loop"
+    folder.mkdir(parents=True)
+    (folder / "policy.json").write_text(
+        json.dumps({"arms": {}, "last_reward": None, "observations": True}),
+        encoding="utf-8",
+    )
+    payload, code = observe(root, "inspect", True)
+    assert code == 0
+    assert payload["ok"] is True
+    saved = json.loads((folder / "policy.json").read_text(encoding="utf-8"))
+    assert saved["observations"] == 1
+
+
 def test_observe_and_choose_seed(tmp_path: Path) -> None:
     root = tmp_path / "proj"
     root.mkdir()
@@ -186,6 +268,15 @@ def test_trigger_phrases() -> None:
     assert is_agnostic_loop_request("start the agnostic loop")
     assert not is_agnostic_loop_request("implementation loop")
     assert not is_agnostic_loop_request("run a bug hunt")
+
+
+def test_render_kit_entry_reads_packaged_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    packaged = tmp_path / "hive_planner" / "agnostic_loop.py"
+    packaged.parent.mkdir(parents=True)
+    packaged.write_text("# packaged kit\n", encoding="utf-8")
+    monkeypatch.setattr("hive_planner.agnostic_loop.__file__", str(tmp_path / "missing" / "agnostic_loop.py"))
+    monkeypatch.setattr("hive_planner.agnostic_loop.sys._MEIPASS", str(tmp_path), raising=False)
+    assert render_kit_entry() == "# packaged kit\n"
 
 
 def test_install_repairs_unusable_catalog(tmp_path: Path) -> None:
@@ -308,6 +399,26 @@ def test_invalid_catalog_refuses_arm(tmp_path: Path) -> None:
     assert code == 3
     assert payload["ok"] is False
     assert "catalog.json" in payload["blocked_reason"]
+
+
+def test_utf16_catalog_and_state_keep_the_loop(tmp_path: Path) -> None:
+    root = tmp_path / "proj"
+    root.mkdir()
+    install_agnostic_loop(root)
+    catalog = root / ".hive" / "agnostic-loop" / "catalog.json"
+    catalog.write_text(catalog.read_text(encoding="utf-8"), encoding="utf-16")
+    payload, code = arm(root, "inspect", 2)
+    assert code == 0
+    assert payload["ok"] is True
+    state = root / ".hive" / "agnostic-loop" / "state.json"
+    saved = json.loads(state.read_text(encoding="utf-8"))
+    saved["completed"] = 4
+    saved["status"] = "running"
+    state.write_text(json.dumps(saved), encoding="utf-16")
+    report = status(root)
+    assert report["ok"] is True
+    assert report["completed"] == 4
+    assert report["status"] == "running"
 
 
 def test_replaced_catalog_is_used(tmp_path: Path) -> None:

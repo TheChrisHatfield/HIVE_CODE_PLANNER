@@ -6,6 +6,10 @@ from typing import Any
 
 MAX_GROUP_TITLE = 40
 
+# Actions added after an update go next to this existing action, so a saved
+# layout still shows them in the same group (not at the end of the last group).
+PLACEMENT_ANCHORS: dict[str, str] = {"install_browser_ext": "features", "pager": "codespec"}
+
 HOME_ACTIONS: dict[str, dict[str, Any]] = {
     "ci_check": {
         "label": "Run health check",
@@ -13,9 +17,9 @@ HOME_ACTIONS: dict[str, dict[str, Any]] = {
         "tooltip": "Check that plans, specs, and code maps match before you hand work to an AI agent.",
     },
     "open_cursor": {
-        "label": "Open in Cursor",
+        "label": "Open in IDE",
         "primary": False,
-        "tooltip": "Open your active linked project in the Cursor editor.",
+        "tooltip": "Open your active linked project in your IDE.",
     },
     "map_sync": {
         "label": "Sync impact maps",
@@ -27,10 +31,25 @@ HOME_ACTIONS: dict[str, dict[str, Any]] = {
         "primary": False,
         "tooltip": "Copy planning and memory tools into your project so AI agents can follow your workflow.",
     },
+    "update_repo": {
+        "label": "Update",
+        "primary": False,
+        "tooltip": "Compare the linked project to this Hive Planner. Recopy Hive-owned files that differ, and leave matching files in place. These customized seeds stay: example spec, example plan, example tasks, example micro file, and the candidates template.",
+    },
     "load_cartridge": {
         "label": "Load cartridge…",
         "primary": False,
         "tooltip": "Open the dialog to add reference files, turn a research note into drafts, or import a cartridge folder.",
+    },
+    "features": {
+        "label": "Features…",
+        "primary": False,
+        "tooltip": "View existing feature lanes, select the active lane, or add a new feature lane.",
+    },
+    "install_browser_ext": {
+        "label": "Install browser extension…",
+        "primary": False,
+        "tooltip": "Pick your browser (Chrome, Edge, Brave, Opera, or Vivaldi). Hive checks which are installed, copies the ChatGPT Share to Markdown extension, opens that browser's extensions page, and opens the folder. In the browser, turn on Developer mode and click Load unpacked.",
     },
     "explore": {
         "label": "Open in Explorer",
@@ -47,10 +66,14 @@ HOME_ACTIONS: dict[str, dict[str, Any]] = {
         "primary": False,
         "tooltip": "Open Controls on a CodeSpec block. CodeSpec codes a finished spec through Enable, Start, Handoff, Check, Accept, and Commit. Loop controls still opens the same tab.",
     },
-    "load_sources": {
+    "pager": {
+        "label": "Pager & clusters",
+        "primary": False,
+        "tooltip": "Open Controls at the pager: see which agents are active, group them into clusters, and see which other repos' Nests are linked.",
+    },    "load_sources": {
         "label": "Load Sources…",
         "primary": False,
-        "tooltip": "Add PDF or text files (notes, papers, specs) for AI agents to reference while planning.",
+        "tooltip": "Add PDF, text, or markdown files—or a public GitHub repository—for AI agents to reference while planning.",
     },
     "wiring_check": {
         "label": "Check wiring audit",
@@ -85,12 +108,12 @@ HOME_ACTIONS: dict[str, dict[str, Any]] = {
     "set_cl_runtime": {
         "label": "Set CL runtime…",
         "primary": False,
-        "tooltip": "Choose how AI memory runs: inside Cursor, or through a separate command-line tool.",
+        "tooltip": "Choose how AI memory runs: inside your IDE, or through a separate command-line tool.",
     },
     "migrate_cl": {
         "label": "Migrate marketplace CL…",
         "primary": False,
-        "tooltip": "Move learned facts from the Cursor plugin into your project's own memory file.",
+        "tooltip": "Move learned facts from the IDE plugin into your project's own memory file.",
     },
 }
 
@@ -103,11 +126,14 @@ DEFAULT_HOME_GROUPS: list[dict[str, Any]] = [
             "open_cursor",
             "map_sync",
             "deploy_handoff",
+            "update_repo",
             "load_cartridge",
+            "features",
+            "install_browser_ext",
             "explore",
         ],
     },
-    {"id": "loops", "title": "Loops", "actions": ["loop_controls", "codespec"]},
+    {"id": "loops", "title": "Loops", "actions": ["loop_controls", "codespec", "pager"]},
     {"id": "sources", "title": "Sources", "actions": ["load_sources"]},
     {
         "id": "memory",
@@ -162,8 +188,17 @@ def normalize_home_groups(raw: object) -> list[dict[str, Any]]:
         groups = default_home_groups()
         seen = {action_id for group in groups for action_id in group["actions"]}
     missing = [action_id for action_id in known if action_id not in seen]
-    if missing:
-        groups[-1]["actions"].extend(missing)
+    for action_id in missing:
+        anchor = PLACEMENT_ANCHORS.get(action_id)
+        placed = False
+        if anchor:
+            for group in groups:
+                if anchor in group["actions"]:
+                    group["actions"].insert(group["actions"].index(anchor) + 1, action_id)
+                    placed = True
+                    break
+        if not placed:
+            groups[-1]["actions"].append(action_id)
     return groups
 
 

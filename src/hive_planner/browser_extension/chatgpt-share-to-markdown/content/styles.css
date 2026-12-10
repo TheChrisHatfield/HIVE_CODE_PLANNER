@@ -1,0 +1,34 @@
+.cgpt-md-export-fab {
+  position: fixed;
+  right: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 2147483646;
+  padding: 10px 8px;
+  writing-mode: vertical-rl;
+  text-orientation: mixed;
+  font:
+    600 13px/1.2 system-ui,
+    -apple-system,
+    Segoe UI,
+    sans-serif;
+  letter-spacing: 0.02em;
+  color: #0d0d0d;
+  background: #10a37f;
+  border: none;
+  border-radius: 8px 0 0 8px;
+  box-shadow: -2px 2px 12px rgba(0, 0, 0, 0.2);
+  cursor: pointer;
+  transition:
+    background 0.15s ease,
+    opacity 0.15s ease;
+}
+
+.cgpt-md-export-fab:hover {
+  background: #0d8f6f;
+}
+
+.cgpt-md-export-fab--busy {
+  opacity: 0.85;
+  pointer-events: none;
+}

@@ -10,6 +10,7 @@ from hive_planner.config import RepoPaths, validate_feature_id
 from hive_planner.indexer import load_chunk_index, load_document_index
 from hive_planner.embeddings import embed_query, embedding_lookup, load_embedding_index
 from hive_planner.models import ChunkRecord
+from hive_planner.text_files import read_json_object
 
 MAX_SOURCE_DOCUMENTS = 3
 MAX_SOURCE_EXCERPTS = 8
@@ -43,7 +44,9 @@ def _hybrid_score(
 
         sem = max(0.0, cosine_similarity(query_vector, vectors[chunk.chunk_id]))
         return KEYWORD_WEIGHT * kw_component + SEMANTIC_WEIGHT * sem
-    return float(kw)
+    # Same 0–1 keyword scale as the hybrid term. A raw hit count of 2 or more
+    # would outrank a perfect keyword-and-semantic match, whose score is at most 1.
+    return KEYWORD_WEIGHT * kw_component
 
 
 def select_chunks(
@@ -141,13 +144,8 @@ def _warn_unembedded_preferred_docs(
 
 
 def _load_cartridge_manifest(paths: RepoPaths) -> dict:
-    manifest_path = paths.cartridge / "manifest.json"
-    if not manifest_path.is_file():
-        return {}
-    try:
-        return json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
+    # A JSON array is not a manifest. Merging it crashed emit.
+    return read_json_object(paths.cartridge / "manifest.json") or {}
 
 
 def _merge_source_context_manifest(existing: dict, patch: dict) -> dict:

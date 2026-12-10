@@ -1,6 +1,6 @@
 {
   "schema_version": "source-map.v1",
-  "feature": "shared-graph-memory-v1",
+  "feature": "pager_system",
   "_auto_sync": true,
   "mappings": [
     {
@@ -14,13 +14,13 @@
       "layer": "macro"
     },
     {
-      "cartridge": "cartridge/micro/shared-graph-memory-v1.md",
-      "delta": "docs/delta/20_micro/shared-graph-memory-v1.md",
+      "cartridge": "cartridge/micro/pager_system.md",
+      "delta": "docs/delta/20_micro/pager_system.md",
       "layer": "micro"
     },
     {
-      "cartridge": "cartridge/specs/shared-graph-memory-v1.specseed.md",
-      "delta": "docs/specs/shared-graph-memory-v1/spec.md",
+      "cartridge": "cartridge/specs/pager_system.specseed.md",
+      "delta": "docs/specs/pager_system/spec.md",
       "layer": "spec_seed"
     },
     {
@@ -29,8 +29,8 @@
       "layer": "memory"
     },
     {
-      "cartridge": "cartridge/rules/shared-graph-memory-v1.mdc.seed",
-      "delta": "docs/delta/20_micro/shared-graph-memory-v1.md",
+      "cartridge": "cartridge/rules/pager_system.mdc.seed",
+      "delta": "docs/delta/20_micro/pager_system.md",
       "layer": "cursor_rule_seed"
     },
     {

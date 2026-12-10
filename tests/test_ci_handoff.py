@@ -26,8 +26,10 @@ def _write_handoff_artifacts(paths: RepoPaths, feature: str) -> None:
 
     spec_dir = paths.root / "docs" / "specs" / feature
     spec_dir.mkdir(parents=True, exist_ok=True)
+    from hive_planner.spec_drift import SPEC_CREATION_SPEC_TAIL, SPEC_CREATION_TASKS_TAIL
+
     (spec_dir / "spec.md").write_text(
-        inject_after_header("# Spec\n\n", spec_navigation_block(feature)),
+        inject_after_header("# Spec\n\n", spec_navigation_block(feature)) + SPEC_CREATION_SPEC_TAIL,
         encoding="utf-8",
     )
     (spec_dir / "plan.md").write_text(
@@ -35,7 +37,7 @@ def _write_handoff_artifacts(paths: RepoPaths, feature: str) -> None:
         encoding="utf-8",
     )
     (spec_dir / "tasks.md").write_text(
-        inject_after_header("# Tasks\n\n", tasks_navigation_block(feature)),
+        inject_after_header("# Tasks\n\n", tasks_navigation_block(feature)) + SPEC_CREATION_TASKS_TAIL,
         encoding="utf-8",
     )
     micro_dir = paths.root / "docs" / "delta" / "20_micro"
@@ -89,6 +91,62 @@ def test_ci_check_auto_skips_pytest_in_frozen_runtime(
     pytest_step = next(s for s in report.steps if s.name == "pytest")
     assert pytest_step.ok is True
     assert "skipped" in pytest_step.detail
+
+
+def test_ci_check_reads_a_utf16_pyproject(tmp_path: Path) -> None:
+    paths = RepoPaths(root=tmp_path)
+    pyproject = paths.root / "pyproject.toml"
+    pyproject.write_bytes('name = "hive-planner"\n'.encode("utf-16"))
+    _write_agents(paths, _minimal_agents("none"))
+
+    report = run_ci_check(
+        paths,
+        skip_pytest=True,
+        check_map_drift=False,
+        check_roadmap=None,
+        check_spec_kit=False,
+    )
+
+    assert any(step.name == "roadmap-artifacts" for step in report.steps)
+    assert pyproject.read_bytes().startswith(b"\xff\xfe")
+
+
+def test_ci_check_reads_utf16_le_pyproject_without_a_bom(tmp_path: Path) -> None:
+    paths = RepoPaths(root=tmp_path)
+    pyproject = paths.root / "pyproject.toml"
+    pyproject.write_bytes('name = "hive-planner"\n'.encode("utf-16-le"))
+    before = pyproject.read_bytes()
+    _write_agents(paths, _minimal_agents("none"))
+
+    report = run_ci_check(
+        paths,
+        skip_pytest=True,
+        check_map_drift=False,
+        check_roadmap=None,
+        check_spec_kit=False,
+    )
+
+    assert any(step.name == "roadmap-artifacts" for step in report.steps)
+    assert pyproject.read_bytes() == before
+
+
+def test_ci_check_ignores_an_undecodable_pyproject(tmp_path: Path) -> None:
+    paths = RepoPaths(root=tmp_path)
+    pyproject = paths.root / "pyproject.toml"
+    original = b'name = "caf\xe9"\n'
+    pyproject.write_bytes(original)
+    _write_agents(paths, _minimal_agents("none"))
+
+    report = run_ci_check(
+        paths,
+        skip_pytest=True,
+        check_map_drift=False,
+        check_roadmap=None,
+        check_spec_kit=False,
+    )
+
+    assert not any(step.name == "roadmap-artifacts" for step in report.steps)
+    assert pyproject.read_bytes() == original
 
 
 def test_run_ci_check_skips_roadmap_for_client_projects(tmp_path: Path) -> None:

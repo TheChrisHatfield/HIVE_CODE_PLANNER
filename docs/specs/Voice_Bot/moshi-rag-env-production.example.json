@@ -1,0 +1,9 @@
+{
+  "REFERENCE_ENCODER_URL": "http://127.0.0.1:8011",
+  "LLM_BASE_URL": "http://127.0.0.1:8002/v1",
+  "LLM_API_KEY": "dummy",
+  "LLM_MODEL_NAME": "Qwen/Qwen2.5-1.5B-Instruct",
+  "PYTHONPATH": "D:\\DRIVE_DOWNLOADS\\moshi-q8-spike\\stubs;D:\\DRIVE_DOWNLOADS\\moshi-rag-src\\moshi",
+  "NO_TORCH_COMPILE": "1",
+  "NO_CUDA_GRAPH": "0"
+}

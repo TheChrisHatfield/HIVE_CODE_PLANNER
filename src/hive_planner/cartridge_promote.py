@@ -18,10 +18,12 @@ from hive_planner.delta_emit import (
     _strip_leading_banner,
 )
 from hive_planner.spec_drift import (
+    _tasks_have_wiring_audit_heading,
+    _unfenced_lines,
     check_memory_spec_drift,
     check_spec_handoff,
     classify_bullet,
-    repair_agents_active_feature,
+    complete_spec_creation,
     repair_agents_rosetta_section,
 )
 from hive_planner.rosetta_nav import (
@@ -30,9 +32,13 @@ from hive_planner.rosetta_nav import (
     spec_navigation_block,
     tasks_navigation_block,
 )
+from hive_planner.text_files import read_text_lf as _read_text
 from hive_planner.translator import DRAFT_BANNER
 
-PROMOTED_BANNER = "<!-- PROMOTED: from cartridge — review before handoff -->"
+PROMOTED_PREFIX = "<!-- PROMOTED: from cartridge — review before handoff"
+PROMOTED_BANNER = f"{PROMOTED_PREFIX} -->"
+
+
 HANDOFF_INCOMPLETE_MSG = (
     "Handoff incomplete — files saved but promotion/spec-drift needs review (see promote output above)."
 )
@@ -56,12 +62,37 @@ def _tasks_wiring_audit_block() -> str:
 def _append_tasks_wiring_audit_if_missing(tasks_path: Path) -> bool:
     if not tasks_path.is_file():
         return False
-    text = tasks_path.read_text(encoding="utf-8", errors="replace")
-    if TASKS_WIRING_AUDIT_HEADING in text or "Integration wiring audit" in text:
+    text = _read_text(tasks_path)
+    if _tasks_have_wiring_audit_heading(text):
         return False
-    updated = text.rstrip() + "\n\n" + _tasks_wiring_audit_block()
+    # An unclosed fence would hide the checklist from the same check that decided
+    # it was missing, so every later promote would append another copy. An
+    # indented fence line inside a closed example is not an open fence.
+    marker = _unclosed_fence_marker(text)
+    closer = f"\n{marker}\n" if marker else ""
+    updated = text.rstrip() + closer + "\n\n" + _tasks_wiring_audit_block()
     tasks_path.write_text(updated, encoding="utf-8")
     return True
+
+
+def _unclosed_fence_marker(text: str) -> str:
+    """Fence token still open at the end of the file, or empty.
+
+    The closer has to use that same token. A tilde fence stays open when the
+    closer is backticks, so the next promote appends the checklist again.
+    """
+    from hive_planner.chunker import _closes_fence, _open_fence
+
+    marker = ""
+    for line in text.splitlines():
+        if marker:
+            if _closes_fence(line, marker):
+                marker = ""
+            continue
+        opened = _open_fence(line)
+        if opened:
+            marker = opened
+    return marker
 
 
 @dataclass
@@ -117,10 +148,14 @@ def mark_cartridge_layers_draft(
         if not path.is_file():
             results[name] = "skipped (missing)"
             continue
-        if _is_cartridge_draft(path):
-            results[name] = "already draft"
+        try:
+            if _is_cartridge_draft(path):
+                results[name] = "already draft"
+                continue
+            content = _read_text(path)
+        except UnicodeError:
+            results[name] = "skipped (unreadable)"
             continue
-        content = path.read_text(encoding="utf-8", errors="replace")
         first = _first_content_line(content)
         if first.startswith(MANUAL_MARKER):
             results[name] = "skipped (manual)"
@@ -145,7 +180,7 @@ def _cartridge_source_emitted(path: Path, allowed: set[Path] | None) -> bool:
 def _is_cartridge_draft(path: Path) -> bool:
     if not path.is_file():
         return False
-    content = path.read_text(encoding="utf-8", errors="replace")
+    content = _read_text(path)
     first = _first_content_line(content)
     if first.startswith(DRAFT_MARKER):
         return True
@@ -158,7 +193,7 @@ def _is_cartridge_draft(path: Path) -> bool:
 def _target_writable(path: Path, *, force: bool) -> tuple[bool, str]:
     if force or not path.exists():
         return True, ""
-    content = path.read_text(encoding="utf-8", errors="replace")
+    content = _read_text(path)
     if BOOTSTRAP_BANNER in content:
         return True, "bootstrap placeholder"
     if "Replace this spec with the first real feature" in content:
@@ -168,7 +203,7 @@ def _target_writable(path: Path, *, force: bool) -> tuple[bool, str]:
         return False, "manual target (use --force to overwrite)"
     if first.startswith(DRAFT_MARKER):
         return True, "draft target"
-    if first.startswith(PROMOTED_BANNER):
+    if first.startswith(PROMOTED_PREFIX):
         return True, "prior promotion"
     if first.startswith(AUTO_SYNC_PREFIX):
         return False, "auto-sync target (use --force to overwrite)"
@@ -186,7 +221,7 @@ def _strip_draft_banner(content: str) -> str:
 
 
 def _promote_body(cartridge_path: Path) -> str:
-    raw = cartridge_path.read_text(encoding="utf-8", errors="replace")
+    raw = _read_text(cartridge_path)
     body = raw
     for _ in range(8):
         stripped = _strip_draft_banner(_strip_leading_banner(body))
@@ -211,7 +246,8 @@ def _promote_to_target(
     body = _promote_body(cartridge_path)
     if not body.strip():
         return "skipped (empty)", None
-    banner = f"{PROMOTED_BANNER} source: {_repo_relative(paths, cartridge_path)} -->"
+    source = _repo_relative(paths, cartridge_path)
+    banner = f"{PROMOTED_PREFIX}; source: {source} -->"
     target_path.parent.mkdir(parents=True, exist_ok=True)
     status = "updated" if target_path.exists() else "written"
     target_path.write_text(f"{banner}\n\n{body.strip()}\n", encoding="utf-8")
@@ -219,8 +255,9 @@ def _promote_to_target(
 
 
 def _extract_bullets(text: str) -> list[str]:
+    """Bullets outside code fences. A fenced example is not a memory candidate."""
     bullets: list[str] = []
-    for line in text.splitlines():
+    for _pos, line in _unfenced_lines(text):
         stripped = line.strip()
         if stripped.startswith("- "):
             bullets.append(stripped[2:].strip())
@@ -324,8 +361,14 @@ def _ensure_spec_scaffold(paths: RepoPaths, feature: str) -> dict[str, str]:
             encoding="utf-8",
         )
         results["tasks"] = "written"
-    elif _append_tasks_wiring_audit_if_missing(tasks_path):
-        results["tasks"] = "updated (wiring audit)"
+    else:
+        try:
+            added = _append_tasks_wiring_audit_if_missing(tasks_path)
+        except UnicodeError:
+            results["tasks"] = "skipped (unreadable)"
+        else:
+            if added:
+                results["tasks"] = "updated (wiring audit)"
     return results
 
 
@@ -372,20 +415,33 @@ def promote_cartridge_drafts(
         if not _cartridge_source_emitted(src, allowed_sources):
             result.promotions[name] = "skipped (not emitted)"
             continue
-        status, _path = _promote_to_target(paths, src, dest, force=force)
-        result.promotions[name] = status
-        if status.startswith("skipped") and src.exists() and _is_cartridge_draft(src):
-            result.warnings.append(f"{name}: {status}")
+        try:
+            status, _path = _promote_to_target(paths, src, dest, force=force)
+            result.promotions[name] = status
+            if status.startswith("skipped") and src.exists() and _is_cartridge_draft(src):
+                result.warnings.append(f"{name}: {status}")
+        except UnicodeError:
+            result.promotions[name] = "skipped (unreadable)"
+            result.warnings.append(f"{name}: file is not UTF-8 or UTF-16")
 
     specseed = layer_paths["specseed"]
     spec_path = paths.root / "docs" / "specs" / feature / "spec.md"
     if not _cartridge_source_emitted(specseed, allowed_sources):
         result.promotions["spec"] = "skipped (not emitted)"
-    elif specseed.is_file() and _is_cartridge_draft(specseed):
-        status, promoted = _promote_to_target(paths, specseed, spec_path, force=force)
-        result.promotions["spec"] = status
-        if not promoted and status.startswith("skipped"):
-            result.warnings.append(f"spec: {status}")
+    elif specseed.is_file():
+        try:
+            if _is_cartridge_draft(specseed):
+                status, promoted = _promote_to_target(paths, specseed, spec_path, force=force)
+                result.promotions["spec"] = status
+                if not promoted and status.startswith("skipped"):
+                    result.warnings.append(f"spec: {status}")
+            elif spec_path.exists():
+                result.promotions["spec"] = "skipped (no draft specseed)"
+            else:
+                result.promotions["spec"] = "skipped (missing specseed)"
+        except UnicodeError:
+            result.promotions["spec"] = "skipped (unreadable)"
+            result.warnings.append("spec: file is not UTF-8 or UTF-16")
     elif spec_path.exists():
         result.promotions["spec"] = "skipped (no draft specseed)"
     else:
@@ -394,16 +450,27 @@ def promote_cartridge_drafts(
     memory_path = layer_paths["memory"]
     if not _cartridge_source_emitted(memory_path, allowed_sources):
         result.promotions["memory_candidates"] = "skipped (not emitted)"
-    elif write_memory_candidates and memory_path.is_file() and _is_cartridge_draft(memory_path):
-        bullets = _extract_bullets(_promote_body(memory_path))
-        candidates = _write_memory_candidates(paths, feature, bullets)
-        if candidates:
-            result.promotions["memory_candidates"] = "written"
-            result.candidates_path = candidates.relative_to(paths.root).as_posix()
+    elif write_memory_candidates and memory_path.is_file():
+        try:
+            is_draft = _is_cartridge_draft(memory_path)
+            bullets = _extract_bullets(_promote_body(memory_path)) if is_draft else []
+        except UnicodeError:
+            result.promotions["memory_candidates"] = "skipped (unreadable)"
+            result.warnings.append("memory: file is not UTF-8 or UTF-16")
         else:
-            result.promotions["memory_candidates"] = "skipped (no bullets)"
+            if not is_draft:
+                result.promotions["memory_candidates"] = "skipped (not draft)"
+            else:
+                candidates = _write_memory_candidates(paths, feature, bullets)
+                if candidates:
+                    result.promotions["memory_candidates"] = "written"
+                    result.candidates_path = candidates.relative_to(paths.root).as_posix()
+                else:
+                    result.promotions["memory_candidates"] = "skipped (no bullets)"
+    elif not write_memory_candidates:
+        result.promotions["memory_candidates"] = "skipped (disabled)"
     else:
-        result.promotions["memory_candidates"] = "skipped (not draft)"
+        result.promotions["memory_candidates"] = "skipped (missing)"
 
     if result.promotions.get("micro") in {"written", "updated"} and not spec_path.exists():
         micro_body = _promote_body(paths.cartridge / "micro" / f"{feature}.md")
@@ -444,9 +511,6 @@ def promote_cartridge_drafts(
     rosetta_details: list[str] = []
     patched_files: list[str] = []
     if repair_agents:
-        repair = repair_agents_active_feature(paths, feature)
-        if repair.repaired:
-            result.agents_repair = {"feature": repair.feature, "detail": repair.detail}
         rosetta = repair_agents_rosetta_section(paths)
         if rosetta.repaired:
             rosetta_details.append(rosetta.detail)
@@ -467,6 +531,11 @@ def promote_cartridge_drafts(
             "detail": "; ".join(rosetta_details) if rosetta_details else "navigation updated",
             "patched": patched_files,
         }
+
+    if repair_agents:
+        created = complete_spec_creation(paths, feature)
+        if created.ok:
+            result.agents_repair = {"feature": feature, "detail": f"set Active feature to {feature}"}
 
     if run_spec_drift:
         handoff = check_spec_handoff(paths, feature)

@@ -7,22 +7,33 @@ import re
 import shlex
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
+import tempfile
+import urllib.request
+import zipfile
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 from hive_planner.bootstrap import BootstrapError, init_project
 from hive_planner.ci_handoff import run_ci_check
 from hive_planner.config import SUPPORTED_EXTENSIONS, RepoPaths, is_repo_root, validate_feature_id
 from hive_planner.emitter import emit_cartridge
+from hive_planner.fs_links import is_reparse_dir as _is_reparse_dir
+from hive_planner.fs_links import walk_files
 from hive_planner.launcher.config import LauncherConfig
 from hive_planner.map_sync import sync_impact_maps
 from hive_planner.pipeline import ingest
 from hive_planner.project_profile import read_project_profile
 from hive_planner.spec_drift import parse_active_feature, repair_agents_active_feature
+from hive_planner.text_files import decode_text_flagged, lf_newlines, read_text
+
+GITHUB_ARCHIVE_MAX_BYTES = 2 * 1024 * 1024 * 1024
+GITHUB_ARCHIVE_MAX_EXTRACTED_BYTES = 10 * 1024 * 1024 * 1024
+GITHUB_ARCHIVE_MAX_FILES = 100_000
 
 
 @dataclass
@@ -109,14 +120,13 @@ def _python_command(config: LauncherConfig) -> list[str]:
 
 
 def _hidden_subprocess_kwargs() -> dict:
-    """Prevent console/PowerShell windows from flashing on Windows."""
+    """Prevent console windows from flashing on Windows.
+
+    Do not set STARTF_USESHOWWINDOW. On Windows 11 that still opens Windows Terminal.
+    """
     if sys.platform != "win32":
         return {}
-    startupinfo = subprocess.STARTUPINFO()
-    startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-    startupinfo.wShowWindow = subprocess.SW_HIDE
     return {
-        "startupinfo": startupinfo,
         "creationflags": subprocess.CREATE_NO_WINDOW,
     }
 
@@ -534,19 +544,138 @@ def is_code_workspace_file(path: Path) -> bool:
     return path.suffix.lower() == ".code-workspace"
 
 
-def read_code_workspace_folders(workspace_file: Path) -> list[Path]:
+def _read_workspace_text(workspace_file: Path) -> str | None:
+    """Read a workspace file saved as UTF-8 or UTF-16. Unreadable bytes return None."""
     try:
-        data = json.loads(workspace_file.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        return read_text(workspace_file)
+    except (OSError, UnicodeError):
+        return None
+
+
+def _loads_workspace_json(text: str):
+    """Parse a .code-workspace file. Cursor accepts comments and trailing commas."""
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+    stripped = _strip_jsonc(text)
+    try:
+        return json.loads(stripped)
+    except json.JSONDecodeError:
+        return None
+
+
+def _strip_jsonc(text: str) -> str:
+    without_comments = _strip_json_comments(text)
+    return _strip_trailing_commas(without_comments)
+
+
+def _strip_json_comments(text: str) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_string = False
+    escape = False
+    while i < n:
+        ch = text[i]
+        if in_string:
+            out.append(ch)
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] not in "\r\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                i += 1
+            i = min(n, i + 2)
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _strip_trailing_commas(text: str) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_string = False
+    escape = False
+    while i < n:
+        ch = text[i]
+        if in_string:
+            out.append(ch)
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == ",":
+            j = i + 1
+            while j < n and text[j] in " \t\r\n":
+                j += 1
+            if j < n and text[j] in "}]":
+                i += 1
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _workspace_folder_text(entry: object) -> str:
+    if isinstance(entry, str):
+        text = entry.strip()
+    elif isinstance(entry, dict):
+        raw = entry.get("path")
+        if raw is None or not str(raw).strip():
+            raw = entry.get("uri")
+        text = str(raw or "").strip()
+    else:
+        return ""
+    if text.startswith("file://"):
+        return file_uri_to_path(text) or ""
+    return text
+
+
+def read_code_workspace_folders(workspace_file: Path) -> list[Path]:
+    text = _read_workspace_text(workspace_file)
+    if text is None:
+        return []
+    data = _loads_workspace_json(text)
+    if not isinstance(data, dict):
         return []
     folders: list[Path] = []
     for entry in data.get("folders") or []:
-        rel = entry.get("path") if isinstance(entry, dict) else entry
-        if not rel:
+        rel_text = _workspace_folder_text(entry)
+        if not rel_text:
             continue
-        rel_text = str(rel).strip()
         try:
-            if rel_text in (".", "./"):
+            candidate = Path(rel_text)
+            if candidate.is_absolute():
+                folders.append(candidate.resolve())
+            elif rel_text in (".", "./"):
                 folders.append(workspace_file.parent.resolve())
             else:
                 folders.append((workspace_file.parent / rel_text).resolve())
@@ -657,6 +786,10 @@ def pick_hive_bootstrap_target(link_path: Path) -> Path | None:
     if not roots:
         return workspace_primary_folder(link_path)
 
+    best = _best_hive_root(_collect_hive_root_candidates(roots))
+    if best is not None and _hive_root_score(best) > 0:
+        return best
+
     for root in roots:
         if not root.is_dir():
             continue
@@ -665,10 +798,6 @@ def pick_hive_bootstrap_target(link_path: Path) -> Path | None:
                 return root
         except OSError:
             continue
-
-    best = _best_hive_root(_collect_hive_root_candidates(roots))
-    if best is not None and _hive_root_score(best) > 0:
-        return best
 
     for root in roots:
         if not root.is_dir():
@@ -743,9 +872,23 @@ def memory_candidates_picker_dir(project_root: Path, default: Path | None = None
     return str(root)
 
 
+def _repair_active_feature_if_spec_ready(paths):
+    """Set AGENTS.md Active feature only when the inferred spec passes creation gates."""
+    from hive_planner.spec_drift import (
+        AgentsRepairResult,
+        infer_repairable_active_feature,
+        spec_creation_gaps,
+    )
+
+    inferred = infer_repairable_active_feature(paths)
+    if not inferred or spec_creation_gaps(paths, inferred, include_active=False):
+        return AgentsRepairResult(False, detail="spec creation gates not met")
+    return repair_agents_active_feature(paths, inferred)
+
+
 def prepare_linked_project_root(path: Path, *, repair_agents: bool = True):
     from hive_planner.project_profile import resolve_project_integrations
-    from hive_planner.spec_drift import AgentsRepairResult, repair_agents_active_feature, repair_handoff_rosetta_navigation
+    from hive_planner.spec_drift import repair_handoff_rosetta_navigation
 
     root = resolve_linked_project_root(path)
     if not root:
@@ -758,7 +901,7 @@ def prepare_linked_project_root(path: Path, *, repair_agents: bool = True):
         return root, None
     paths = RepoPaths(root=root)
     repair_handoff_rosetta_navigation(paths)
-    repair = repair_agents_active_feature(paths)
+    repair = _repair_active_feature_if_spec_ready(paths)
     if repair.repaired:
         return root, repair
     return root, None
@@ -951,8 +1094,16 @@ def match_cursor_workspace_from_title(
     return None
 
 
+def cursor_window_title_usable(title: str) -> bool:
+    """True for a Cursor editor window. The Hive Planner launcher has no Cursor in its title."""
+    text = (title or "").strip()
+    if not text:
+        return False
+    return "cursor" in text.lower()
+
+
 def _cursor_window_titles() -> list[str]:
-    """Visible Cursor window titles, front-most first. Hive Planner is skipped."""
+    """Visible Cursor window titles, front-most first."""
     if sys.platform != "win32":
         return []
     import ctypes
@@ -971,12 +1122,7 @@ def _cursor_window_titles() -> list[str]:
         buf = ctypes.create_unicode_buffer(length + 1)
         user32.GetWindowTextW(hwnd, buf, length + 1)
         title = buf.value.strip()
-        if not title:
-            return True
-        lowered = title.lower()
-        if "cursor" not in lowered:
-            return True
-        if "hive planner" in lowered:
+        if not cursor_window_title_usable(title):
             return True
         titles.append(title)
         return True
@@ -1274,7 +1420,7 @@ def run_cl_migrate(project_root: Path, *, remove_marketplace_plugin: bool = Fals
             "hints": ["Verify the marketplace plugin path before removal."],
         }
     payload = report.to_dict()
-    from hive_planner.cl_runtime import requires_cursor_plugin, resolve_cl_runtime
+    from hive_planner.cl_runtime import requires_ide_plugin, resolve_cl_runtime
 
     runtime = resolve_cl_runtime(project_root)
     payload["cl_runtime"] = runtime
@@ -1288,7 +1434,7 @@ def run_cl_migrate(project_root: Path, *, remove_marketplace_plugin: bool = Fals
             payload["hints"] = [
                 "Marketplace plugin removed; fix AGENTS.md lint issues and re-run migrate to merge Learned Workspace Facts.",
             ]
-        elif not requires_cursor_plugin(runtime):
+        elif not requires_ide_plugin(runtime):
             payload["hints"] = [
                 "Headless runtime: fix warnings above, then use agents-propose/agents-apply for memory promotion.",
             ]
@@ -1446,7 +1592,7 @@ def run_project_ci_check(project_root: Path) -> dict:
     from hive_planner.spec_drift import repair_handoff_rosetta_navigation
 
     rosetta_repair = repair_handoff_rosetta_navigation(paths)
-    repair = repair_agents_active_feature(paths)
+    repair = _repair_active_feature_if_spec_ready(paths)
     portable = is_portable_runtime()
     report = run_ci_check(
         paths,
@@ -1470,12 +1616,13 @@ def run_deploy_agent_handoff(
     hive_planner_root: Path,
     force: bool = False,
     cl_runtime: str | None = None,
+    refresh_changed: bool = False,
 ) -> dict:
     from hive_planner.agent_handoff import validate_unified_handoff
-    from hive_planner.bootstrap import BootstrapError, deploy_agent_handoff_scaffold
+    from hive_planner.bootstrap import BootstrapError, _PROJECT_SEED_FILES, deploy_agent_handoff_scaffold
     from hive_planner.cl_runtime import normalize_cl_runtime, resolve_cl_runtime
     from hive_planner.rosetta_nav import DEPLOY_HANDOFF_NAV_LAYERS, ensure_handoff_rosetta_navigation
-    from hive_planner.spec_drift import BOOTSTRAP_DEFAULT_FEATURE, repair_agents_active_feature, repair_agents_rosetta_section
+    from hive_planner.spec_drift import BOOTSTRAP_DEFAULT_FEATURE, repair_agents_rosetta_section
 
     target, error = linked_install_directory(project_root)
     if error:
@@ -1485,22 +1632,26 @@ def run_deploy_agent_handoff(
         return {"ok": False, "error": summary.detail}
     resolved_runtime = normalize_cl_runtime(cl_runtime or resolve_cl_runtime(target))
     paths = RepoPaths(root=hive_planner_root.resolve())
+    refresh_stats: dict = {"unchanged": 0, "kept": []}
     try:
         written, warnings = deploy_agent_handoff_scaffold(
             paths,
             target,
             force=force,
             cl_runtime=resolved_runtime,
+            refresh_changed=refresh_changed,
+            refresh_stats=refresh_stats if refresh_changed else None,
         )
     except BootstrapError as exc:
         return {"ok": False, "error": str(exc)}
     target_paths = RepoPaths(root=target)
-    repair = repair_agents_active_feature(target_paths)
+    repair = _repair_active_feature_if_spec_ready(target_paths)
     rosetta_repair = repair_agents_rosetta_section(target_paths)
     patched = ensure_handoff_rosetta_navigation(
         target_paths,
         BOOTSTRAP_DEFAULT_FEATURE,
         promoted_layers=set(DEPLOY_HANDOFF_NAV_LAYERS),
+        skip=set(_PROJECT_SEED_FILES) if refresh_changed else None,
     )
     handoff = validate_unified_handoff(target)
     payload = {
@@ -1510,6 +1661,10 @@ def run_deploy_agent_handoff(
         "agent_handoff_mode": "unified",
         "cl_runtime": resolved_runtime,
     }
+    if refresh_changed:
+        payload["refresh_changed"] = True
+        payload["files_kept"] = list(refresh_stats.get("kept") or [])
+        payload["files_unchanged"] = int(refresh_stats.get("unchanged") or 0)
     if not handoff.complete:
         payload["error"] = f"Unified handoff incomplete — missing: {', '.join(handoff.missing)}"
         payload["handoff"] = {
@@ -1537,6 +1692,28 @@ def run_deploy_agent_handoff(
     return payload
 
 
+def run_update_linked_repo(
+    project_root: Path,
+    *,
+    hive_planner_root: Path,
+    cl_runtime: str | None = None,
+) -> dict:
+    """Refresh an existing project from the current Hive Planner tree.
+
+    Copy Hive-owned files only when their contents differ. Leave matching
+    files alone, and leave customized project seeds (example specs and the
+    candidates template) in place. Deploy agent handoff still refreshes
+    overlays only when the patch rev changes.
+    """
+    return run_deploy_agent_handoff(
+        project_root,
+        hive_planner_root=hive_planner_root,
+        force=False,
+        cl_runtime=cl_runtime,
+        refresh_changed=True,
+    )
+
+
 def run_project_bug_hunt_install(
     project_root: Path,
     *,
@@ -1546,16 +1723,9 @@ def run_project_bug_hunt_install(
     """Install the chat-triggered bug-hunt script into a linked project."""
     from hive_planner.bug_hunt import BugHuntError, install_bug_hunt, missing_bug_hunt_artifacts
 
-    target = project_root.resolve()
-    if not target.exists():
-        return {"ok": False, "error": "Path does not exist"}
-    if target.is_file() and target.suffix.lower() == ".code-workspace":
-        folder = resolve_linked_project_root(target)
-        if folder is None:
-            return {"ok": False, "error": "Workspace file has no folder on disk"}
-        target = folder
-    if not target.is_dir():
-        return {"ok": False, "error": "Path is not a project directory"}
+    target, error = linked_install_directory(project_root)
+    if error:
+        return {"ok": False, "error": error}
     try:
         installed = install_bug_hunt(
             target,
@@ -1855,6 +2025,8 @@ def run_project_implementation_loop_status(project_root: Path, feature: str | No
     payload["ok"] = bool(report.ready)
     payload["action"] = "status"
     payload["root"] = str(target)
+    if payload.get("state_status") == "blocked":
+        payload["ok"] = False  # ready to start is not the same as running
     if not payload["ok"]:
         payload["error"] = payload.get("blocked_reason") or "not ready"
     return payload
@@ -1866,6 +2038,7 @@ def run_project_implementation_loop_start(
     *,
     allow_dirty: bool = False,
     force_feature: bool = False,
+    allow_overlap: bool = False,
 ) -> dict:
     """Start coordinator gates (same as CLI `implementation-loop start`)."""
     from hive_planner.implementation_loop import CoordinatorError, coordinator_start
@@ -1882,6 +2055,7 @@ def run_project_implementation_loop_start(
             feat,
             allow_dirty=allow_dirty,
             force_feature=force_feature,
+            allow_overlap=allow_overlap,
         )
     except CoordinatorError as exc:
         return _coordinator_error_payload(exc)
@@ -1929,7 +2103,7 @@ def run_project_implementation_loop_check(project_root: Path) -> dict:
         return _coordinator_error_payload(exc)
     payload = report.to_dict()
     if payload.get("ok") is False and not payload.get("error"):
-        payload["error"] = payload.get("blocked_reason") or "blocked"
+        payload["error"] = payload.get("detail") or payload.get("blocked_reason") or "blocked"
     return payload
 
 
@@ -1954,7 +2128,7 @@ def run_project_implementation_loop_accept(project_root: Path, role: str) -> dic
 
 
 def run_project_implementation_loop_commit(project_root: Path) -> dict:
-    """Commit after checker and reviewer pass (same as CLI `implementation-loop commit`)."""
+    """Commit after checker pass (same as CLI `implementation-loop commit`)."""
     from hive_planner.implementation_loop import CoordinatorError, coordinator_commit
 
     target, error = linked_install_directory(project_root)
@@ -1994,9 +2168,10 @@ def peek_hive_planner_mcp(project_root: Path, config: LauncherConfig) -> dict:
     from hive_planner.launcher.mcp_servers import (
         HIVE_PLANNER_MCP_NAME,
         McpConfigError,
-        format_mcp_args,
+        format_mcp_invocation,
         hive_planner_mcp_enabled,
         hive_planner_stdio_launch,
+        list_mcp_servers,
         load_mcp_document,
         mcp_config_path,
     )
@@ -2022,15 +2197,30 @@ def peek_hive_planner_mcp(project_root: Path, config: LauncherConfig) -> dict:
     servers = doc.get("mcpServers")
     entry = servers.get(HIVE_PLANNER_MCP_NAME) if isinstance(servers, dict) else None
     enabled = hive_planner_mcp_enabled(doc)
-    proposed = " ".join([command, format_mcp_args(args)]).strip()
+    proposed = format_mcp_invocation(command, args)
     snippet = proposed
-    if isinstance(entry, dict) and str(entry.get("command") or "").strip():
-        stored_args = entry.get("args") if isinstance(entry.get("args"), list) else []
-        stored = " ".join(
-            [str(entry.get("command")).strip(), format_mcp_args([str(part) for part in stored_args])]
-        ).strip()
-        if stored:
-            snippet = stored
+    if isinstance(entry, dict):
+        url = str(entry.get("url") or "").strip()
+        stored_command = str(entry.get("command") or "").strip()
+        if url and not stored_command:
+            snippet = url
+        elif stored_command:
+            raw_stored_args = entry.get("args")
+            if raw_stored_args is not None and not isinstance(raw_stored_args, list):
+                return {
+                    "ok": False,
+                    "error": "The hive-planner args in .cursor/mcp.json must be a JSON array of strings.",
+                    "enabled": enabled,
+                    "path": str(path),
+                    "root": str(target),
+                }
+            stored_args = raw_stored_args or []
+            stored = format_mcp_invocation(
+                stored_command,
+                [str(part) for part in stored_args],
+            )
+            if stored:
+                snippet = stored
     return {
         "ok": True,
         "enabled": enabled,
@@ -2041,6 +2231,7 @@ def peek_hive_planner_mcp(project_root: Path, config: LauncherConfig) -> dict:
         "launch_args": args,
         "launch_snippet": snippet,
         "entry": entry if isinstance(entry, dict) else None,
+        "servers": list_mcp_servers(doc),
     }
 
 
@@ -2094,8 +2285,19 @@ def _cartridge_import_allowed(rel: Path) -> bool:
     return name.endswith(".mdc.seed")
 
 
-def _stage_context_sources(paths: RepoPaths, source_files: list[Path]) -> tuple[list[str], list[str]]:
-    dest_dir = paths.sources / "imported"
+def _cartridge_import_files(root: Path) -> list[Path]:
+    """Files under a cartridge folder, without re-entering a directory junction."""
+    return sorted(walk_files(root, _is_reparse_dir))
+
+
+def _stage_context_sources(
+    paths: RepoPaths,
+    source_files: list[Path],
+    *,
+    destination_subdir: Path = Path("imported"),
+    preserve_root: Path | None = None,
+) -> tuple[list[str], list[str]]:
+    dest_dir = paths.sources / destination_subdir
     dest_dir.mkdir(parents=True, exist_ok=True)
     copied: list[str] = []
     warnings: list[str] = []
@@ -2107,17 +2309,147 @@ def _stage_context_sources(paths: RepoPaths, source_files: list[Path]) -> tuple[
         if src.suffix.lower() not in SUPPORTED_EXTENSIONS:
             warnings.append(f"Skipped (unsupported type): {src.name}")
             continue
-        dest = dest_dir / src.name
+        if preserve_root is None:
+            relative = Path(src.name)
+        else:
+            try:
+                relative = src.relative_to(preserve_root)
+            except ValueError:
+                relative = Path(src.name)
+            if len(relative.parts) > 1:
+                relative = Path(*relative.parts[1:])
+        dest = dest_dir / relative
+        dest.parent.mkdir(parents=True, exist_ok=True)
         if dest.exists():
             stem = dest.stem
             suffix = dest.suffix
             counter = 2
             while dest.exists():
-                dest = dest_dir / f"{stem}-{counter}{suffix}"
+                dest = dest.with_name(f"{stem}-{counter}{suffix}")
                 counter += 1
         shutil.copy2(src, dest)
         copied.append(dest.relative_to(paths.root).as_posix())
     return copied, warnings
+
+
+def _github_repo_parts(url: str) -> tuple[str, str]:
+    parsed = urlparse(url.strip())
+    if parsed.scheme != "https" or parsed.hostname not in {"github.com", "www.github.com"}:
+        raise ValueError("GitHub source must be an https://github.com/owner/repository URL.")
+    parts = [part for part in parsed.path.split("/") if part]
+    if len(parts) != 2:
+        raise ValueError("GitHub source must be an https://github.com/owner/repository URL.")
+    owner, repository = parts
+    if repository.endswith(".git"):
+        repository = repository[:-4]
+    if (
+        not owner
+        or not repository
+        or parsed.query
+        or parsed.fragment
+        or not re.fullmatch(r"[A-Za-z0-9_.-]+", owner)
+        or not re.fullmatch(r"[A-Za-z0-9_.-]+", repository)
+        or owner in {".", ".."}
+        or repository in {".", ".."}
+    ):
+        raise ValueError("GitHub source must be an https://github.com/owner/repository URL.")
+    return owner, repository
+
+
+def download_github_source_files(url: str, destination: Path) -> list[Path]:
+    """Download supported source files from a public GitHub repository archive."""
+    owner, repository = _github_repo_parts(url)
+    headers = {"User-Agent": "hive-planner-source-loader"}
+    api_url = f"https://api.github.com/repos/{owner}/{repository}"
+    try:
+        request = urllib.request.Request(api_url, headers=headers)
+        with urllib.request.urlopen(request, timeout=30) as response:
+            metadata = json.loads(response.read(1_000_000).decode("utf-8"))
+        branch = metadata.get("default_branch") if isinstance(metadata, dict) else None
+        if not isinstance(branch, str) or not branch:
+            raise ValueError("GitHub did not provide a default branch for that repository.")
+        archive_url = (
+            f"https://codeload.github.com/{owner}/{repository}/zip/refs/heads/"
+            f"{quote(branch, safe='')}"
+        )
+        archive_request = urllib.request.Request(archive_url, headers=headers)
+        destination.mkdir(parents=True, exist_ok=True)
+        archive_path = destination / "repository.zip"
+        with urllib.request.urlopen(archive_request, timeout=120) as response:
+            total_bytes = 0
+            with archive_path.open("wb") as output:
+                while True:
+                    chunk = response.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    total_bytes += len(chunk)
+                    if total_bytes > GITHUB_ARCHIVE_MAX_BYTES:
+                        raise ValueError(
+                            "GitHub repository archive is larger than the 2 GB limit."
+                        )
+                    output.write(chunk)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Could not download GitHub repository: {exc}") from exc
+    try:
+        with zipfile.ZipFile(archive_path) as bundle:
+            extract_root = (destination / "repository").resolve()
+            file_count = 0
+            extracted_bytes = 0
+            for member in bundle.infolist():
+                target = (extract_root / member.filename).resolve()
+                if target != extract_root and extract_root not in target.parents:
+                    raise ValueError("GitHub repository archive contains an unsafe path.")
+                if member.is_dir():
+                    continue
+                file_count += 1
+                extracted_bytes += member.file_size
+                mode = member.external_attr >> 16
+                if stat.S_IFMT(mode) == stat.S_IFLNK:
+                    raise ValueError("GitHub repository archive contains a symlink.")
+                if file_count > GITHUB_ARCHIVE_MAX_FILES:
+                    raise ValueError("GitHub repository archive contains too many files.")
+                if extracted_bytes > GITHUB_ARCHIVE_MAX_EXTRACTED_BYTES:
+                    raise ValueError(
+                        "GitHub repository expands beyond the 10 GB extraction limit."
+                    )
+            extract_root.mkdir(parents=True, exist_ok=True)
+            bundle.extractall(extract_root)
+    except (OSError, zipfile.BadZipFile) as exc:
+        raise ValueError(f"GitHub repository archive could not be opened: {exc}") from exc
+
+    skip_parts = {".git", ".github", ".hive", ".cursor", "node_modules", "venv", ".venv"}
+    files: list[Path] = []
+    for path in (destination / "repository").rglob("*"):
+        if not path.is_file() or path.suffix.lower() not in SUPPORTED_EXTENSIONS:
+            continue
+        if any(part.casefold() in skip_parts for part in path.relative_to(destination).parts):
+            continue
+        files.append(path)
+    if not files:
+        raise ValueError("GitHub repository contains no supported source files.")
+    return sorted(files)
+
+
+def _load_json_object(path: Path) -> dict | None:
+    """Read a JSON object saved as UTF-8 (with or without BOM) or UTF-16.
+
+    A UTF-16 file is rewritten as UTF-8 so later readers in the project can open it.
+    """
+    if not path.is_file():
+        return None
+    try:
+        text, utf16 = decode_text_flagged(path.read_bytes())
+    except (OSError, UnicodeError):
+        return None
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    if utf16:
+        path.write_text(lf_newlines(text), encoding="utf-8", newline="\n")
+    return data
 
 
 def _merge_cartridge_promote(payload: dict, promote_result: dict | None) -> dict:
@@ -2175,10 +2507,13 @@ def run_cartridge_load_sources(
     source_files: list[Path],
     feature: str,
     *,
+    github_url: str | None = None,
+    github_urls: list[str] | None = None,
     embed: bool = False,
     promote: bool = True,
     force_promote: bool = False,
     mark_emitted_draft: bool = False,
+    ocr_pdf: bool = True,
 ) -> dict:
     target, error = linked_install_directory(project_root)
     if error:
@@ -2186,19 +2521,52 @@ def run_cartridge_load_sources(
     summary = summarize_project(target)
     if not summary.ok:
         return {"ok": False, "error": summary.detail}
-    if not source_files:
-        return {"ok": False, "error": "Choose at least one source file."}
+    requested_github_urls = [
+        url.strip()
+        for url in ([github_url] if github_url else []) + (github_urls or [])
+        if isinstance(url, str) and url.strip()
+    ]
+    if not source_files and not requested_github_urls:
+        return {"ok": False, "error": "Choose source files or enter a GitHub repository URL."}
     try:
         validate_feature_id(feature.strip())
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
 
     paths = RepoPaths(root=target)
-    copied, warnings = _stage_context_sources(paths, source_files)
+    with tempfile.TemporaryDirectory(prefix="hive-github-source-") as temp_dir:
+        github_repositories: list[tuple[tuple[str, str], list[Path]]] = []
+        for index, requested_url in enumerate(dict.fromkeys(requested_github_urls)):
+            try:
+                owner_repo = _github_repo_parts(requested_url)
+                github_sources = download_github_source_files(
+                    requested_url,
+                    Path(temp_dir) / f"repository-{index}",
+                )
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+            github_repositories.append((index, owner_repo, github_sources))
+        copied, warnings = _stage_context_sources(paths, list(source_files))
+        for index, (owner, repository), github_sources in github_repositories:
+            if github_sources:
+                github_copied, github_warnings = _stage_context_sources(
+                    paths,
+                    github_sources,
+                    destination_subdir=Path("github") / owner / repository,
+                    preserve_root=Path(temp_dir) / f"repository-{index}" / "repository",
+                )
+                copied.extend(github_copied)
+                warnings.extend(github_warnings)
     if not copied:
         return {"ok": False, "error": "No supported source files were copied.", "warnings": warnings}
 
-    ingest_report = ingest(paths, embed=embed)
+    from hive_planner.ocr_runtime import ocr_pdf_enabled
+
+    ocr_token = ocr_pdf_enabled.set(ocr_pdf)
+    try:
+        ingest_report = ingest(paths, embed=embed)
+    finally:
+        ocr_pdf_enabled.reset(ocr_token)
     warnings = warnings + list(ingest_report.warnings)
 
     from hive_planner.indexer import load_document_index
@@ -2345,7 +2713,7 @@ def run_cartridge_import_folder(
     paths.cartridge.mkdir(parents=True, exist_ok=True)
     written: list[str] = []
     skipped: list[str] = []
-    for path in sorted(cart_src.rglob("*")):
+    for path in _cartridge_import_files(cart_src):
         if not path.is_file():
             continue
         rel = path.relative_to(cart_src)
@@ -2384,10 +2752,7 @@ def run_cartridge_import_folder(
     manifest = None
     manifest_path = paths.cartridge / "manifest.json"
     if manifest_path.is_file():
-        try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            manifest = None
+        manifest = _load_json_object(manifest_path)
 
     if promote:
         from hive_planner.cartridge_adapt import (
@@ -2465,7 +2830,7 @@ def run_source4s_upload(
 
 def cl_runtime_status_label(project_root: Path) -> str:
     from hive_planner.agent_handoff import resolve_agent_handoff_mode, AGENT_HANDOFF_UNIFIED
-    from hive_planner.cl_runtime import requires_cursor_plugin, resolve_cl_runtime
+    from hive_planner.cl_runtime import requires_ide_plugin, resolve_cl_runtime
 
     root, error = linked_install_directory(project_root)
     if error or root is None:
@@ -2473,8 +2838,8 @@ def cl_runtime_status_label(project_root: Path) -> str:
     if resolve_agent_handoff_mode(root) != AGENT_HANDOFF_UNIFIED:
         return "\u2014"
     runtime = resolve_cl_runtime(root)
-    if requires_cursor_plugin(runtime):
-        return "cursor (plugin)"
+    if requires_ide_plugin(runtime):
+        return "ide (plugin)"
     if runtime == "external":
         return "external (CLI)"
     return "headless (CLI)"
@@ -2658,6 +3023,53 @@ def _log_scan_mtime(path: Path) -> float:
         return 0.0
 
 
+def _entry_is_file(path: Path) -> bool:
+    """True for a regular file. A log pruned mid-scan can fail stat and still be readable."""
+    try:
+        return stat.S_ISREG(path.stat().st_mode)
+    except OSError:
+        try:
+            with path.open("rb"):
+                return True
+        except OSError:
+            return False
+
+
+def _files_under(root: Path, suffix: str) -> list[Path]:
+    """Files ending in suffix, without following a directory junction."""
+    found: list[Path] = []
+    seen: set[Path] = set()
+    wanted = suffix.lower()
+
+    def scan(current: Path) -> None:
+        try:
+            key = current.resolve()
+        except OSError:
+            return
+        if key in seen:
+            return
+        seen.add(key)
+        try:
+            entries = list(current.iterdir())
+        except OSError:
+            return
+        for path in entries:
+            try:
+                is_dir = path.is_dir()
+            except OSError:
+                is_dir = False
+            if is_dir:
+                if _is_reparse_dir(path):
+                    continue
+                scan(path)
+                continue
+            if path.suffix.lower() == wanted and _entry_is_file(path):
+                found.append(path)
+
+    scan(root)
+    return found
+
+
 def _cursor_from_logs() -> str | None:
     appdata = os.environ.get("APPDATA", "")
     if not appdata:
@@ -2667,7 +3079,7 @@ def _cursor_from_logs() -> str | None:
         return None
     try:
         log_files = sorted(
-            logs_root.rglob("*.log"),
+            _files_under(logs_root, ".log"),
             key=_log_scan_mtime,
             reverse=True,
         )
@@ -2700,7 +3112,7 @@ def _cursor_from_start_menu_shortcuts() -> str | None:
         if not start_dir.is_dir():
             continue
         try:
-            links = sorted(start_dir.rglob("*.lnk"))
+            links = sorted(_files_under(start_dir, ".lnk"))
         except OSError:
             continue
         for link in links:
@@ -2806,7 +3218,7 @@ def resolve_cursor_cli_launch(cursor_path: str) -> tuple[list[str], dict[str, st
 def _cursor_launch_prefix_error(prefix: list[str]) -> str | None:
     """Return an error if the launch argv cannot run; None when it looks runnable."""
     if not prefix:
-        return "Cursor launch command is empty"
+        return "IDE launch command is empty"
     argv0 = prefix[0]
     lowered = Path(argv0).name.lower()
     if lowered in {"cmd", "cmd.exe"}:
@@ -2814,9 +3226,9 @@ def _cursor_launch_prefix_error(prefix: list[str]) -> str | None:
             return None
         return "cmd.exe not found on PATH"
     if not Path(argv0).is_file():
-        return f"Cursor executable not found: {argv0}"
+        return f"IDE executable not found: {argv0}"
     if len(prefix) >= 2 and str(prefix[1]).lower().endswith("cli.js") and not Path(prefix[1]).is_file():
-        return f"Cursor CLI not found: {prefix[1]}"
+        return f"IDE CLI not found: {prefix[1]}"
     return None
 
 
@@ -2843,8 +3255,8 @@ def open_in_cursor(project_root: Path, *, config: LauncherConfig | None = None) 
         return {
             "ok": False,
             "error": (
-                "Cursor not found. Install Cursor, add the cursor CLI to PATH, "
-                "or set Cursor executable in Settings."
+                "IDE not found. Install your IDE, add its command to PATH, "
+                "or set IDE executable in Settings."
             ),
         }
     prefix, extra_env = resolve_cursor_cli_launch(cursor_exe)
@@ -2852,7 +3264,9 @@ def open_in_cursor(project_root: Path, *, config: LauncherConfig | None = None) 
     if prefix_error:
         return {"ok": False, "error": prefix_error}
     # --classic: Cursor 3.x opens the editor workspace instead of Agents/Glass.
-    cmd = [*prefix, "--classic", str(launch_path)]
+    # Another IDE set in Settings does not know that flag, so it gets the path alone.
+    classic = ["--classic"] if Path(cursor_exe).stem.lower() == "cursor" else []
+    cmd = [*prefix, *classic, str(launch_path)]
     env = os.environ.copy()
     env.update(extra_env)
     try:

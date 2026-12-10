@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from hive_planner.text_files import read_text_lf as _read_text
+
 CONTRACT_FILENAME = "ROSETTA-PLANNING-SESSION-CONTRACT.md"
 PROMPT_FILENAME = "ROSETTA-SESSION-START-PROMPT.txt"
 README_FILENAME = "README-ROSETTA-EJECT.txt"
@@ -73,8 +75,8 @@ def _contract_file_usable(path: Path) -> bool:
     if not path.is_file():
         return False
     try:
-        return bool(path.read_text(encoding="utf-8").strip())
-    except OSError:
+        return bool(_read_text(path).strip())
+    except (OSError, UnicodeError):
         return False
 
 
@@ -96,7 +98,7 @@ def load_session_contract_text(*, repo_root: Path | None = None) -> str:
         raise RosettaEjectError(
             f"Rosetta session contract not found (expected docs/{CONTRACT_FILENAME} or packaged template)"
         )
-    return source.read_text(encoding="utf-8")
+    return _read_text(source)
 
 
 def infer_project_name(repo_root: Path | None = None) -> str:
@@ -150,7 +152,7 @@ def eject_rosetta_cartridge(
     bundle_dir.mkdir(parents=True, exist_ok=True)
 
     contract_path = bundle_dir / CONTRACT_FILENAME
-    contract_path.write_text(source.read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
+    contract_path.write_text(_read_text(source), encoding="utf-8", newline="\n")
 
     prompt_path = bundle_dir / PROMPT_FILENAME
     prompt_path.write_text(build_session_start_prompt(project_name=name), encoding="utf-8", newline="\n")

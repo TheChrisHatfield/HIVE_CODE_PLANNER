@@ -37,6 +37,112 @@ def test_write_and_read_project_profile(tmp_path: Path) -> None:
     assert payload["bootstrap_profile"] == "full"
 
 
+def test_read_project_profile_utf16_keeps_handoff_mode(tmp_path: Path) -> None:
+    from hive_planner.agent_handoff import resolve_agent_handoff_mode
+
+    project = tmp_path / "demo"
+    project.mkdir()
+    write_project_profile(
+        project,
+        profile="full",
+        project_name="Demo App",
+        agent_handoff_mode="unified",
+    )
+    path = project / ".hive" / "project.json"
+    path.write_text(path.read_text(encoding="utf-8"), encoding="utf-16")
+
+    meta = read_project_profile(project)
+    assert meta is not None
+    assert meta.agent_handoff_mode == "unified"
+    assert resolve_agent_handoff_mode(project) == "unified"
+
+
+def test_read_project_profile_utf16_le_without_bom_keeps_the_name(tmp_path: Path) -> None:
+    project = tmp_path / "demo"
+    project.mkdir()
+    (project / "START_HERE.md").write_text("# start\n", encoding="utf-8")
+    write_project_profile(
+        project,
+        profile="full",
+        project_name="Demo App",
+        agent_handoff_mode="unified",
+    )
+    path = project / ".hive" / "project.json"
+    path.write_bytes(path.read_text(encoding="utf-8").encode("utf-16-le"))
+
+    meta = read_project_profile(project)
+
+    assert meta is not None
+    assert meta.project_name == "Demo App"
+    assert resolve_project_profile(project).project_name == "Demo App"
+
+
+def test_write_project_profile_skips_identical_utf16_file(tmp_path: Path) -> None:
+    project = tmp_path / "demo"
+    project.mkdir()
+    write_project_profile(project, profile="full", project_name="Demo", agent_handoff_mode="unified")
+    path = project / ".hive" / "project.json"
+    text = path.read_text(encoding="utf-8")
+    path.write_text(text, encoding="utf-16")
+    before = path.stat().st_mtime_ns
+
+    write_project_profile(project, profile="full", project_name="Demo", agent_handoff_mode="unified")
+
+    assert path.stat().st_mtime_ns == before
+    assert path.read_text(encoding="utf-16") == text
+
+
+def test_read_project_profile_treats_false_strings_as_off(tmp_path: Path) -> None:
+    project = tmp_path / "demo"
+    project.mkdir()
+    write_project_profile(project, profile="minimal", project_name="Demo", agent_handoff_mode="off")
+    path = project / ".hive" / "project.json"
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["spec_kit_enabled"] = "false"
+    payload["continual_learning_enabled"] = "0"
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+    meta = read_project_profile(project)
+    assert meta is not None
+    assert meta.spec_kit_enabled is False
+    assert meta.continual_learning_enabled is False
+
+    payload["spec_kit_enabled"] = "true"
+    payload["continual_learning_enabled"] = False
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    meta = read_project_profile(project)
+    assert meta is not None
+    assert meta.spec_kit_enabled is True
+    assert meta.continual_learning_enabled is False
+
+
+def test_read_project_profile_does_not_treat_an_unknown_flag_string_as_on(tmp_path: Path) -> None:
+    project = tmp_path / "demo"
+    project.mkdir()
+    write_project_profile(project, profile="minimal", project_name="Demo", agent_handoff_mode="off")
+    path = project / ".hive" / "project.json"
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["spec_kit_enabled"] = "disabled"
+    payload["continual_learning_enabled"] = "false"
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+    meta = read_project_profile(project)
+    assert meta is not None
+    assert meta.spec_kit_enabled is None
+    assert meta.continual_learning_enabled is False
+
+
+def test_read_project_profile_ignores_a_json_array(tmp_path: Path) -> None:
+    project = tmp_path / "demo"
+    project.mkdir()
+    path = project / ".hive" / "project.json"
+    path.parent.mkdir()
+    path.write_text("[]\n", encoding="utf-8")
+
+    assert read_project_profile(project) is None
+    assert path.read_text(encoding="utf-8") == "[]\n"
+
+
 def test_write_project_profile_preserves_created_at_on_update(tmp_path: Path) -> None:
     project = tmp_path / "demo"
     project.mkdir()

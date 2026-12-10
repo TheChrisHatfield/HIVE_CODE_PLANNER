@@ -5,11 +5,20 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
+from hive_planner.chunker import _closes_fence, _open_fence
 from hive_planner.config import RepoPaths, resolve_repo_agents_path
+from hive_planner.memory_routing import (
+    _TAG_AMBIGUOUS as TAG_AMBIGUOUS,
+    _TAG_BEHAVIORAL as TAG_BEHAVIORAL,
+    _TAG_OPERATIONAL as TAG_OPERATIONAL,
+    _normalize_bullet_text as _normalize_bullet,
+)
+from hive_planner.text_files import read_text_lf as _read_text
 
 EDITABLE_SECTION = "Durable Workspace Facts"
 MAX_BULLET_CHARS = 240
 APPLY_VERSION = "v2"
+
 
 REQUIRED_SECTIONS = (
     "Repository root",
@@ -27,10 +36,6 @@ LOW_SIGNAL_PATTERNS = (
     re.compile(r"\bfeature/[A-Za-z0-9_/-]+\b"),
     re.compile(r"\bchg_[0-9]{8}_[0-9]{6}_"),
 )
-
-TAG_BEHAVIORAL = re.compile(r"(?:^|\s)#\s*behavioral\s*$", re.IGNORECASE)
-TAG_OPERATIONAL = re.compile(r"(?:^|\s)#\s*operational\s*$", re.IGNORECASE)
-TAG_AMBIGUOUS = re.compile(r"(?:^|\s)#\s*ambiguous\s*$", re.IGNORECASE)
 
 TRANSCRIPT_NOISE = (
     re.compile(r"^user:\s*", re.IGNORECASE),
@@ -132,21 +137,11 @@ class AgentsMemoryResult:
         return payload
 
 
-def _normalize_bullet(text: str) -> str:
-    cleaned = re.sub(r"^[-*]\s+", "", text.strip())
-    cleaned = TAG_BEHAVIORAL.sub("", cleaned).strip()
-    cleaned = TAG_OPERATIONAL.sub("", cleaned).strip()
-    cleaned = TAG_AMBIGUOUS.sub("", cleaned).strip()
-    cleaned = re.sub(r"\*\*([^*]+)\*\*", r"\1", cleaned)
-    cleaned = re.sub(r"`([^`]+)`", r"\1", cleaned)
-    return re.sub(r"\s+", " ", cleaned).strip().lower()
-
-
 def parse_sections(text: str) -> dict[str, str]:
     sections: dict[str, str] = {}
     current_title = ""
     current_lines: list[str] = []
-    in_fence = False
+    fence_marker = ""
 
     def flush() -> None:
         nonlocal current_lines
@@ -163,13 +158,19 @@ def parse_sections(text: str) -> dict[str, str]:
         current_lines = []
 
     for line in text.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("```"):
-            in_fence = not in_fence
+        if fence_marker:
+            if _closes_fence(line, fence_marker):
+                fence_marker = ""
             if current_title:
                 current_lines.append(line)
             continue
-        if not in_fence and line.startswith("## "):
+        opened = _open_fence(line)
+        if opened:
+            fence_marker = opened
+            if current_title:
+                current_lines.append(line)
+            continue
+        if line.startswith("## "):
             flush()
             current_title = line[3:].strip()
             continue
@@ -182,10 +183,20 @@ def parse_sections(text: str) -> dict[str, str]:
 
 def _section_bullets(section_body: str) -> list[tuple[int, str]]:
     bullets: list[tuple[int, str]] = []
+    fence_marker = ""
     for idx, line in enumerate(section_body.splitlines(), start=1):
+        if fence_marker:
+            if _closes_fence(line, fence_marker):
+                fence_marker = ""
+            continue
+        opened = _open_fence(line)
+        if opened:
+            fence_marker = opened
+            continue
         stripped = line.strip()
-        if stripped.startswith("- "):
-            bullets.append((idx, stripped[2:].strip()))
+        if not stripped.startswith("- "):
+            continue
+        bullets.append((idx, stripped[2:].strip()))
     return bullets
 
 
@@ -202,9 +213,21 @@ def _match_section(sections: dict[str, str], required: str) -> str | None:
     if required in sections:
         return required
     for title in sections:
-        if title.startswith(required):
+        if _heading_continues(title, required):
             return title
     return None
+
+
+def _heading_continues(title: str, required: str) -> bool:
+    """True when title is the required heading plus a parenthetical or dash note.
+
+    ``Planning Rosetta Stone (required anchor)`` still counts. ``Active feature notes``
+    does not stand in for ``Active feature``.
+    """
+    if not title.startswith(required):
+        return False
+    rest = title[len(required) :].lstrip()
+    return rest.startswith(("(", "—", "-", ":"))
 
 
 def _existing_durable_bullets(sections: dict[str, str]) -> set[str]:
@@ -216,31 +239,42 @@ def _existing_durable_bullets(sections: dict[str, str]) -> set[str]:
 def _parse_active_feature_from_sections(sections: dict[str, str]) -> str | None:
     from hive_planner.spec_drift import parse_feature_from_active_body
 
-    active_body = ""
-    for title, body in sections.items():
-        if title.startswith("Active feature"):
-            active_body = body
-            break
-    if not active_body:
-        active_body = sections.get("Active feature", "")
+    if "Active feature" in sections:
+        active_body = sections["Active feature"]
+    else:
+        active_body = ""
+        for title, body in sections.items():
+            if _heading_continues(title, "Active feature"):
+                active_body = body
+                break
     return parse_feature_from_active_body(active_body)
 
 
 def _iter_section_bullets(text: str) -> list[tuple[str, int, str]]:
     current_section: str | None = None
     bullets: list[tuple[str, int, str]] = []
+    fence_marker = ""
     for line_no, line in enumerate(text.splitlines(), start=1):
+        stripped = line.strip()
+        if fence_marker:
+            if _closes_fence(line, fence_marker):
+                fence_marker = ""
+            continue
+        opened = _open_fence(line)
+        if opened:
+            fence_marker = opened
+            continue
         if line.startswith("## "):
             current_section = line[3:].strip()
             continue
-        if current_section and line.strip().startswith("- "):
-            bullets.append((current_section, line_no, line.strip()[2:].strip()))
+        if current_section and stripped.startswith("- "):
+            bullets.append((current_section, line_no, stripped[2:].strip()))
     return bullets
 
 
 def lint_agents_md(paths: RepoPaths, agents_path: Path | None = None) -> AgentsLintReport:
     target = _resolve_agents_path(paths, agents_path)
-    text = target.read_text(encoding="utf-8", errors="replace")
+    text = _read_text(target)
     sections = parse_sections(text)
     report = AgentsLintReport(path=str(target.relative_to(paths.root)).replace("\\", "/"))
 
@@ -293,7 +327,7 @@ def lint_agents_md(paths: RepoPaths, agents_path: Path | None = None) -> AgentsL
                 )
                 break
 
-        if title.startswith(EDITABLE_SECTION) or title == EDITABLE_SECTION:
+        if title == EDITABLE_SECTION or _heading_continues(title, EDITABLE_SECTION):
             from hive_planner.spec_drift import classify_bullet
 
             classified = classify_bullet(bullet)
@@ -612,7 +646,7 @@ def _section_render_order(sections: dict[str, str], *, insert_key: str | None = 
         return order
     insert_at = len(order)
     for idx, title in enumerate(order):
-        if title.startswith("Active feature"):
+        if title == "Active feature" or _heading_continues(title, "Active feature"):
             insert_at = idx + 1
             break
     order.insert(insert_at, insert_key)
@@ -633,6 +667,7 @@ def _apply_accepted_bullets(agents_text: str, accepted: list[str]) -> str:
     sections = parse_sections(agents_text)
     matched_key = _match_section(sections, EDITABLE_SECTION)
     key = matched_key or EDITABLE_SECTION
+    order = _section_render_order(sections, insert_key=None if matched_key else key)
     current = sections.get(key, "").strip()
     new_bullets = "\n".join(f"- {c}" for c in accepted)
     sections[key] = f"{current}\n{new_bullets}".strip() if current else new_bullets
@@ -640,7 +675,7 @@ def _apply_accepted_bullets(agents_text: str, accepted: list[str]) -> str:
     out = list(preamble)
     if out and out[-1].strip():
         out.append("")
-    for heading in _section_render_order(sections, insert_key=None if matched_key else key):
+    for heading in order:
         body = sections[heading]
         out.append(f"## {heading}")
         out.append("")
@@ -782,9 +817,9 @@ def run_agents_memory(
             "Select a candidates file, not a generated agents-memory proposal.",
         )
 
-    agents_text = target.read_text(encoding="utf-8", errors="replace")
+    agents_text = _read_text(target)
     sections = parse_sections(agents_text)
-    raw_candidates = _parse_candidates(candidate_file.read_text(encoding="utf-8", errors="replace"))
+    raw_candidates = _parse_candidates(_read_text(candidate_file))
     if not raw_candidates:
         raise AgentsMemoryError("No candidate bullets found in candidates file")
 
@@ -829,11 +864,12 @@ def run_agents_memory(
         pending = [c for c in accepted if _normalize_bullet(c) not in _existing_durable_bullets(sections)]
         apply_bullets = pending
         if pending:
+            before_bytes = target.read_bytes()
             updated = _apply_accepted_bullets(agents_text, pending)
             target.write_text(updated, encoding="utf-8")
             lint = lint_agents_md(paths, agents_path=target)
             if not lint.ok:
-                target.write_text(agents_text, encoding="utf-8")
+                target.write_bytes(before_bytes)
                 errors = [i.message for i in lint.issues if i.severity == "error"]
                 rollback_proposal = _write_proposal(
                     paths,
@@ -918,7 +954,7 @@ def apply_agents_memory_accepted(
         raise AgentsMemoryError(str(exc)) from exc
 
     target = _resolve_agents_path(paths, agents_path)
-    agents_text = target.read_text(encoding="utf-8", errors="replace")
+    agents_text = _read_text(target)
     sections = parse_sections(agents_text)
     current_key = _match_section(sections, EDITABLE_SECTION)
     facts = sections.get(current_key, "").strip() if current_key else ""
@@ -957,11 +993,12 @@ def apply_agents_memory_accepted(
     proposed_bullets = "\n".join(f"- {c}" for c in pending)
     after = f"{facts}\n{proposed_bullets}".strip() if facts else proposed_bullets
 
+    before_bytes = target.read_bytes()
     updated = _apply_accepted_bullets(agents_text, pending)
     target.write_text(updated, encoding="utf-8")
     lint = lint_agents_md(paths, agents_path=target)
     if not lint.ok:
-        target.write_text(agents_text, encoding="utf-8")
+        target.write_bytes(before_bytes)
         errors = [i.message for i in lint.issues if i.severity == "error"]
         rollback_proposal = _write_proposal(
             paths,
@@ -1124,7 +1161,7 @@ def ingest_agents_candidates(
     if not source.exists():
         raise AgentsMemoryError(f"Source file not found: {source_path}")
 
-    normalized = normalize_candidates_text(source.read_text(encoding="utf-8", errors="replace"))
+    normalized = normalize_candidates_text(_read_text(source))
     if output_path is None:
         timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
         out = paths.root / "docs" / "proposals" / f"candidates-normalized-{timestamp}.md"

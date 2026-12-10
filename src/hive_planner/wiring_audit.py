@@ -11,7 +11,8 @@ from pathlib import Path
 
 from hive_planner.agent_handoff import AGENT_HANDOFF_UNIFIED
 from hive_planner.config import RepoPaths, validate_feature_id
-from hive_planner.spec_drift import handoff_artifact_paths, parse_active_feature
+from hive_planner.spec_drift import _read_text, handoff_artifact_paths, parse_active_feature
+from hive_planner.text_files import read_json_object as _load_attestation
 
 WIRING_AUDIT_REL = Path(".hive") / "wiring-audit.json"
 WIRING_AUDIT_VERSION = 1
@@ -84,7 +85,15 @@ def _parse_iso_timestamp(value: str) -> datetime | None:
     return parsed
 
 
+def _audit_tasks_text(tasks_text: str) -> str:
+    """Drop fenced examples so a sample heading is not the real checklist."""
+    from hive_planner.spec_drift import _unfenced_lines
+
+    return "".join(line for _pos, line in _unfenced_lines(tasks_text))
+
+
 def _find_wiring_audit_section(tasks_text: str) -> str:
+    tasks_text = _audit_tasks_text(tasks_text)
     start = tasks_text.find(TASKS_WIRING_AUDIT_HEADING)
     if start >= 0:
         return tasks_text[start + len(TASKS_WIRING_AUDIT_HEADING) :]
@@ -93,6 +102,11 @@ def _find_wiring_audit_section(tasks_text: str) -> str:
         return ""
     section = tasks_text[match.end() :]
     return section
+
+
+def _has_wiring_audit_section(tasks_text: str) -> bool:
+    tasks_text = _audit_tasks_text(tasks_text)
+    return TASKS_WIRING_AUDIT_HEADING in tasks_text or WIRING_AUDIT_SECTION_RE.search(tasks_text) is not None
 
 
 def _unchecked_wiring_items(tasks_text: str) -> list[str]:
@@ -110,14 +124,20 @@ def _unchecked_wiring_items(tasks_text: str) -> list[str]:
     return unchecked
 
 
-def _load_attestation(path: Path) -> dict | None:
-    if not path.is_file():
+def _wiring_checklist_problem(tasks_text: str) -> str | None:
+    if not _has_wiring_audit_section(tasks_text):
+        return "tasks.md missing Integration wiring audit checklist"
+    unchecked = _unchecked_wiring_items(tasks_text)
+    if unchecked:
+        return f"tasks.md wiring audit checklist incomplete ({len(unchecked)} unchecked)"
+    return None
+
+
+def _tasks_markdown(paths: RepoPaths, feature: str) -> Path | None:
+    path = handoff_artifact_paths(paths, feature).get(f"docs/specs/{feature}/tasks.md")
+    if path is None or not path.is_file():
         return None
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    return payload if isinstance(payload, dict) else None
+    return path
 
 
 def record_wiring_audit(
@@ -139,6 +159,13 @@ def record_wiring_audit(
     evidence = evidence.strip()
     if not evidence:
         raise WiringAuditError("--evidence is required (integration-level validation command or result)")
+
+    tasks_path = _tasks_markdown(paths, active)
+    if tasks_path is None:
+        raise WiringAuditError("tasks.md missing Integration wiring audit checklist")
+    problem = _wiring_checklist_problem(_read_text(tasks_path))
+    if problem:
+        raise WiringAuditError(problem)
 
     payload = {
         "version": WIRING_AUDIT_VERSION,
@@ -209,6 +236,8 @@ def check_wiring_audit(
         if age_limit is None:
             raw_limit = payload.get("max_age_hours", DEFAULT_MAX_AGE_HOURS)
             try:
+                if isinstance(raw_limit, bool):
+                    raise ValueError
                 age_limit = int(raw_limit)
             except (TypeError, ValueError):
                 age_limit = DEFAULT_MAX_AGE_HOURS
@@ -216,11 +245,13 @@ def check_wiring_audit(
         if age.total_seconds() > age_limit * 3600:
             missing.append(f"attestation stale (older than {age_limit}h)")
 
-    tasks_path = handoff_artifact_paths(paths, active).get(f"docs/specs/{active}/tasks.md")
-    if tasks_path and tasks_path.is_file():
-        unchecked = _unchecked_wiring_items(tasks_path.read_text(encoding="utf-8", errors="replace"))
-        if unchecked:
-            missing.append(f"tasks.md wiring audit checklist incomplete ({len(unchecked)} unchecked)")
+    tasks_path = _tasks_markdown(paths, active)
+    if tasks_path is None:
+        missing.append("tasks.md missing Integration wiring audit checklist")
+    else:
+        problem = _wiring_checklist_problem(_read_text(tasks_path))
+        if problem:
+            missing.append(problem)
 
     if missing:
         return WiringAuditReport(

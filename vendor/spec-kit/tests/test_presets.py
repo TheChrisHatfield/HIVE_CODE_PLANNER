@@ -233,6 +233,93 @@ class TestPresetManifest:
         with pytest.raises(PresetValidationError, match="Invalid preset ID"):
             PresetManifest(manifest_path)
 
+    def test_numeric_pack_id_raises_validation_error(self, temp_dir, valid_pack_data):
+        """Numeric YAML IDs must produce a validation error, not a raw TypeError."""
+        valid_pack_data["preset"]["id"] = 123
+        manifest_path = temp_dir / "preset.yml"
+        with open(manifest_path, 'w') as f:
+            yaml.dump(valid_pack_data, f)
+        with pytest.raises(PresetValidationError, match="Invalid preset ID"):
+            PresetManifest(manifest_path)
+
+    @pytest.mark.parametrize(
+        "field, value, message",
+        [
+            ("name", 123, "Invalid template name"),
+            ("file", 123, "Invalid template file path"),
+        ],
+    )
+    def test_non_string_template_fields_raise_validation_error(
+        self, temp_dir, valid_pack_data, field, value, message
+    ):
+        """Malformed template scalar fields must not escape as raw TypeError."""
+        valid_pack_data["provides"]["templates"][0][field] = value
+        manifest_path = temp_dir / "preset.yml"
+        with open(manifest_path, 'w') as f:
+            yaml.dump(valid_pack_data, f)
+        with pytest.raises(PresetValidationError, match=message):
+            PresetManifest(manifest_path)
+
+    def test_non_string_command_name_raises_validation_error(
+        self, temp_dir, valid_pack_data
+    ):
+        """Numeric command names must be rejected as validation errors."""
+        valid_pack_data["provides"]["templates"][0].update(
+            {"type": "command", "name": 123}
+        )
+        manifest_path = temp_dir / "preset.yml"
+        with open(manifest_path, 'w') as f:
+            yaml.dump(valid_pack_data, f)
+        with pytest.raises(PresetValidationError, match="Invalid command name"):
+            PresetManifest(manifest_path)
+
+    @pytest.mark.parametrize(
+        "section, value, message",
+        [
+            ("preset", None, "Invalid preset metadata"),
+            ("requires", None, "Invalid requires section"),
+            ("provides", None, "Invalid provides section"),
+        ],
+    )
+    def test_non_mapping_sections_raise_validation_error(
+        self, temp_dir, valid_pack_data, section, value, message
+    ):
+        """Malformed manifest sections must produce domain validation errors."""
+        valid_pack_data[section] = value
+        manifest_path = temp_dir / "preset.yml"
+        with open(manifest_path, 'w') as f:
+            yaml.dump(valid_pack_data, f)
+        with pytest.raises(PresetValidationError, match=message):
+            PresetManifest(manifest_path)
+
+    @pytest.mark.parametrize(
+        "field, value, message",
+        [
+            ("name", 123, "Invalid preset.name"),
+            ("description", {"text": "bad"}, "Invalid preset.description"),
+        ],
+    )
+    def test_non_string_preset_metadata_raises_validation_error(
+        self, temp_dir, valid_pack_data, field, value, message
+    ):
+        valid_pack_data["preset"][field] = value
+        manifest_path = temp_dir / "preset.yml"
+        with open(manifest_path, "w") as f:
+            yaml.dump(valid_pack_data, f)
+
+        with pytest.raises(PresetValidationError, match=message):
+            PresetManifest(manifest_path)
+
+    @pytest.mark.parametrize("tags", ["testing", [123], {"tag": "testing"}])
+    def test_invalid_tags_raise_validation_error(self, temp_dir, valid_pack_data, tags):
+        valid_pack_data["tags"] = tags
+        manifest_path = temp_dir / "preset.yml"
+        with open(manifest_path, "w") as f:
+            yaml.dump(valid_pack_data, f)
+
+        with pytest.raises(PresetValidationError, match="Invalid tags"):
+            PresetManifest(manifest_path)
+
     def test_invalid_version(self, temp_dir, valid_pack_data):
         """Test invalid semantic version."""
         valid_pack_data["preset"]["version"] = "not-a-version"
@@ -717,6 +804,13 @@ class TestPresetManager:
         manifest.data["requires"]["speckit_version"] = "not-a-specifier"
         with pytest.raises(PresetCompatibilityError, match="Invalid version specifier"):
             manager.check_compatibility(manifest, "0.1.5")
+
+    def test_check_compatibility_unknown_speckit_version(self, pack_dir, temp_dir):
+        """get_speckit_version fallback 'unknown' must be a compatibility error, not a crash."""
+        manager = PresetManager(temp_dir)
+        manifest = PresetManifest(pack_dir / "preset.yml")
+        with pytest.raises(PresetCompatibilityError, match="not a valid version"):
+            manager.check_compatibility(manifest, "unknown")
 
     def test_install_with_priority(self, project_dir, pack_dir):
         """Test installing a pack with custom priority."""
@@ -5231,6 +5325,55 @@ class TestWrapStrategy:
         # $ARGUMENTS injected by resolve_skill_placeholders must be re-converted
         assert "$ARGUMENTS" not in written
         assert "{{parameters}}" in written
+
+    def test_register_commands_yaml_resolves_script_and_args(self, project_dir):
+        """YAML (Goose) agents resolve {SCRIPT} and convert $ARGUMENTS after injection."""
+        from specify_cli.agents import CommandRegistrar
+        import copy
+
+        core_dir = project_dir / ".specify" / "templates" / "commands"
+        core_dir.mkdir(parents=True, exist_ok=True)
+        (core_dir / "specify.md").write_text(
+            "---\ndescription: core\nscripts:\n  sh: .specify/scripts/run.sh {ARGS}\n---\n\n"
+            "Run: {SCRIPT}\n"
+        )
+
+        cmd_dir = project_dir / "preset" / "commands"
+        cmd_dir.mkdir(parents=True, exist_ok=True)
+        (cmd_dir / "speckit.specify.md").write_text(
+            "---\ndescription: goose wrap\nstrategy: wrap\n---\n\n"
+            "## Pre\n\n{CORE_TEMPLATE}\n\n## Post\n"
+        )
+
+        agent_dir = project_dir / ".goose" / "recipes"
+        agent_dir.mkdir(parents=True, exist_ok=True)
+
+        registrar = CommandRegistrar()
+        original = copy.deepcopy(registrar.AGENT_CONFIGS)
+        registrar.AGENT_CONFIGS["test-goose-agent"] = {
+            "dir": str(agent_dir.relative_to(project_dir)),
+            "format": "yaml",
+            "args": "{{args}}",
+            "extension": ".yaml",
+            "strip_frontmatter_keys": [],
+        }
+        try:
+            registrar.register_commands(
+                "test-goose-agent",
+                [{"name": "speckit.specify", "file": "commands/speckit.specify.md"}],
+                "test-preset",
+                project_dir / "preset",
+                project_dir,
+            )
+        finally:
+            CommandRegistrar.AGENT_CONFIGS.clear()
+            CommandRegistrar.AGENT_CONFIGS.update(original)
+
+        written = (agent_dir / "speckit.specify.yaml").read_text()
+        assert "{SCRIPT}" not in written
+        assert "run.sh" in written
+        assert "$ARGUMENTS" not in written
+        assert "{{args}}" in written
 
     def test_extension_command_resolves_via_extension_directory(self, project_dir):
         """Extension commands (e.g. speckit.git.feature) resolve from the extension directory.

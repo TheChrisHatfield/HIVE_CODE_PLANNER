@@ -20,6 +20,16 @@ def test_default_groups_cover_every_home_action() -> None:
     assert [group["title"] for group in groups] == ["Project", "Loops", "Sources", "Memory", "Setup"]
     assert "Loop controls" == HOME_ACTIONS["loop_controls"]["label"]
     assert "CodeSpec" == HOME_ACTIONS["codespec"]["label"]
+    assert "Update" == HOME_ACTIONS["update_repo"]["label"]
+    tooltip = HOME_ACTIONS["update_repo"]["tooltip"]
+    assert "example spec" in tooltip
+    assert "example plan" in tooltip
+    assert "example tasks" in tooltip
+    assert "example micro file" in tooltip
+    assert "candidates template" in tooltip
+    assert "customized project files" not in tooltip
+    project = next(group for group in groups if group["id"] == "project")
+    assert "update_repo" in project["actions"]
 
 
 def test_normalize_drops_unknown_and_appends_missing() -> None:
@@ -64,13 +74,13 @@ def test_config_roundtrip_keeps_renamed_home_groups(tmp_path, monkeypatch) -> No
 
 def test_move_action_crosses_group_boundary() -> None:
     groups = default_home_groups()
-    codespec_group = next(i for i, group in enumerate(groups) if "codespec" in group["actions"])
-    groups = move_home_action(groups, "codespec", 1)
-    next_group = groups[codespec_group + 1]
-    assert groups[codespec_group]["actions"] == ["loop_controls"]
-    assert next_group["actions"][0] == "codespec"
+    loops_group = next(i for i, group in enumerate(groups) if "pager" in group["actions"])
+    groups = move_home_action(groups, "pager", 1)  # pager_system R110: the last button in Loops
+    next_group = groups[loops_group + 1]
+    assert groups[loops_group]["actions"] == ["loop_controls", "codespec"]
+    assert next_group["actions"][0] == "pager"
     assert "load_sources" in next_group["actions"]
-    assert "codespec" not in groups[codespec_group]["actions"]
+    assert "pager" not in groups[loops_group]["actions"]
 
 
 def test_save_settings_rebuilds_home_groups_chrome(monkeypatch) -> None:
@@ -151,4 +161,4 @@ def test_move_action_swaps_inside_group() -> None:
     groups = default_home_groups()
     groups = move_home_action(groups, "codespec", -1)
     loops = next(group for group in groups if group["id"] == "loops")
-    assert loops["actions"] == ["codespec", "loop_controls"]
+    assert loops["actions"] == ["codespec", "loop_controls", "pager"]

@@ -7,7 +7,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
+from hive_planner.chunker import _closes_fence, _open_fence
 from hive_planner.config import RepoPaths, validate_feature_id
+from hive_planner.text_files import read_text_lf as _read_text
 
 Bucket = Literal["holistic", "macro", "micro", "memory", "reject"]
 
@@ -138,7 +140,7 @@ def segment_text(text: str) -> list[str]:
     segments: list[str] = []
     current_heading = ""
     paragraph_lines: list[str] = []
-    in_fence = False
+    fence_marker = ""
 
     def flush_paragraph() -> None:
         nonlocal paragraph_lines
@@ -154,13 +156,18 @@ def segment_text(text: str) -> list[str]:
             segments.append(body)
 
     for line in text.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("```"):
-            in_fence = not in_fence
+        if fence_marker:
+            if _closes_fence(line, fence_marker):
+                fence_marker = ""
+            paragraph_lines.append(line)
+            continue
+        opened = _open_fence(line)
+        if opened:
+            fence_marker = opened
             paragraph_lines.append(line)
             continue
 
-        heading_match = None if in_fence else re.match(r"^(#{1,6})\s+(.*)$", line)
+        heading_match = re.match(r"^(#{1,6})\s+(.*)$", line)
         if heading_match:
             flush_paragraph()
             current_heading = heading_match.group(2).strip()
@@ -281,7 +288,10 @@ def _should_skip_manual_cartridge(path: Path, *, force: bool) -> bool:
         return False
     from hive_planner.delta_emit import MANUAL_MARKER, _first_content_line
 
-    content = path.read_text(encoding="utf-8", errors="replace")
+    try:
+        content = _read_text(path)
+    except (OSError, UnicodeError):
+        return True
     return _first_content_line(content).startswith(MANUAL_MARKER)
 
 
@@ -294,7 +304,10 @@ def translate_document(
 ) -> TranslatorResult:
     validate_feature_id(feature)
     source = _resolve_input_path(paths, input_path)
-    text = source.read_text(encoding="utf-8", errors="replace")
+    try:
+        text = _read_text(source)
+    except (OSError, UnicodeError) as exc:
+        raise TranslatorError(f"Could not read source as text: {input_path}") from exc
     raw_segments = segment_text(text)
     if not raw_segments:
         raise TranslatorError(f"No segments found in input: {input_path}")

@@ -12,6 +12,8 @@ from hive_planner.graph_store import (
     GraphStoreError,
     export_tier,
     graph_status,
+    load_manifest,
+    load_tier,
     offload_from_file,
     promote_staging,
     validate_edge,
@@ -56,6 +58,47 @@ def test_validate_edge_accepts_string_confidence() -> None:
     assert edge["confidence"] == 0.75
 
 
+def test_offload_rejects_nan_confidence_and_keeps_a_real_edge(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    bad = tmp_path / "nan-edge.json"
+    bad.write_text(
+        json.dumps(
+            {
+                "id": "e-nan",
+                "from": "a",
+                "to": "b",
+                "rel": "supports",
+                "confidence": "nan",
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(GraphStoreError, match="confidence"):
+        offload_from_file(paths, bad)
+    stored = paths.shared_memory_staging / "edges.jsonl"
+    assert not stored.is_file() or "e-nan" not in stored.read_text(encoding="utf-8")
+
+    good = tmp_path / "ok-edge.json"
+    good.write_text(
+        json.dumps(
+            {
+                "id": "e-ok",
+                "from": "a",
+                "to": "b",
+                "rel": "supports",
+                "confidence": "0.5",
+            }
+        ),
+        encoding="utf-8",
+    )
+    result = offload_from_file(paths, good)
+    assert result.edges_written == 1
+    edges = export_tier(paths, "staging")["edges"]
+    assert len(edges) == 1
+    assert edges[0]["id"] == "e-ok"
+    assert edges[0]["confidence"] == 0.5
+
+
 def test_validate_edge_rejects_non_numeric_string_confidence() -> None:
     with pytest.raises(GraphStoreError, match="confidence"):
         validate_edge(
@@ -67,6 +110,126 @@ def test_validate_edge_rejects_non_numeric_string_confidence() -> None:
                 "confidence": "high",
             }
         )
+
+
+def test_load_tier_reads_a_utf16_nodes_file(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    paths.ensure_shared_memory_dirs()
+    node = {"id": "n1", "type": "concept", "label": "x", "status": "staging"}
+    (paths.shared_memory_staging / "nodes.jsonl").write_text(
+        json.dumps(node) + "\n", encoding="utf-16"
+    )
+
+    nodes, _, _ = load_tier(paths, "staging")
+
+    assert [n["id"] for n in nodes] == ["n1"]
+    status = graph_status(paths)
+    assert status["manifest"]["staging_nodes"] == 1
+
+
+def test_load_tier_reads_a_bom_prefixed_jsonl_file(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    paths.ensure_shared_memory_dirs()
+    rows = [
+        json.dumps({"id": "n1", "type": "concept", "label": "x"}),
+        json.dumps({"id": "n2", "type": "concept", "label": "y"}),
+    ]
+    (paths.shared_memory_staging / "nodes.jsonl").write_text(
+        "\n".join(rows) + "\n", encoding="utf-8-sig"
+    )
+
+    nodes, _, warnings = load_tier(paths, "staging")
+
+    assert [n["id"] for n in nodes] == ["n1", "n2"]
+    assert warnings == []
+
+
+def test_load_manifest_accepts_utf16_and_bom(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    paths.ensure_shared_memory_dirs()
+    manifest = paths.shared_memory_manifest
+    manifest.write_text(json.dumps({"schema_version": "shared-graph.v1"}), encoding="utf-16")
+    assert load_manifest(paths)["schema_version"] == "shared-graph.v1"
+    manifest.write_text(json.dumps({"schema_version": "shared-graph.v1"}), encoding="utf-8-sig")
+    assert load_manifest(paths)["schema_version"] == "shared-graph.v1"
+
+
+def test_offload_accepts_a_utf16_bundle(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    bundle = tmp_path / "bundle.json"
+    bundle.write_text(
+        json.dumps({"nodes": [{"id": "n9", "type": "concept", "label": "x"}]}),
+        encoding="utf-16",
+    )
+
+    result = offload_from_file(paths, bundle)
+
+    assert result.nodes_written == 1
+    assert graph_status(paths)["manifest"]["staging_nodes"] == 1
+
+
+def test_offload_appends_utf8_onto_a_utf16_staging_file(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    paths.ensure_shared_memory_dirs()
+    existing = {"id": "n-old", "type": "concept", "label": "Old", "status": "staging"}
+    (paths.shared_memory_staging / "nodes.jsonl").write_text(
+        json.dumps(existing) + "\n", encoding="utf-16"
+    )
+    incoming = tmp_path / "one.json"
+    incoming.write_text(
+        json.dumps({"nodes": [{"id": "n-new", "type": "concept", "label": "New"}]}),
+        encoding="utf-8",
+    )
+
+    result = offload_from_file(paths, incoming)
+
+    assert result.nodes_written == 1
+    nodes, _, warnings = load_tier(paths, "staging")
+    assert warnings == []
+    assert {n["id"] for n in nodes} == {"n-old", "n-new"}
+    assert graph_status(paths)["manifest"]["staging_nodes"] == 2
+
+
+def test_offload_appends_utf8_onto_utf16_le_without_a_bom(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    paths.ensure_shared_memory_dirs()
+    existing = {"id": "n-old", "type": "concept", "label": "Old", "status": "staging"}
+    (paths.shared_memory_staging / "nodes.jsonl").write_bytes(
+        (json.dumps(existing) + "\n").encode("utf-16-le")
+    )
+    incoming = tmp_path / "one.json"
+    incoming.write_text(
+        json.dumps({"nodes": [{"id": "n-new", "type": "concept", "label": "New"}]}),
+        encoding="utf-8",
+    )
+
+    result = offload_from_file(paths, incoming)
+
+    assert result.nodes_written == 1
+    nodes, _, warnings = load_tier(paths, "staging")
+    assert warnings == []
+    assert {n["id"] for n in nodes} == {"n-old", "n-new"}
+
+
+def test_offload_does_not_claim_a_node_when_staging_is_not_utf8(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    paths.ensure_shared_memory_dirs()
+    store = paths.shared_memory_staging / "nodes.jsonl"
+    raw = bytearray(b'{"id":"n-old","type":"concept","label":"Cafe"}\n')
+    raw[raw.index(b"a")] = 0xE9
+    store.write_bytes(bytes(raw))
+    before = store.read_bytes()
+    incoming = tmp_path / "one.json"
+    incoming.write_text(
+        json.dumps({"nodes": [{"id": "n-new", "type": "concept", "label": "New"}]}),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(GraphStoreError, match="not UTF-8 or UTF-16"):
+        offload_from_file(paths, incoming)
+
+    assert store.read_bytes() == before
+    assert "n-new" not in store.read_bytes().decode("latin-1")
 
 
 def test_offload_appends_staging(tmp_path: Path) -> None:
@@ -219,6 +382,27 @@ def test_offload_jsonl_kind(tmp_path: Path) -> None:
     assert result.edges_written == 1
 
 
+def test_offload_single_node_with_empty_edges_key(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    payload = tmp_path / "node-with-edges-key.json"
+    payload.write_text(
+        json.dumps(
+            {
+                "id": "n-extra",
+                "type": "concept",
+                "label": "Has leftover edges key",
+                "edges": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    result = offload_from_file(paths, payload)
+    assert result.nodes_written == 1
+    assert result.edges_written == 0
+    staging = export_tier(paths, "staging")
+    assert staging["nodes"][0]["id"] == "n-extra"
+
+
 def test_offload_pretty_printed_single_node(tmp_path: Path) -> None:
     paths = _paths(tmp_path)
     pretty = tmp_path / "single-node.json"
@@ -281,6 +465,26 @@ def test_status_tolerates_corrupt_staging_jsonl(tmp_path: Path) -> None:
     status = graph_status(paths)
     assert status["manifest"]["staging_nodes"] == 2
     assert status["manifest"]["staging_edges"] == 1
+
+
+def test_status_rebuilds_a_corrupt_manifest(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    offload_from_file(paths, FIXTURE)
+    paths.shared_memory_manifest.write_text("{not-json", encoding="utf-8")
+    extra = tmp_path / "extra.json"
+    extra.write_text(
+        json.dumps({"nodes": [{"id": "n-extra", "type": "concept", "label": "Extra"}]}),
+        encoding="utf-8",
+    )
+
+    result = offload_from_file(paths, extra)
+
+    assert result.nodes_written == 1
+    status = graph_status(paths)
+    assert status["manifest"]["staging_nodes"] == 3
+    assert status["manifest"]["staging_edges"] == 1
+    saved = json.loads(paths.shared_memory_manifest.read_text(encoding="utf-8"))
+    assert saved["staging_nodes"] == 3
 
 
 def test_offload_jsonl_node_without_type_defaults_other(tmp_path: Path) -> None:

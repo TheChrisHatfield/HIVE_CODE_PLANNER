@@ -26,8 +26,9 @@ Bug hunt — install the continuous find / fix / self-review / local-commit scri
 | Iteration count 1–200, default 50 | |
 | Pause seconds: blank or omitted is 10, `0` skips the wait, any positive whole number is the wait | |
 | Stop hook consumes `.hive/bug-hunt/continue.json`, waits, and starts the next pass | |
+| R9/R12 adaptive attention: sampled detector trust and place attention in the same rebuild/draw/discard loop as the six weights; R10 adds bounded uncertainty/coverage exploration, versioned attribution, calibration audit, and direct file/line overrides; R12 detects cross-layer contract mismatches and expands verified one-hop neighborhoods | Epsilon-greedy, every-Nth exploration, fixed findings bonus as a wall, unvalidated path or line overrides, unbounded dependency walks |
 
-**Files:** `src/hive_planner/bug_hunt.py`, `src/hive_planner/cli.py`, `src/hive_planner/bootstrap.py`, `src/hive_planner/launcher/app.py`, `src/hive_planner/launcher/service.py`, `tests/test_bug_hunt.py`, `.cursor/rules/bug-hunt.mdc`
+**Files:** `src/hive_planner/bug_hunt.py`, `src/hive_planner/bug_hunt_continue.py`, `src/hive_planner/cli.py`, `src/hive_planner/bootstrap.py`, `src/hive_planner/launcher/app.py`, `src/hive_planner/launcher/service.py`, `tests/test_bug_hunt.py`, `.cursor/rules/bug-hunt.mdc`, `.cursor/hooks/bug_hunt_continue.py`
 
 ## Acceptance Criteria
 
@@ -36,7 +37,10 @@ Bug hunt — install the continuous find / fix / self-review / local-commit scri
 - [x] `--print` does not write files
 - [x] Tests cover install, range, and CLI
 - [x] Derivative chat phrases match; command-how questions do not
+- [x] R12 detects normalized cross-layer contract mismatches and bounded one-hop neighborhoods with deterministic ordering, audit-only coverage metadata, and no posterior or stop-rule changes
 - [x] `init_project` / handoff deploy / Home Enable install the trigger
+- [x] R14 keys place attention by the file's own folder, lets a folder that keeps coming back empty go below 0, and adds the place draw outside the activity squash at a step of 8.
+- [x] R13 ranks recently changed code first, sorts a file whose current bytes already came back empty after unreviewed files, gives a detector finding no fixed step, holds the recent-change count at the hunt's first commit, and names the hit lines
 
 ## Validation
 

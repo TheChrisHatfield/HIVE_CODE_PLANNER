@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from hive_planner.config import RepoPaths, is_repo_root
+from hive_planner.text_files import is_plain_utf8 as _hooks_json_is_plain_utf8
+from hive_planner.text_files import read_text as _read_hooks_json_text
 
 BOOTSTRAP_BANNER = "<!-- BOOTSTRAP: hive_planner init -->"
 BOOTSTRAP_COMMENT = "# BOOTSTRAP: hive_planner init"
@@ -64,12 +66,22 @@ def _copy_cl_spec_integration_doc(
     force: bool,
     written: list[str],
     warnings: list[str],
+    refresh_changed: bool = False,
+    refresh_stats: dict | None = None,
 ) -> None:
     source = _cl_spec_integration_doc_path(source_paths.root)
     if source is None:
         warnings.append("Missing docs/cl-spec-integration.md — not copied")
         return
-    _copy_file(source, target, "docs/cl-spec-integration.md", force=force, written=written)
+    _copy_file(
+        source,
+        target,
+        "docs/cl-spec-integration.md",
+        force=force,
+        written=written,
+        refresh_changed=refresh_changed,
+        refresh_stats=refresh_stats,
+    )
     if not (target / "docs" / "cl-spec-integration.md").is_file():
         warnings.append("Missing docs/cl-spec-integration.md — not copied")
 
@@ -111,10 +123,20 @@ def _copy_bootstrap_rules(
     warnings: list[str],
     spec_kit: bool,
     continual_learning: bool,
+    refresh_changed: bool = False,
+    refresh_stats: dict | None = None,
 ) -> None:
     for rule_name in _bootstrap_rule_names(spec_kit=spec_kit, continual_learning=continual_learning):
         source = _rule_template_path(source_paths, rule_name)
-        _copy_file(source, target, f".cursor/rules/{rule_name}", force=force, written=written)
+        _copy_file(
+            source,
+            target,
+            f".cursor/rules/{rule_name}",
+            force=force,
+            written=written,
+            refresh_changed=refresh_changed,
+            refresh_stats=refresh_stats,
+        )
         if not (target / ".cursor/rules" / rule_name).exists():
             warnings.append(f"Missing rule template {rule_name} — not copied")
 
@@ -143,8 +165,8 @@ def _ensure_workspace_open_hooks_json(
         _copy_file(template_path, target, rel, force=True, written=written)
         return
     try:
-        data = json.loads(dest.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        data = json.loads(_read_hooks_json_text(dest))
+    except (OSError, UnicodeError, json.JSONDecodeError):
         if force:
             _copy_file(template_path, target, rel, force=True, written=written)
         else:
@@ -169,6 +191,10 @@ def _ensure_workspace_open_hooks_json(
         for item in events
     )
     if already:
+        if not _hooks_json_is_plain_utf8(dest):
+            dest.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+            if rel not in written:
+                written.append(rel)
         return
     events.append({"command": _WORKSPACE_OPEN_COMMAND})
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -183,6 +209,8 @@ def _copy_cursor_workspace_plugin_hooks(
     force: bool,
     written: list[str],
     warnings: list[str],
+    refresh_changed: bool = False,
+    refresh_stats: dict | None = None,
 ) -> None:
     """Deploy workspaceOpen so Cursor 3.x loads `.cursor/plugins/hive-continual-learning`."""
     templates = _cursor_hooks_template_dir()
@@ -194,11 +222,13 @@ def _copy_cursor_workspace_plugin_hooks(
         ".cursor/hooks/hive_workspace_open.py",
         force=force,
         written=written,
+        refresh_changed=refresh_changed,
+        refresh_stats=refresh_stats,
     )
     if not (target / ".cursor" / "hooks.json").is_file():
-        warnings.append("Missing Cursor workspaceOpen hooks.json — plugin may not load on Cursor 3.x")
+        warnings.append("Missing IDE workspaceOpen hooks.json — the plugin may not load")
     if not (target / ".cursor" / "hooks" / "hive_workspace_open.py").is_file():
-        warnings.append("Missing hive_workspace_open.py — plugin may not load on Cursor 3.x")
+        warnings.append("Missing hive_workspace_open.py — the plugin may not load")
 
 
 def _install_bug_hunt_artifacts(
@@ -216,8 +246,7 @@ def _install_bug_hunt_artifacts(
         # or upgraded Hive Planner leaves a stale "one bug then wait" rule.
         result = install_bug_hunt(target, force=True)
     except BugHuntError as exc:
-        warnings.append(f"Bug-hunt install skipped: {exc}")
-        return
+        raise BootstrapError(f"Bug-hunt install failed: {exc}") from exc
     for rel in result.files_written:
         if rel not in written:
             written.append(rel)
@@ -237,7 +266,9 @@ def _install_implementation_loop_artifacts(
     try:
         files = install_implementation_loop(target, pack, force_pack=force)
     except (ValueError, OSError) as exc:
-        raise BootstrapError(f"Implementation-loop install failed: {exc}") from exc
+        # install's own CLI flag is --force-pack. init changes an installed pack with --force.
+        detail = str(exc).replace("--force-pack", "--force")
+        raise BootstrapError(f"Implementation-loop install failed: {detail}") from exc
     for rel in files:
         if rel not in written:
             written.append(rel)
@@ -263,26 +294,105 @@ def _install_agnostic_loop_artifacts(
             written.append(rel)
 
 
-def _write_text(target: Path, rel: str, content: str, *, force: bool, written: list[str]) -> None:
-    path = target / rel
-    if path.exists() and not force:
+def _note_refresh_unchanged(stats: dict | None) -> None:
+    if stats is not None:
+        stats["unchanged"] = int(stats.get("unchanged", 0)) + 1
+
+
+def _note_refresh_kept(stats: dict | None, rel: str) -> None:
+    if stats is None:
         return
+    kept = stats.setdefault("kept", [])
+    if rel not in kept:
+        kept.append(rel)
+
+
+def _text_matches(path: Path, content: str) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        current = path.read_text(encoding="utf-8").replace("\r\n", "\n")
+    except (OSError, UnicodeError):
+        return False
+    return current == content.replace("\r\n", "\n")
+
+
+def _bytes_match(source: Path, dest: Path) -> bool:
+    try:
+        return dest.is_file() and source.read_bytes() == dest.read_bytes()
+    except OSError:
+        return False
+
+
+def _write_text(
+    target: Path,
+    rel: str,
+    content: str,
+    *,
+    force: bool,
+    written: list[str],
+    refresh_changed: bool = False,
+    preserve_if_present: bool = False,
+    refresh_stats: dict | None = None,
+) -> None:
+    path = target / rel
+    if path.exists() and preserve_if_present and not force:
+        if _text_matches(path, content):
+            _note_refresh_unchanged(refresh_stats)
+        else:
+            _note_refresh_kept(refresh_stats, rel)
+        return
+    if path.exists() and not force:
+        if refresh_changed and _text_matches(path, content):
+            _note_refresh_unchanged(refresh_stats)
+            return
+        if not refresh_changed:
+            return
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
     written.append(rel)
 
 
-def _copy_file(source: Path, target: Path, rel: str, *, force: bool, written: list[str]) -> None:
+def _copy_file(
+    source: Path,
+    target: Path,
+    rel: str,
+    *,
+    force: bool,
+    written: list[str],
+    refresh_changed: bool = False,
+    preserve_if_present: bool = False,
+    refresh_stats: dict | None = None,
+) -> None:
     if not source.is_file():
         return
     dest = target / rel
-    if dest.exists() and not force:
-        return
     if source.resolve() == dest.resolve():
         return
+    if dest.exists() and preserve_if_present and not force:
+        if _bytes_match(source, dest):
+            _note_refresh_unchanged(refresh_stats)
+        else:
+            _note_refresh_kept(refresh_stats, rel)
+        return
+    if dest.exists() and not force:
+        if refresh_changed and _bytes_match(source, dest):
+            _note_refresh_unchanged(refresh_stats)
+            return
+        if not refresh_changed:
+            return
     dest.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(source, dest)
     written.append(rel)
+
+
+_PROJECT_SEED_FILES = (
+    "docs/delta/20_micro/example-feature.md",
+    "docs/specs/example-feature/spec.md",
+    "docs/specs/example-feature/plan.md",
+    "docs/specs/example-feature/tasks.md",
+    "docs/proposals/candidates-template.md",
+)
 
 
 def _start_here(project_name: str) -> str:
@@ -523,6 +633,24 @@ Define acceptance criteria here.
 ## Out of scope
 
 Production implementation until spec is reviewed.
+
+## User Scenarios & Testing
+
+### User Story 1 - Replace the scaffold (Priority: P1)
+
+The operator replaces example-feature with the first real feature.
+
+**Acceptance Scenarios**:
+
+1. **Given** this scaffold, **When** the operator runs spec-drift-check, **Then** the handoff is not blocked for missing template sections.
+
+## Success Criteria
+
+- **SC-001**: spec-drift-check reports handoff ok for example-feature while this scaffold is in place.
+
+## Assumptions
+
+- The scaffold feature id stays example-feature until the operator renames it.
 """
 
 
@@ -647,11 +775,18 @@ def _candidates_template() -> str:
 """
 
 
+_WINDOWS_DEVICE_NAMES = frozenset(
+    {"con", "prn", "aux", "nul"}
+    | {f"com{index}" for index in range(1, 10)}
+    | {f"lpt{index}" for index in range(1, 10)}
+)
+
+
 def _package_slug(folder_name: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "_", folder_name.lower()).strip("_")
     if not slug or slug[0].isdigit():
         slug = f"app_{slug}" if slug else "app"
-    if not slug.isidentifier() or keyword.iskeyword(slug):
+    if slug in _WINDOWS_DEVICE_NAMES or not slug.isidentifier() or keyword.iskeyword(slug):
         slug = f"{slug}_pkg"
     return slug
 
@@ -761,9 +896,9 @@ jobs:
 
 
 def _src_init(package_slug: str, project_name: str) -> str:
-    return f'''{BOOTSTRAP_COMMENT}
-"""{project_name} application package."""
-'''
+    del package_slug
+    doc = json.dumps(f"{project_name} application package.")
+    return f"{BOOTSTRAP_COMMENT}\n__doc__ = {doc}\n"
 
 
 def _test_placeholder(package_slug: str) -> str:
@@ -851,9 +986,9 @@ def init_project(
     agnostic_loop: bool = False,
 ) -> BootstrapResult:
     from hive_planner.agent_handoff import AGENT_HANDOFF_OFF, AGENT_HANDOFF_UNIFIED, integrations_from_mode, normalize_agent_handoff_mode
-    from hive_planner.cl_runtime import CL_RUNTIME_CURSOR, normalize_cl_runtime
+    from hive_planner.cl_runtime import CL_RUNTIME_IDE, normalize_cl_runtime
 
-    resolved_cl_runtime = normalize_cl_runtime(cl_runtime or CL_RUNTIME_CURSOR)
+    resolved_cl_runtime = normalize_cl_runtime(cl_runtime or CL_RUNTIME_IDE)
     if agent_handoff is not None:
         mode = normalize_agent_handoff_mode(agent_handoff)
         spec_kit_enabled, continual_learning_enabled = integrations_from_mode(mode)
@@ -934,14 +1069,14 @@ def _write_bootstrap_tree(
     warnings: list[str],
     spec_kit: bool,
     continual_learning: bool,
-    cl_runtime: str = "cursor",
+    cl_runtime: str = "ide",
     implementation_loop_pack: str | None = None,
     agnostic_loop: bool = False,
 ) -> None:
-    from hive_planner.cl_runtime import CL_RUNTIME_CURSOR, normalize_cl_runtime
+    from hive_planner.cl_runtime import CL_RUNTIME_IDE, normalize_cl_runtime
     from hive_planner.vendor_sync import deploy_unified_vendor_artifacts
 
-    resolved_cl_runtime = normalize_cl_runtime(cl_runtime or CL_RUNTIME_CURSOR)
+    resolved_cl_runtime = normalize_cl_runtime(cl_runtime or CL_RUNTIME_IDE)
     templates: list[tuple[str, str]] = [
         ("START_HERE.md", _start_here(project_name)),
         ("AGENTS.md", _agents_md(project_name, target, spec_kit=spec_kit, continual_learning=continual_learning)),
@@ -1043,7 +1178,7 @@ def _write_bootstrap_tree(
     )
     written.append(meta_path.relative_to(target).as_posix())
     if spec_kit and continual_learning:
-        from hive_planner.cl_runtime import requires_cursor_plugin
+        from hive_planner.cl_runtime import requires_ide_plugin
         from hive_planner.project_profile import set_project_cl_source
 
         deploy_unified_vendor_artifacts(
@@ -1054,7 +1189,7 @@ def _write_bootstrap_tree(
             warnings=warnings,
             cl_runtime=resolved_cl_runtime,
         )
-        if requires_cursor_plugin(resolved_cl_runtime):
+        if requires_ide_plugin(resolved_cl_runtime):
             _copy_cursor_workspace_plugin_hooks(
                 target,
                 force=force,
@@ -1084,18 +1219,19 @@ def deploy_agent_handoff_scaffold(
     project_name: str | None = None,
     force: bool = False,
     cl_runtime: str | None = None,
+    refresh_changed: bool = False,
+    refresh_stats: dict | None = None,
 ) -> tuple[list[str], list[str]]:
     """Deploy unified Spec Kit + Continual Learning artifacts into an existing Hive project."""
     from hive_planner.agent_handoff import AGENT_HANDOFF_UNIFIED, apply_agent_handoff_mode
-    from hive_planner.cl_runtime import CL_RUNTIME_CURSOR, normalize_cl_runtime, requires_cursor_plugin, resolve_cl_runtime
-    from hive_planner.project_profile import read_project_profile, resolve_project_profile
+    from hive_planner.cl_runtime import CL_RUNTIME_IDE, normalize_cl_runtime, requires_ide_plugin, resolve_cl_runtime
+    from hive_planner.project_profile import read_project_profile
 
     target = target.resolve()
-    resolved_cl_runtime = normalize_cl_runtime(cl_runtime or resolve_cl_runtime(target) or CL_RUNTIME_CURSOR)
+    resolved_cl_runtime = normalize_cl_runtime(cl_runtime or resolve_cl_runtime(target) or CL_RUNTIME_IDE)
     if not (target / "START_HERE.md").is_file():
         raise BootstrapError(f"Not a Hive project (missing START_HERE.md): {target}")
-    meta = resolve_project_profile(target)
-    name = project_name or (meta.project_name if meta else target.name)
+    # project_name is accepted for caller compatibility; the example templates below are project-neutral.
     written: list[str] = []
     warnings: list[str] = []
     templates: list[tuple[str, str]] = [
@@ -1106,9 +1242,26 @@ def deploy_agent_handoff_scaffold(
         ("docs/proposals/candidates-template.md", _candidates_template()),
     ]
     for rel, content in templates:
-        _write_text(target, rel, content, force=force, written=written)
+        _write_text(
+            target,
+            rel,
+            content,
+            force=force,
+            written=written,
+            refresh_changed=refresh_changed,
+            preserve_if_present=refresh_changed and rel in _PROJECT_SEED_FILES,
+            refresh_stats=refresh_stats,
+        )
     kit = _starter_kit_dir(source_paths.root)
-    _copy_file(kit / "spec-kit-agent-integration.md", target, "spec-kit-agent-integration.md", force=force, written=written)
+    _copy_file(
+        kit / "spec-kit-agent-integration.md",
+        target,
+        "spec-kit-agent-integration.md",
+        force=force,
+        written=written,
+        refresh_changed=refresh_changed,
+        refresh_stats=refresh_stats,
+    )
     if not (target / "spec-kit-agent-integration.md").is_file():
         warnings.append("Missing starter-kit/spec-kit-agent-integration.md — not copied")
     _copy_cl_spec_integration_doc(
@@ -1117,6 +1270,8 @@ def deploy_agent_handoff_scaffold(
         force=force,
         written=written,
         warnings=warnings,
+        refresh_changed=refresh_changed,
+        refresh_stats=refresh_stats,
     )
     _copy_bootstrap_rules(
         source_paths,
@@ -1126,14 +1281,24 @@ def deploy_agent_handoff_scaffold(
         warnings=warnings,
         spec_kit=True,
         continual_learning=True,
+        refresh_changed=refresh_changed,
+        refresh_stats=refresh_stats,
     )
-    from hive_planner.cartridge_promote import _append_tasks_wiring_audit_if_missing
+    # Update (refresh_changed) must leave a customized example tasks file
+    # alone. Deploy still adds the wiring-audit checklist when it is missing.
+    if not refresh_changed:
+        from hive_planner.cartridge_promote import _append_tasks_wiring_audit_if_missing
 
-    example_tasks = target / "docs" / "specs" / "example-feature" / "tasks.md"
-    if _append_tasks_wiring_audit_if_missing(example_tasks):
-        rel = "docs/specs/example-feature/tasks.md"
-        if rel not in written:
-            written.append(rel)
+        example_tasks = target / "docs" / "specs" / "example-feature" / "tasks.md"
+        if _append_tasks_wiring_audit_if_missing(example_tasks):
+            rel = "docs/specs/example-feature/tasks.md"
+            if rel not in written:
+                written.append(rel)
+    profile_path = target / ".hive" / "project.json"
+    try:
+        profile_before = profile_path.read_bytes() if profile_path.is_file() else None
+    except OSError:
+        profile_before = None
     existing = read_project_profile(target)
     apply_agent_handoff_mode(
         target,
@@ -1142,12 +1307,11 @@ def deploy_agent_handoff_scaffold(
     )
     from hive_planner.project_profile import set_project_cl_source
 
-    if requires_cursor_plugin(resolved_cl_runtime):
+    if requires_ide_plugin(resolved_cl_runtime):
         try:
             set_project_cl_source(target, "vendored")
         except ValueError:
             pass
-    written.append(".hive/project.json")
     from hive_planner.cl_runtime import set_project_cl_runtime
     from hive_planner.vendor_sync import deploy_unified_vendor_artifacts
 
@@ -1155,6 +1319,14 @@ def deploy_agent_handoff_scaffold(
         set_project_cl_runtime(target, resolved_cl_runtime)
     except ValueError:
         pass
+    try:
+        profile_after = profile_path.read_bytes() if profile_path.is_file() else None
+    except OSError:
+        profile_after = None
+    if refresh_changed and profile_before == profile_after:
+        _note_refresh_unchanged(refresh_stats)
+    else:
+        written.append(".hive/project.json")
     deploy_unified_vendor_artifacts(
         source_paths.root,
         target,
@@ -1162,13 +1334,19 @@ def deploy_agent_handoff_scaffold(
         written=written,
         warnings=warnings,
         cl_runtime=resolved_cl_runtime,
+        refresh_changed=refresh_changed,
+        refresh_stats=refresh_stats,
     )
-    if requires_cursor_plugin(resolved_cl_runtime):
+    if requires_ide_plugin(resolved_cl_runtime):
+        # Vendor overlay deploy already copied these hooks and counted them.
+        # A second stats pass made Update's unchanged total count the hook twice.
         _copy_cursor_workspace_plugin_hooks(
             target,
             force=force,
             written=written,
             warnings=warnings,
+            refresh_changed=refresh_changed,
+            refresh_stats=None,
         )
     _install_bug_hunt_artifacts(target, force=force, written=written, warnings=warnings)
     return sorted(set(written)), warnings

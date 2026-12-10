@@ -5,16 +5,23 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from hive_planner.text_files import read_text_lf as _read_text
+
 ROSETTA_NAV_HEADING = "## Agent navigation (Rosetta Stone)"
 ROSETTA_NAV_MARKER = "<!-- ROSETTA-NAV -->"
 AGENTS_ROSETTA_HEADING = "## Planning Rosetta Stone"
 
 
+def _visible_lines(text: str) -> str:
+    """Text outside fenced examples."""
+    from hive_planner.spec_drift import _unfenced_lines
+
+    return "".join(line for _pos, line in _unfenced_lines(text))
+
+
 def has_rosetta_navigation(text: str) -> bool:
-    if ROSETTA_NAV_MARKER in text or ROSETTA_NAV_HEADING in text:
-        return True
-    lowered = text.lower()
-    return "planning rosetta stone" in lowered and "agent navigation" in lowered
+    visible = _visible_lines(text)
+    return ROSETTA_NAV_MARKER in visible or ROSETTA_NAV_HEADING in visible
 
 
 def spec_navigation_block(feature: str) -> str:
@@ -132,7 +139,10 @@ def inject_after_header(text: str, block: str) -> str:
 def ensure_file_rosetta_navigation(path: Path, block: str) -> bool:
     if not path.is_file():
         return False
-    text = path.read_text(encoding="utf-8", errors="replace")
+    try:
+        text = _read_text(path)
+    except (OSError, UnicodeError):
+        return False
     updated = inject_after_header(text, block)
     if updated == text:
         return False
@@ -145,12 +155,18 @@ def ensure_handoff_rosetta_navigation(
     feature: str,
     *,
     promoted_layers: set[str] | None = None,
+    skip: set[str] | None = None,
 ) -> list[str]:
-    """Patch promoted handoff files with Rosetta navigation when missing."""
+    """Patch promoted handoff files with Rosetta navigation when missing.
+
+    ``skip`` holds repo-relative paths Update must not rewrite, including a
+    customized example tasks file that was left in place.
+    """
     from hive_planner.config import RepoPaths
 
     root: RepoPaths = paths
     patched: list[str] = []
+    skipped = skip or set()
     layers = promoted_layers or set()
     spec_dir = root.root / "docs" / "specs" / feature
     checks: list[tuple[Path, str]] = [
@@ -167,15 +183,18 @@ def ensure_handoff_rosetta_navigation(
     if "macro" in layers:
         checks.append((root.root / "docs" / "delta" / "10_macro.md", delta_layer_navigation_block("macro")))
     for path, block in checks:
+        rel = path.relative_to(root.root).as_posix()
+        if rel in skipped:
+            continue
         if ensure_file_rosetta_navigation(path, block):
-            patched.append(path.relative_to(root.root).as_posix())
+            patched.append(rel)
     return patched
 
 
 def agents_has_rosetta_section(text: str) -> bool:
     match = re.search(
         rf"^{re.escape(AGENTS_ROSETTA_HEADING)}[^\n]*\n(.*?)(?=^## |\Z)",
-        text,
+        _visible_lines(text),
         re.MULTILINE | re.DOTALL,
     )
     if not match:
@@ -204,7 +223,11 @@ def missing_handoff_rosetta_navigation(paths, feature: str) -> list[str]:
         path = root.root / rel
         if not path.is_file():
             continue
-        text = path.read_text(encoding="utf-8", errors="replace")
+        try:
+            text = _read_text(path)
+        except (OSError, UnicodeError):
+            missing.append(f"{rel} could not be read")
+            continue
         if not has_rosetta_navigation(text):
             missing.append(f"{rel} missing Rosetta navigation")
     return missing

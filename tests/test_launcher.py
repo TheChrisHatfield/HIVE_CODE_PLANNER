@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import io
 import inspect
 import json
 from pathlib import Path
 from unittest.mock import patch
 import subprocess
 import sys
+import zipfile
 
 import pytest
 
@@ -20,10 +22,12 @@ from hive_planner.rosetta_nav import (
 
 
 def _write_handoff_bundle(project: Path, feature: str) -> None:
+    from hive_planner.spec_drift import SPEC_CREATION_SPEC_TAIL, SPEC_CREATION_TASKS_TAIL
+
     spec_dir = project / "docs" / "specs" / feature
     spec_dir.mkdir(parents=True, exist_ok=True)
     (spec_dir / "spec.md").write_text(
-        inject_after_header("# Spec\n\n", spec_navigation_block(feature)),
+        inject_after_header("# Spec\n\n", spec_navigation_block(feature)) + SPEC_CREATION_SPEC_TAIL,
         encoding="utf-8",
     )
     (spec_dir / "plan.md").write_text(
@@ -31,7 +35,7 @@ def _write_handoff_bundle(project: Path, feature: str) -> None:
         encoding="utf-8",
     )
     (spec_dir / "tasks.md").write_text(
-        inject_after_header("# Tasks\n\n", tasks_navigation_block(feature)),
+        inject_after_header("# Tasks\n\n", tasks_navigation_block(feature)) + SPEC_CREATION_TASKS_TAIL,
         encoding="utf-8",
     )
     micro = project / "docs" / "delta" / "20_micro"
@@ -111,6 +115,7 @@ from hive_planner.launcher.service import (
     run_cartridge_load_sources,
     run_cartridge_translate,
     run_deploy_agent_handoff,
+    run_update_linked_repo,
     cartridge_load_needs_feature,
     cartridge_load_will_promote,
     summarize_project,
@@ -223,7 +228,7 @@ def test_hidden_subprocess_kwargs_on_windows(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr("hive_planner.launcher.service.sys.platform", "win32")
     kwargs = _hidden_subprocess_kwargs()
     assert kwargs["creationflags"] == subprocess.CREATE_NO_WINDOW
-    assert kwargs["startupinfo"].wShowWindow == subprocess.SW_HIDE
+    assert "startupinfo" not in kwargs
 
 
 def test_probe_python_uses_hidden_subprocess(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -375,6 +380,23 @@ def test_file_uri_to_path_keeps_unc_and_wsl_hosts() -> None:
         == r"\\wsl.localhost\Ubuntu\home\you\app"
     )
     assert file_uri_to_path("file://localhost/C:/Users/you") == "C:/Users/you"
+
+
+def test_pick_hive_bootstrap_target_prefers_hive_root_over_an_empty_folder(tmp_path: Path) -> None:
+    parent = tmp_path / "workspace"
+    parent.mkdir()
+    empty = parent / "empty"
+    empty.mkdir()
+    project = parent / "project"
+    project.mkdir()
+    (project / "START_HERE.md").write_text("# start\n", encoding="utf-8")
+    workspace_file = parent / "app.code-workspace"
+    workspace_file.write_text(
+        json.dumps({"folders": [{"path": "empty"}, {"path": "project"}]}),
+        encoding="utf-8",
+    )
+
+    assert pick_hive_bootstrap_target(workspace_file) == project.resolve()
 
 
 def test_pick_hive_bootstrap_target_skips_multi_root_parent(tmp_path: Path) -> None:
@@ -724,7 +746,7 @@ def test_open_in_cursor_errors_when_cursor_missing(tmp_path: Path, monkeypatch: 
     monkeypatch.setattr("hive_planner.launcher.service.find_cursor_executable", lambda _config=None: None)
     result = open_in_cursor(project)
     assert result["ok"] is False
-    assert "Cursor not found" in result["error"]
+    assert "IDE not found" in result["error"]
 
 
 def test_find_cursor_executable_uses_config_override(tmp_path: Path) -> None:
@@ -956,9 +978,11 @@ def test_run_project_ci_check_patches_legacy_handoff_navigation(tmp_path: Path) 
     )
     spec_dir = project / "docs" / "specs" / feature
     spec_dir.mkdir(parents=True)
-    (spec_dir / "spec.md").write_text("# Spec\n", encoding="utf-8")
+    from hive_planner.spec_drift import SPEC_CREATION_SPEC_TAIL, SPEC_CREATION_TASKS_TAIL
+
+    (spec_dir / "spec.md").write_text("# Spec\n" + SPEC_CREATION_SPEC_TAIL, encoding="utf-8")
     (spec_dir / "plan.md").write_text("# Plan\n", encoding="utf-8")
-    (spec_dir / "tasks.md").write_text("# Tasks\n", encoding="utf-8")
+    (spec_dir / "tasks.md").write_text("# Tasks\n" + SPEC_CREATION_TASKS_TAIL, encoding="utf-8")
     micro = project / "docs" / "delta" / "20_micro"
     micro.mkdir(parents=True)
     (micro / f"{feature}.md").write_text("# Micro\n", encoding="utf-8")
@@ -1001,6 +1025,187 @@ def test_run_cartridge_load_sources_copies_ingests_and_emits(tmp_path: Path) -> 
     assert (project / "cartridge" / "manifest.json").is_file()
     assert (project / "cartridge" / "source-context.md").is_file()
     assert "mark_draft" not in result
+
+
+def test_run_cartridge_load_sources_accepts_github_source_url(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = _minimal_hive_project(tmp_path / "proj")
+
+    def fake_download(_url: str, destination: Path) -> list[Path]:
+        downloaded = destination / "repository" / "reference-main" / "docs" / "README.md"
+        downloaded.parent.mkdir(parents=True)
+        downloaded.write_text("# GitHub reference\n", encoding="utf-8")
+        return [downloaded]
+
+    monkeypatch.setattr(
+        "hive_planner.launcher.service.download_github_source_files",
+        fake_download,
+    )
+
+    result = run_cartridge_load_sources(
+        project,
+        [],
+        "my-feature",
+        github_url="https://github.com/example/reference",
+    )
+
+    assert result["ok"] is True
+    assert result["copied"] == [
+        "context-library/sources/github/example/reference/docs/README.md"
+    ]
+    assert (
+        project / "context-library" / "sources" / "github" / "example" / "reference" / "docs" / "README.md"
+    ).is_file()
+    document_index = json.loads(
+        (project / "context-library" / "indexes" / "document-index.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert any(
+        document.get("source_path") == "context-library/sources/github/example/reference/docs/README.md"
+        for document in document_index["documents"]
+    )
+
+
+def test_run_cartridge_load_sources_accepts_multiple_github_urls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = _minimal_hive_project(tmp_path / "proj")
+
+    def fake_download(url: str, destination: Path) -> list[Path]:
+        repository = url.rsplit("/", 1)[-1]
+        downloaded = destination / "repository" / f"{repository}-main" / "docs" / "README.md"
+        downloaded.parent.mkdir(parents=True)
+        downloaded.write_text(f"# {repository}\n", encoding="utf-8")
+        return [downloaded]
+
+    monkeypatch.setattr(
+        "hive_planner.launcher.service.download_github_source_files",
+        fake_download,
+    )
+
+    result = run_cartridge_load_sources(
+        project,
+        [],
+        "my-feature",
+        github_urls=[
+            "https://github.com/example/first",
+            "https://github.com/example/second",
+        ],
+    )
+
+    assert result["ok"] is True
+    assert sorted(result["copied"]) == [
+        "context-library/sources/github/example/first/docs/README.md",
+        "context-library/sources/github/example/second/docs/README.md",
+    ]
+
+
+def test_run_cartridge_load_sources_rejects_missing_source_inputs(tmp_path: Path) -> None:
+    project = _minimal_hive_project(tmp_path / "proj")
+
+    result = run_cartridge_load_sources(project, [], "my-feature")
+
+    assert result == {
+        "ok": False,
+        "error": "Choose source files or enter a GitHub repository URL.",
+    }
+
+
+def test_download_github_source_files_extracts_supported_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hive_planner.launcher import service
+
+    archive_buffer = io.BytesIO()
+    with zipfile.ZipFile(archive_buffer, "w") as archive:
+        archive.writestr("reference-main/README.md", "# Reference\n")
+        archive.writestr("reference-main/notes.txt", "notes")
+        archive.writestr("reference-main/.github/workflow.md", "skip")
+    responses = [
+        json.dumps({"default_branch": "main"}).encode("utf-8"),
+        archive_buffer.getvalue(),
+    ]
+
+    class _Response:
+        def __init__(self, payload: bytes) -> None:
+            self.payload = payload
+            self.position = 0
+
+        def __enter__(self) -> "_Response":
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self, _limit: int = -1) -> bytes:
+            if _limit < 0:
+                chunk = self.payload[self.position :]
+                self.position = len(self.payload)
+                return chunk
+            chunk = self.payload[self.position : self.position + _limit]
+            self.position += len(chunk)
+            return chunk
+
+    monkeypatch.setattr(
+        "urllib.request.urlopen",
+        lambda *_args, **_kwargs: _Response(responses.pop(0)),
+    )
+
+    files = service.download_github_source_files(
+        "https://github.com/example/reference",
+        tmp_path / "github",
+    )
+
+    assert {path.name for path in files} == {"README.md", "notes.txt"}
+    assert (tmp_path / "github" / "repository" / "reference-main" / "README.md").is_file()
+
+
+def test_download_github_source_files_rejects_extraction_bomb(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hive_planner.launcher import service
+
+    archive_buffer = io.BytesIO()
+    with zipfile.ZipFile(archive_buffer, "w") as archive:
+        archive.writestr("reference-main/notes.txt", "1234")
+    responses = [
+        json.dumps({"default_branch": "main"}).encode("utf-8"),
+        archive_buffer.getvalue(),
+    ]
+
+    class _Response:
+        def __init__(self, payload: bytes) -> None:
+            self.payload = payload
+            self.position = 0
+
+        def __enter__(self) -> "_Response":
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self, _limit: int = -1) -> bytes:
+            if _limit < 0:
+                chunk = self.payload[self.position :]
+                self.position = len(self.payload)
+                return chunk
+            chunk = self.payload[self.position : self.position + _limit]
+            self.position += len(chunk)
+            return chunk
+
+    monkeypatch.setattr(
+        "urllib.request.urlopen",
+        lambda *_args, **_kwargs: _Response(responses.pop(0)),
+    )
+    monkeypatch.setattr(service, "GITHUB_ARCHIVE_MAX_EXTRACTED_BYTES", 3)
+
+    with pytest.raises(ValueError, match="extraction limit"):
+        service.download_github_source_files(
+            "https://github.com/example/reference",
+            tmp_path / "github",
+        )
 
 
 def test_run_cartridge_load_sources_warns_when_staged_chunks_unembedded(tmp_path: Path) -> None:
@@ -1160,6 +1365,71 @@ def test_run_cartridge_import_folder_copies_cartridge_tree(tmp_path: Path) -> No
     assert (project / "cartridge" / "manifest.json").is_file()
 
 
+def test_utf16_manifest_keeps_its_feature_on_import(tmp_path: Path) -> None:
+    project = _minimal_hive_project(tmp_path / "proj")
+    external = tmp_path / "external-cartridge"
+    external.mkdir()
+    (external / "holistic.md").write_text("# Holistic\n", encoding="utf-8")
+    (external / "manifest.json").write_text(
+        '{"features":["kept-feature"]}\n',
+        encoding="utf-16",
+    )
+
+    result = run_cartridge_import_folder(project, external, promote=True)
+
+    assert result["ok"] is True
+    assert result["feature"] == "kept-feature"
+    stored = (project / "cartridge" / "manifest.json").read_text(encoding="utf-8")
+    assert "kept-feature" in stored
+
+
+def test_cartridge_import_does_not_loop_on_a_directory_junction(tmp_path: Path) -> None:
+    project = _minimal_hive_project(tmp_path / "proj")
+    external = tmp_path / "external-cartridge"
+    nested = external / "notes"
+    nested.mkdir(parents=True)
+    (external / "manifest.json").write_text('{"schema_version":"cartridge.v1"}\n', encoding="utf-8")
+    (nested / "holistic.md").write_text("# Holistic\n", encoding="utf-8")
+    link = external / "again"
+    created = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(link), str(external)],
+        capture_output=True,
+        text=True,
+    )
+    if created.returncode != 0:
+        pytest.skip("directory junction is not permitted")
+
+    result = run_cartridge_import_folder(project, external, promote=False)
+
+    assert result["ok"] is True
+    assert result["written"] == ["manifest.json", "notes/holistic.md"]
+    assert not (project / "cartridge" / "again").exists()
+
+
+def test_cartridge_import_skips_a_junction_to_another_folder(tmp_path: Path) -> None:
+    project = _minimal_hive_project(tmp_path / "proj")
+    external = tmp_path / "external-cartridge"
+    external.mkdir()
+    (external / "holistic.md").write_text("# Holistic\n", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.md").write_text("# Secret\n", encoding="utf-8")
+    link = external / "jump"
+    created = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(link), str(outside)],
+        capture_output=True,
+        text=True,
+    )
+    if created.returncode != 0:
+        pytest.skip("directory junction is not permitted")
+
+    result = run_cartridge_import_folder(project, external, promote=False)
+
+    assert result["ok"] is True
+    assert result["written"] == ["holistic.md"]
+    assert not (project / "cartridge" / "secret.md").exists()
+
+
 def test_run_cartridge_import_folder_fails_when_all_files_exist(tmp_path: Path) -> None:
     project = _minimal_hive_project(tmp_path / "proj")
     external = tmp_path / "external-cartridge"
@@ -1205,7 +1475,7 @@ def test_run_cartridge_load_sources_rejects_invalid_feature(tmp_path: Path) -> N
     source = tmp_path / "notes.md"
     source.write_text("# x\n", encoding="utf-8")
 
-    result = run_cartridge_load_sources(project, [source], "Bad Feature")
+    result = run_cartridge_load_sources(project, [source], "bad/feature")
 
     assert result["ok"] is False
     assert "Invalid feature" in result["error"]
@@ -1366,6 +1636,51 @@ def _hive_planner_source(tmp_path: Path) -> Path:
     return root
 
 
+def test_update_leaves_customized_example_tasks_and_lists_it_kept(tmp_path: Path) -> None:
+    hive_root = _hive_planner_source(tmp_path)
+    project = _minimal_hive_project(tmp_path / "proj")
+    tasks = project / "docs" / "specs" / "example-feature" / "tasks.md"
+    tasks.parent.mkdir(parents=True)
+    custom = "# Custom tasks\n\nThis project replaced the example.\n"
+    tasks.write_text(custom, encoding="utf-8")
+
+    result = run_update_linked_repo(project, hive_planner_root=hive_root)
+
+    rel = "docs/specs/example-feature/tasks.md"
+    assert tasks.read_text(encoding="utf-8") == custom
+    assert rel not in (result.get("files_written") or [])
+    assert rel in (result.get("files_kept") or [])
+
+
+def test_headless_update_does_not_list_unchanged_project_json(tmp_path: Path) -> None:
+    hive_root = _hive_planner_source(tmp_path)
+    project = _minimal_hive_project(tmp_path / "proj")
+
+    first = run_update_linked_repo(project, hive_planner_root=hive_root, cl_runtime="headless")
+    assert first.get("ok") is True or first.get("error")
+    profile = (project / ".hive" / "project.json").read_bytes()
+
+    second = run_update_linked_repo(project, hive_planner_root=hive_root, cl_runtime="headless")
+
+    assert (project / ".hive" / "project.json").read_bytes() == profile
+    assert ".hive/project.json" not in (second.get("files_written") or [])
+
+
+def test_deploy_still_appends_wiring_audit_when_example_tasks_lack_it(tmp_path: Path) -> None:
+    from hive_planner.cartridge_promote import TASKS_WIRING_AUDIT_HEADING
+
+    hive_root = _hive_planner_source(tmp_path)
+    project = _minimal_hive_project(tmp_path / "proj")
+    tasks = project / "docs" / "specs" / "example-feature" / "tasks.md"
+    tasks.parent.mkdir(parents=True)
+    tasks.write_text("# Custom tasks\n\nNo checklist yet.\n", encoding="utf-8")
+
+    result = run_deploy_agent_handoff(project, hive_planner_root=hive_root, force=False)
+
+    assert TASKS_WIRING_AUDIT_HEADING in tasks.read_text(encoding="utf-8")
+    assert "docs/specs/example-feature/tasks.md" in (result.get("files_written") or [])
+
+
 def test_run_deploy_agent_handoff_ok_when_unified_complete(tmp_path: Path) -> None:
     hive_root = _hive_planner_source(tmp_path)
     project = _minimal_hive_project(tmp_path / "proj")
@@ -1374,7 +1689,7 @@ def test_run_deploy_agent_handoff_ok_when_unified_complete(tmp_path: Path) -> No
 
     assert result["ok"] is True
     assert result.get("error") is None
-    assert result.get("cl_runtime") == "cursor"
+    assert result.get("cl_runtime") == "ide"
     assert (project / "spec-kit-agent-integration.md").is_file()
     assert (project / ".cursor" / "commands" / "bug-hunt.md").is_file()
     assert (project / ".cursor" / "rules" / "bug-hunt.mdc").is_file()
@@ -1548,12 +1863,50 @@ def test_app_registers_controls_tab() -> None:
     assert "notebook.select(1)" not in open_fn
 
 
+def test_controls_execute_tab_sits_on_loop_header() -> None:
+    from hive_planner.launcher.chat_target import execute_controls, outcome_text
+
+    source = Path(__file__).resolve().parents[1] / "src" / "hive_planner" / "launcher" / "app.py"
+    text = source.read_text(encoding="utf-8")
+    mount = text.split("def _mount_controls_instance", 1)[1].split("\n    def ", 1)[0]
+    actions_at = mount.index("actions = tk.Frame")
+    assert mount.index("tab_row = tk.Frame") < actions_at
+    assert mount.index("loop_row = tk.Frame") < mount.index("tab_row = tk.Frame")
+    assert mount.index('text="Tab"') < actions_at
+    assert mount.index('text="Command"') < mount.index('text="Tab"')
+    tab_pack = mount[mount.index("tab_entry = tk.Entry") : actions_at]
+    assert "expand=True" in tab_pack
+    assert 'relief="solid"' in tab_pack
+    assert mount.index('"Execute"') > actions_at
+    handler = text.split("def _on_controls_execute", 1)[1].split("\n    def ", 1)[0]
+    assert "execute_controls" in handler
+    assert "state.vscdb" not in handler
+    assert "TclError" in handler
+    assert "_alias_primary_controls_instance" not in handler
+
+    class Fake:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str]] = []
+
+        def deliver(self, name: str, repo: Path, phrase: str) -> str:
+            self.calls.append((name, phrase))
+            return "not_found"
+
+    fake = Fake()
+    repo = Path("repo")
+    assert execute_controls("Bug hunt", "", repo, fake) == "not_found"
+    assert execute_controls("CodeSpec", "Hive face", repo, fake) == "not_found"
+    assert fake.calls == [("", "bug hunt"), ("Hive face", "code spec")]
+    assert outcome_text("not_found") == "not found"
+    assert outcome_text("already_generating") != outcome_text("sent")
+
+
 def test_loop_install_failures_update_controls_last() -> None:
     source = Path(__file__).resolve().parents[1] / "src" / "hive_planner" / "launcher" / "app.py"
     text = source.read_text(encoding="utf-8")
     assert "def _controls_action_failed" in text
     helper = text.split("def _controls_action_failed", 1)[-1].split("    def ", 1)[0]
-    assert "_set_controls_last" in helper
+    assert "_write_block_last" in helper
     for name in (
         "_bug_hunt_install_done",
         "_agnostic_loop_install_done",
@@ -1596,6 +1949,30 @@ def test_resolved_loop_command_rejects_pairs_from_another_loop() -> None:
     assert HivePlannerApp.normalize_controls_loop("CODESPEC") == "CodeSpec"
     assert HivePlannerApp.normalize_controls_loop("CodeSpec") == "CodeSpec"
     assert HivePlannerApp.normalize_controls_loop("bug hunt") == "Bug hunt"
+    assert HivePlannerApp.normalize_controls_loop("hive loop kit") == "Agnostic loop"
+    assert HivePlannerApp.normalize_controls_loop("agnostic loop") == "Agnostic loop"
+
+
+def test_codespec_install_target_leaves_another_loop_in_place() -> None:
+    """Install CodeSpec must not turn a Bug hunt block into CodeSpec."""
+    from hive_planner.launcher.app import HivePlannerApp
+
+    class _Var:
+        def __init__(self, value: str) -> None:
+            self.value = value
+
+        def get(self) -> str:
+            return self.value
+
+    app = HivePlannerApp.__new__(HivePlannerApp)
+    bug = {"loop": _Var("Bug hunt")}
+    codespec = {"loop": _Var("CodeSpec")}
+    app._controls_instances = [bug]
+    assert app._codespec_controls_instance() is None
+    app._controls_instances = [bug, codespec]
+    assert app._codespec_controls_instance() is codespec
+    app._controls_instances = [codespec]
+    assert app._codespec_controls_instance() is codespec
 
 
 def test_codespec_install_button_runs_enable_through_block_run() -> None:
@@ -1635,6 +2012,145 @@ def test_codespec_step_list_reads_the_workspace_folder(tmp_path: Path) -> None:
     assert text.startswith("One-pack steps")
     assert "1. Coordinator implements — now" in text
     assert "waiting" in codespec_progress_text(workspace, "4-pack")
+
+
+def test_codespec_failure_marks_only_the_block_that_ran() -> None:
+    """A 4-pack block's reviewer handoff must not stop the 1-pack block."""
+    from hive_planner.launcher.app import HivePlannerApp
+
+    class _Var:
+        def __init__(self, value: str) -> None:
+            self.value = value
+
+        def get(self) -> str:
+            return self.value
+
+        def set(self, value: str) -> None:
+            self.value = value
+
+    class _Label:
+        def pack_forget(self) -> None:
+            return None
+
+        def winfo_ismapped(self) -> int:
+            return 1
+
+        def pack(self, **_kwargs) -> None:
+            return None
+
+    primary = {
+        "loop": _Var("CodeSpec"),
+        "impl_pack": _Var("1-pack"),
+        "steps": _Var(""),
+        "steps_label": _Label(),
+    }
+    second = {
+        "loop": _Var("CodeSpec"),
+        "impl_pack": _Var("4-pack"),
+        "steps": _Var(""),
+        "steps_label": _Label(),
+    }
+    app = HivePlannerApp.__new__(HivePlannerApp)
+    app.config = type("Config", (), {"active_project": ""})()
+    app.controls_impl_pack = primary["impl_pack"]
+    app._controls_instances = [primary, second]
+    app._controls_result_instance = second
+    app._queue_home_log = lambda *_args, **_kwargs: None  # type: ignore[method-assign]
+    app._set_controls_last = lambda *_args, **_kwargs: None  # type: ignore[method-assign]
+    app._refresh_home_dashboard = lambda **_kwargs: None  # type: ignore[method-assign]
+
+    callback = app._loop_gate_for_current_block()
+    app._controls_result_instance = primary
+    callback({"ok": False, "error": "handoff failed", "action": "handoff", "role": "reviewer"})
+
+    assert "stopped" not in primary["steps"].value
+    assert "One-pack steps" in primary["steps"].value
+
+
+def test_codespec_result_line_stays_on_the_block_that_ran() -> None:
+    """A finished command on the second block must not replace the first block's result line."""
+    from hive_planner.launcher.app import HivePlannerApp
+
+    class _Var:
+        def __init__(self, value: str) -> None:
+            self.value = value
+
+        def get(self) -> str:
+            return self.value
+
+        def set(self, value: str) -> None:
+            self.value = value
+
+    class _Label:
+        def pack_forget(self) -> None:
+            return None
+
+        def winfo_ismapped(self) -> int:
+            return 1
+
+        def pack(self, **_kwargs) -> None:
+            return None
+
+    primary = {
+        "loop": _Var("CodeSpec"),
+        "impl_pack": _Var("1-pack"),
+        "last": _Var("first still waiting"),
+        "steps": _Var(""),
+        "steps_label": _Label(),
+    }
+    second = {
+        "loop": _Var("CodeSpec"),
+        "impl_pack": _Var("4-pack"),
+        "last": _Var(""),
+        "steps": _Var(""),
+        "steps_label": _Label(),
+    }
+    app = HivePlannerApp.__new__(HivePlannerApp)
+    app.config = type("Config", (), {"active_project": ""})()
+    app.controls_impl_pack = primary["impl_pack"]
+    app.controls_last = primary["last"]
+    app._controls_instances = [primary, second]
+    app._queue_home_log = lambda *_args, **_kwargs: None  # type: ignore[method-assign]
+    app._refresh_home_dashboard = lambda **_kwargs: None  # type: ignore[method-assign]
+    app._set_controls_last = lambda text: primary["last"].set(text)  # type: ignore[method-assign]
+
+    app._log_loop_gate(
+        {"ok": True, "action": "handoff", "role": "reviewer"},
+        second,
+    )
+
+    assert second["last"].value
+    assert primary["last"].value == "first still waiting"
+
+
+def test_bug_hunt_status_line_stays_on_the_block_that_ran() -> None:
+    """A bug-hunt status result from the second block must not replace the first block's line."""
+    from hive_planner.launcher.app import HivePlannerApp
+
+    class _Var:
+        def __init__(self, value: str) -> None:
+            self.value = value
+
+        def get(self) -> str:
+            return self.value
+
+        def set(self, value: str) -> None:
+            self.value = value
+
+    primary = {"last": _Var("first still waiting")}
+    second = {"last": _Var("")}
+    app = HivePlannerApp.__new__(HivePlannerApp)
+    app.controls_last = primary["last"]
+    app._controls_result_instance = second
+    app._queue_home_log = lambda *_args, **_kwargs: None  # type: ignore[method-assign]
+    app._refresh_home_dashboard = lambda **_kwargs: None  # type: ignore[method-assign]
+
+    callback = app._bind_controls_writer(app._log_controls_result)
+    app._controls_result_instance = primary
+    callback({"ok": True, "installed": True, "action": "bug-hunt-status", "root": r"D:\proj"})
+
+    assert second["last"].value == r"Bug hunt: installed in D:\proj"
+    assert primary["last"].value == "first still waiting"
 
 
 def test_controls_caption_summarizes_each_loop() -> None:
@@ -1717,7 +2233,10 @@ def test_sync_controls_clears_last_line_when_active_repo_changes() -> None:
     app.controls_last = _Var("Starting implementation loop…")
     app.controls_impl_feature = _Var("oldfeat")
     block_last = _Var("CodeSpec: ready=True")
-    app._controls_instances = [{"impl_feature": _Var("kept"), "last": block_last}]
+    execute_outcome = _Var("not found")
+    app._controls_instances = [
+        {"impl_feature": _Var("kept"), "last": block_last, "execute_outcome": execute_outcome}
+    ]
     app._controls_link_key = "old"
     app._active_link_key = lambda: "new"  # type: ignore[method-assign]
     app._active_feature_label = lambda: "newfeat"  # type: ignore[method-assign]
@@ -1727,6 +2246,7 @@ def test_sync_controls_clears_last_line_when_active_repo_changes() -> None:
     assert app.controls_impl_feature.get() == "newfeat"
     assert app._controls_instances[0]["impl_feature"].get() == "newfeat"
     assert block_last.get() == ""
+    assert execute_outcome.get() == ""
     app.controls_last.set("Running…")
     app._sync_controls_for_active()
     assert app.controls_last.get() == "Running…"
@@ -1855,6 +2375,8 @@ def test_bug_hunt_install_done_logs_chat_trigger() -> None:
         {"ok": True, "files_written": [], "iterations": 50, "pause_seconds": 10}
     )
     assert any("already current" in line for line in lines)
+    assert any("50 committed fixes" in line for line in lines)
+    assert any("10s pause" in line for line in lines)
     assert not any("0 file(s)" in line for line in lines)
 
 
@@ -1890,6 +2412,57 @@ def test_on_bug_hunt_install_sends_workspace_link_to_service(
     assert sent == [workspace]
     assert any("folder" in line.lower() for line in lines)
     assert not any("Bug hunt enabled" in line for line in lines)
+
+
+def test_on_update_linked_repo_sends_active_project_to_update_service(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hive_planner.launcher.app import HivePlannerApp
+
+    project = tmp_path / "linked-project"
+    hive_root = tmp_path / "hive-planner"
+    config = LauncherConfig(
+        active_project=str(project),
+        hive_planner_root=str(hive_root),
+    )
+    sent: dict[str, object] = {}
+    lines: list[str] = []
+
+    monkeypatch.setattr("hive_planner.launcher.app.load_config", lambda: config)
+    monkeypatch.setattr(
+        "hive_planner.launcher.app.resolve_linked_project_root",
+        lambda _path: project,
+    )
+
+    def fake_update(root: Path, *, hive_planner_root: Path) -> dict:
+        sent["project_root"] = root
+        sent["hive_planner_root"] = hive_planner_root
+        return {"ok": True, "refresh_changed": True, "files_written": []}
+
+    monkeypatch.setattr("hive_planner.launcher.app.run_update_linked_repo", fake_update)
+    app = HivePlannerApp.__new__(HivePlannerApp)
+    app.config = config
+    app._start_home_action = lambda message: lines.append(str(message))  # type: ignore[method-assign]
+    app._queue_home_log = lambda message: lines.append(str(message))  # type: ignore[method-assign]
+    app._refresh_home_dashboard = lambda **_kwargs: None  # type: ignore[method-assign]
+    app._project_done_callback = lambda _label, on_done: on_done  # type: ignore[method-assign]
+    app._run_bg = lambda work, done: done(work())  # type: ignore[method-assign]
+
+    app._on_update_linked_repo()
+
+    assert sent == {
+        "project_root": project,
+        "hive_planner_root": hive_root.resolve(),
+    }
+    assert any("Comparing the linked project" in line for line in lines)
+
+
+def test_sources_home_action_opens_unified_loader_with_github_support() -> None:
+    from hive_planner.launcher.app import HivePlannerApp
+
+    app = HivePlannerApp.__new__(HivePlannerApp)
+
+    assert app._home_action_command("load_sources") == app._on_load_cartridge
 
 
 def test_sync_controls_command_choices_without_command_var() -> None:
@@ -1964,6 +2537,7 @@ def test_on_bug_hunt_install_rejects_out_of_range_iterations(monkeypatch: pytest
     assert started == []
     assert shown
     assert "1" in shown[0][1] and "200" in shown[0][1]
+    assert "iterations" not in shown[0][1].lower()
 
 
 def test_controls_iterations_accept_a_whole_decimal(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2004,6 +2578,7 @@ def test_controls_pause_blank_is_ten_zero_skips_and_garbage_warns(
     app.controls_bug_pause = type("Var", (), {"get": lambda self: "-3"})()
     assert app._controls_bug_hunt_pause() is None
     assert shown and "Pause seconds" in shown[0][0]
+    assert "0 or greater" in shown[0][1]
 
 
 def test_on_bug_hunt_install_warns_when_no_project(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2154,10 +2729,102 @@ def test_deploy_handoff_done_logs_partial_work_when_validation_fails() -> None:
 
     joined = "\n".join(app._pending_home_log)
     assert "Partial deploy" in joined
+    assert "Partial update" not in joined
     assert "missing: docs/cl-spec-integration.md" in joined
     assert "template warning" in joined
     assert "Rosetta navigation" in joined
     assert "Agent handoff deployed" not in joined
+
+
+def test_deploy_handoff_done_logs_partial_update_when_refresh_fails() -> None:
+    from hive_planner.launcher.app import HivePlannerApp
+
+    app = HivePlannerApp.__new__(HivePlannerApp)
+    app._pending_home_log = []
+    app._refresh_home_dashboard = lambda **_k: None  # type: ignore[method-assign]
+
+    app._deploy_handoff_done(
+        {
+            "ok": False,
+            "refresh_changed": True,
+            "error": "Unified handoff incomplete",
+            "files_written": ["docs/cl-spec-integration.md"],
+            "files_kept": ["docs/specs/example-feature/tasks.md"],
+        }
+    )
+
+    joined = "\n".join(app._pending_home_log)
+    assert "Partial update" in joined
+    assert "Partial deploy" not in joined
+    assert "Kept 1 customized seed file(s)." in joined
+    assert "kept: docs/specs/example-feature/tasks.md" in joined
+
+
+def test_deploy_handoff_done_does_not_call_kept_files_a_match() -> None:
+    from hive_planner.launcher.app import HivePlannerApp
+
+    app = HivePlannerApp.__new__(HivePlannerApp)
+    app._pending_home_log = []
+    app._refresh_home_dashboard = lambda **_k: None  # type: ignore[method-assign]
+
+    app._deploy_handoff_done(
+        {
+            "ok": True,
+            "refresh_changed": True,
+            "files_written": [],
+            "files_kept": ["docs/specs/example-feature/tasks.md"],
+            "files_unchanged": 3,
+        }
+    )
+
+    joined = "\n".join(app._pending_home_log)
+    assert "already matches" not in joined
+    assert "No Hive-owned files differed. Customized seeds were left in place." in joined
+    assert "kept: docs/specs/example-feature/tasks.md" in joined
+    assert "Left 3 file(s) unchanged" in joined
+
+
+def test_deploy_handoff_done_does_not_call_repaired_files_a_match() -> None:
+    from hive_planner.launcher.app import HivePlannerApp
+
+    app = HivePlannerApp.__new__(HivePlannerApp)
+    app._pending_home_log = []
+    app._refresh_home_dashboard = lambda **_k: None  # type: ignore[method-assign]
+
+    app._deploy_handoff_done(
+        {
+            "ok": True,
+            "refresh_changed": True,
+            "files_written": [],
+            "files_kept": [],
+            "files_unchanged": 2,
+            "rosetta_repair": {
+                "detail": "patched navigation in 1 handoff file(s)",
+                "patched": ["docs/delta/00_holistic.md"],
+            },
+        }
+    )
+
+    joined = "\n".join(app._pending_home_log)
+    assert "already matches" not in joined
+    assert "Navigation or AGENTS.md was repaired." in joined
+    assert "patched: docs/delta/00_holistic.md" in joined
+
+    app._pending_home_log.clear()
+    app._deploy_handoff_done(
+        {
+            "ok": True,
+            "refresh_changed": True,
+            "files_written": [],
+            "rosetta_repair": {
+                "detail": "added Planning Rosetta Stone section to AGENTS.md",
+                "patched": [],
+            },
+        }
+    )
+    joined = "\n".join(app._pending_home_log)
+    assert "already matches" not in joined
+    assert "Navigation or AGENTS.md was repaired." in joined
 
 
 def test_create_done_repairs_agents_after_success(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2310,7 +2977,7 @@ def test_run_cartridge_import_invalid_feature_promote_reports_error(tmp_path: Pa
     result = run_cartridge_import_folder(
         project,
         external,
-        feature="Bad Feature",
+        feature="bad/feature",
         promote=True,
     )
 
@@ -2411,20 +3078,14 @@ def test_run_deploy_agent_handoff_includes_vendor_hints_when_incomplete(
     assert any("Verify vendor pins" in hint for hint in result["hints"])
 
 
-def test_load_user_guide_falls_back_when_readme_not_utf8(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from hive_planner.launcher import user_guide as user_guide_mod
+def test_load_user_guide_falls_back_when_readme_not_utf8(tmp_path: Path) -> None:
     from hive_planner.launcher.user_guide import load_user_guide
 
     hive = tmp_path / "hive"
     scripts = hive / "scripts"
     scripts.mkdir(parents=True)
-    (scripts / "README.md").write_bytes(b"\xff\xfe")
+    (scripts / "README.md").write_bytes(b"\xff")
     cfg = LauncherConfig(hive_planner_root=str(hive))
-
-    def _raise_unicode(_self: Path, *_args, **_kwargs) -> str:
-        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
-
-    monkeypatch.setattr(user_guide_mod.Path, "read_text", _raise_unicode)
 
     text = load_user_guide(cfg)
 
@@ -2443,10 +3104,10 @@ def test_load_user_guide_falls_back_when_readme_unreadable(tmp_path: Path, monke
     guide.write_text("# unreadable\n", encoding="utf-8")
     cfg = LauncherConfig(hive_planner_root=str(hive))
 
-    def _raise_oserror(_self: Path, *_args, **_kwargs) -> str:
+    def _raise_oserror(_self: Path, *_args, **_kwargs) -> bytes:
         raise OSError("permission denied")
 
-    monkeypatch.setattr(user_guide_mod.Path, "read_text", _raise_oserror)
+    monkeypatch.setattr(user_guide_mod.Path, "read_bytes", _raise_oserror)
 
     text = load_user_guide(cfg)
 
@@ -2604,8 +3265,12 @@ def test_bug_hunt_prompt_template_keeps_the_loop_moving() -> None:
     assert found is not None
     assert found.prompt.lstrip().startswith("bug hunt")
     assert "Do not ask whether to continue" in found.prompt
+    assert "After the outcome row" not in found.prompt
+    assert "stop hook appends the rank row" in found.prompt
     assert "The stop hook waits the script's pause" in found.prompt
     assert "Enter 0 to skip the wait" in found.prompt
+    assert "The Pause seconds box starts at 10" in found.prompt
+    assert "Leave Pause seconds blank" not in found.prompt
     assert "@.cursor/commands/bug-hunt.md" in found.prompt
     assert "Pause seconds live on a Controls block" in found.prompt
 
@@ -2619,11 +3284,24 @@ def test_format_loop_gate_includes_dirty_paths() -> None:
             "ok": False,
             "error": "unrelated dirty paths block start",
             "dirty": ["notes.txt", "scratch.py"],
+            "feature_scope": ["src/bug_hunt.py"],
+            "related_dirty": ["src/bug_hunt.py"],
+            "unrelated_dirty": ["notes.txt", "scratch.py"],
+            "dirty_confidence": 0.25,
+            "dirty_confidence_tier": "low",
+            "dirty_confidence_reasons": ["human approval is required"],
+            "dirty_auto_start": False,
         }
     )
     assert "ok=False" in text
     assert "notes.txt" in text
     assert "scratch.py" in text
+    assert "feature_scope=src/bug_hunt.py" in text
+    assert "related_dirty=src/bug_hunt.py" in text
+    assert "unrelated_dirty=notes.txt, scratch.py" in text
+    assert "dirty_confidence=0.25" in text
+    assert "dirty_confidence_tier=low" in text
+    assert "dirty_auto_start=False" in text
     assert "unrelated dirty" in text
 
 
@@ -2960,12 +3638,14 @@ def _minimal_unified_project(tmp_path: Path, feature: str = "my-feature") -> Pat
     )
     _write_handoff_bundle(project, feature)
     tasks_path = project / "docs" / "specs" / feature / "tasks.md"
-    tasks_path.write_text(
-        tasks_path.read_text(encoding="utf-8").rstrip()
-        + "\n\n"
-        + _tasks_wiring_audit_block().replace("- [ ]", "- [x]"),
-        encoding="utf-8",
-    )
+    tasks_text = tasks_path.read_text(encoding="utf-8")
+    if "Integration wiring audit" in tasks_text:
+        for line in _tasks_wiring_audit_block().splitlines():
+            if line.startswith("- [ ]"):
+                tasks_text = tasks_text.replace(line, line.replace("- [ ]", "- [x]", 1))
+    else:
+        tasks_text = tasks_text.rstrip() + "\n\n" + _tasks_wiring_audit_block().replace("- [ ]", "- [x]")
+    tasks_path.write_text(tasks_text, encoding="utf-8")
     write_project_profile(project, profile="minimal", project_name="unified-app", agent_handoff_mode=AGENT_HANDOFF_UNIFIED)
     return project
 
@@ -3424,7 +4104,7 @@ def test_clear_new_project_form_resets_name_and_target() -> None:
     assert app.new_git.v is True
     assert app.new_profile.v == "minimal"
     assert app.new_agent_handoff.v == "unified"
-    assert app.new_cl_runtime.v == "cursor"
+    assert app.new_cl_runtime.v == "ide"
 
 
 def test_soft_refresh_updates_status_without_clearing_container(
@@ -4608,7 +5288,7 @@ def test_projects_split_sash_gives_the_workspace_list_a_draggable_pane() -> None
     )[0]
     assert 'hub.pack(fill="both", expand=True)' in source
     assert 'hub_set_active.pack(side="bottom"' in hub_block
-    assert hub_block.index('"Set as active"') < hub_block.index('"Open in Cursor"')
+    assert hub_block.index('"Set as active"') < hub_block.index('"Open in IDE"')
     assert "_fit_hub_blurb" in hub_block
     assert "_on_link_workspace" in source
     assert "_on_select_recent" in source
@@ -4689,11 +5369,34 @@ def test_bind_mousewheel_scrolls_on_enter_and_unbinds_on_destroy() -> None:
     bind_mousewheel(widget, target=widget)
 
     handlers["<Enter>"](None)
-    _dispatch_wheel(type("E", (), {"delta": 120})())
+    assert _dispatch_wheel(type("E", (), {"delta": 120})()) == "break"
     assert scrolled == [-1]
+    # A zero or partial notch still belongs to this target. Returning None
+    # lets the bind-all handler apply the same delta a second time.
+    assert _dispatch_wheel(type("E", (), {"delta": 0})()) == "break"
+    assert scrolled == [-1]
+    assert _dispatch_wheel(type("E", (), {"delta": 40})()) == "break"
+    assert _dispatch_wheel(type("E", (), {"delta": 40})()) == "break"
+    assert _dispatch_wheel(type("E", (), {"delta": 40})()) == "break"
+    assert scrolled == [-1, -1]
+
+    other_scrolled: list[int] = []
+
+    class Other(FakeWidget):
+        def yview_scroll(self, amount, _what) -> None:
+            other_scrolled.append(amount)
+
+        def winfo_containing(self, _x, _y):
+            return self
+
+    other = Other()
+    bind_mousewheel(other, target=other)
+    _dispatch_wheel(type("E", (), {"delta": 120, "widget": other, "x_root": 1, "y_root": 1})())
+    assert other_scrolled == [-1]
+    assert scrolled == [-1, -1]
 
     handlers["<Leave>"](None)
-    assert scrolled == [-1]
+    assert scrolled == [-1, -1]
 
     handlers["<Enter>"](None)
     handlers["<Destroy>"](None)
@@ -5066,6 +5769,8 @@ def test_link_workspace_offers_setup_when_hive_ready(
     app.root = type("R", (), {})()
 
     import hive_planner.launcher.app as app_mod
+
+    from hive_planner.launcher.bootstrap_state import BootstrapState
 
     prompted: list[tuple[Path, BootstrapState]] = []
 
@@ -6008,12 +6713,12 @@ def test_project_done_callback_keeps_late_result_with_origin_profile(tmp_path: P
 
     callback = app._project_done_callback("Impact map sync", delivered.append)
     app.config.active_project = project_b
-    callback({"ok": True})
+    callback({"ok": True, "detail": "maps updated"})
 
     assert delivered == []
     origin_history = app._home_log_histories[normalize_project_path(project_a)]
     assert origin_history == [
-        "Impact map sync finished after switching profiles; result retained for this project."
+        "Impact map sync finished after switching profiles: maps updated"
     ]
 
     app.config.active_project = project_a
@@ -6035,6 +6740,110 @@ def test_project_done_callback_delivers_when_profile_unchanged(tmp_path: Path) -
     assert delivered == [{"ok": True}]
 
 
+def test_load_config_keeps_a_string_recent_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    project = tmp_path / "demo"
+    project.mkdir()
+    cfg_dir = tmp_path / "cfg"
+    monkeypatch.setattr("hive_planner.launcher.config.default_config_dir", lambda: cfg_dir)
+    cfg_dir.mkdir()
+    (cfg_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "onboarding_complete": True,
+                "hive_planner_root": str(tmp_path),
+                "active_project": str(project),
+                "recent_projects": str(project),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    loaded = load_config()
+
+    assert loaded.recent_projects == [str(project.resolve())]
+    assert loaded.active_project == str(project.resolve())
+
+
+def test_load_config_tolerates_null_recent_projects(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    project = tmp_path / "demo"
+    project.mkdir()
+    cfg_dir = tmp_path / "cfg"
+    monkeypatch.setattr("hive_planner.launcher.config.default_config_dir", lambda: cfg_dir)
+    cfg_dir.mkdir()
+    (cfg_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "onboarding_complete": True,
+                "hive_planner_root": str(tmp_path),
+                "active_project": str(project),
+                "recent_projects": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    loaded = load_config()
+
+    assert loaded.recent_projects == []
+    assert loaded.active_project == str(project.resolve())
+
+
+def test_load_config_skips_a_null_recent_project_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    project = tmp_path / "demo"
+    project.mkdir()
+    cfg_dir = tmp_path / "cfg"
+    monkeypatch.setattr("hive_planner.launcher.config.default_config_dir", lambda: cfg_dir)
+    cfg_dir.mkdir()
+    (cfg_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "onboarding_complete": True,
+                "hive_planner_root": str(tmp_path),
+                "active_project": str(tmp_path / "missing"),
+                "recent_projects": [None, str(project)],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    loaded = load_config()
+
+    assert loaded.recent_projects == [str(project.resolve())]
+    assert loaded.active_project == str(project.resolve())
+
+
+def test_load_config_recovers_a_json_array(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    cfg_dir = tmp_path / "cfg"
+    monkeypatch.setattr("hive_planner.launcher.config.default_config_dir", lambda: cfg_dir)
+    bad = cfg_dir / "config.json"
+    bad.parent.mkdir(parents=True, exist_ok=True)
+    bad.write_text("[]", encoding="utf-8")
+
+    def _complete(cfg: LauncherConfig) -> bool:
+        cfg.onboarding_complete = True
+        return True
+
+    monkeypatch.setattr(
+        "hive_planner.launcher.service.auto_complete_onboarding_if_ready",
+        _complete,
+    )
+    loaded = load_config()
+    assert loaded.onboarding_complete is True
+    saved = json.loads(bad.read_text(encoding="utf-8"))
+    assert isinstance(saved, dict)
+    assert saved["onboarding_complete"] is True
+
+
 def test_load_config_recovers_corrupt_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import json
 
@@ -6043,6 +6852,48 @@ def test_load_config_recovers_corrupt_json(tmp_path: Path, monkeypatch: pytest.M
     bad = cfg_dir / "config.json"
     bad.parent.mkdir(parents=True, exist_ok=True)
     bad.write_text("{not-json", encoding="utf-8")
+    cfg = load_config()
+    assert cfg.hive_planner_root
+    json.loads(bad.read_text(encoding="utf-8"))
+
+
+def test_load_config_reads_a_utf16_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    cfg_dir = tmp_path / "cfg"
+    monkeypatch.setattr("hive_planner.launcher.config.default_config_dir", lambda: cfg_dir)
+    project = tmp_path / "demo"
+    project.mkdir()
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "onboarding_complete": True,
+                "hive_planner_root": str(tmp_path / "hive"),
+                "active_project": str(project),
+                "recent_projects": [str(project)],
+            }
+        ),
+        encoding="utf-16",
+    )
+
+    loaded = load_config()
+
+    assert loaded.onboarding_complete is True
+    assert loaded.active_project == str(project.resolve())
+    assert load_config().active_project == str(project.resolve())
+
+
+def test_load_config_recovers_an_undecodable_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    cfg_dir = tmp_path / "cfg"
+    monkeypatch.setattr("hive_planner.launcher.config.default_config_dir", lambda: cfg_dir)
+    bad = cfg_dir / "config.json"
+    bad.parent.mkdir(parents=True, exist_ok=True)
+    bad.write_bytes(b"\xff\xfe\x00")
     cfg = load_config()
     assert cfg.hive_planner_root
     json.loads(bad.read_text(encoding="utf-8"))
@@ -6265,6 +7116,143 @@ def test_console_available_on_windows_only() -> None:
     from hive_planner.launcher import console_win
 
     assert console_win.console_available() == (sys.platform == "win32")
+
+
+def _steady_hitch_clock(step_s: float):
+    """A hitch clock that advances a fixed amount on every read."""
+    state = {"t": 0.0}
+
+    def clock() -> float:
+        state["t"] += step_s
+        return state["t"]
+
+    return clock
+
+
+def test_scrollable_canvas_applies_on_the_scheduler_tick(monkeypatch) -> None:
+    import time
+    import tkinter as tk
+
+    from hive_planner.launcher.app import HivePlannerApp
+
+    original = HivePlannerApp._run_resize_chunk
+    held: dict = {}
+
+    def hold(self) -> None:
+        held["app"] = self
+
+    monkeypatch.setattr(HivePlannerApp, "_run_resize_chunk", hold)
+    root = tk.Tk()
+    try:
+        root.attributes("-alpha", 0)
+    except tk.TclError:
+        root.withdraw()
+    root.geometry("200x160")
+    try:
+        app = HivePlannerApp.__new__(HivePlannerApp)
+        app.root = root
+        app._resize_hitch_clock = _steady_hitch_clock(0.001)
+        virtual = {"t": 1000.0}
+        app._resize_clock = lambda: virtual["t"]
+        parent = tk.Frame(root)
+        parent.pack(fill="both", expand=True)
+        inner, canvas = app._scrollable_tab(parent)
+        window_id = canvas.find_all()[0]
+        root.update()
+        root.geometry("480x160")
+        root.update()
+        for _ in range(40):
+            if "app" in held:
+                break
+            root.update()
+            time.sleep(0.01)
+        assert int(canvas.itemcget(window_id, "width") or 0) != canvas.winfo_width()
+        assert held["app"] is app
+        # canvas_redraw is a trailing debounce: not due until the drag pause elapses.
+        assert app._resize_scheduler.deadline("canvas_redraw") == pytest.approx(1000.0 + 80.0)
+        virtual["t"] = 1040.0
+        original(app)
+        assert int(canvas.itemcget(window_id, "width") or 0) != canvas.winfo_width()
+        virtual["t"] = 1080.0
+        original(app)
+        assert int(canvas.itemcget(window_id, "width")) == canvas.winfo_width()
+        assert canvas.winfo_width() >= 400
+        assert app._resize_scheduler.posterior("canvas_redraw") == (2.0, 1.0)
+        assert inner.winfo_exists()
+    finally:
+        root.destroy()
+
+
+def test_slow_canvas_hitch_counts_as_a_miss(monkeypatch) -> None:
+    import tkinter as tk
+
+    from hive_planner.launcher.app import HivePlannerApp
+
+    original = HivePlannerApp._run_resize_chunk
+
+    def hold(self) -> None:
+        return None
+
+    monkeypatch.setattr(HivePlannerApp, "_run_resize_chunk", hold)
+    root = tk.Tk()
+    try:
+        root.attributes("-alpha", 0)
+    except tk.TclError:
+        root.withdraw()
+    root.geometry("200x160")
+    try:
+        app = HivePlannerApp.__new__(HivePlannerApp)
+        app._resize_hitch_clock = _steady_hitch_clock(0.020)
+        virtual = {"t": 1000.0}
+        app._resize_clock = lambda: virtual["t"]
+        parent = tk.Frame(root)
+        parent.pack(fill="both", expand=True)
+        _inner, canvas = app._scrollable_tab(parent)
+        window_id = canvas.find_all()[0]
+        root.update()
+        root.geometry("480x160")
+        root.update()
+        virtual["t"] = 1080.0
+        original(app)
+        assert int(canvas.itemcget(window_id, "width")) == canvas.winfo_width()
+        assert app._resize_scheduler.posterior("canvas_redraw") == (1.0, 2.0)
+    finally:
+        root.destroy()
+
+
+def test_flush_scroll_layout_applies_the_paused_width(monkeypatch) -> None:
+    import tkinter as tk
+
+    from hive_planner.launcher.app import HivePlannerApp
+
+    def hold(self) -> None:
+        return None
+
+    monkeypatch.setattr(HivePlannerApp, "_run_resize_chunk", hold)
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip(f"tk unavailable: {exc}")
+    try:
+        root.attributes("-alpha", 0)
+    except tk.TclError:
+        root.withdraw()
+    root.geometry("200x160")
+    try:
+        app = HivePlannerApp.__new__(HivePlannerApp)
+        parent = tk.Frame(root)
+        parent.pack(fill="both", expand=True)
+        _inner, canvas = app._scrollable_tab(parent)
+        window_id = canvas.find_all()[0]
+        root.update()
+        root.geometry("480x160")
+        root.update()
+        assert int(canvas.itemcget(window_id, "width") or 0) != canvas.winfo_width()
+        canvas._hive_flush_scroll_layout()
+        assert int(canvas.itemcget(window_id, "width")) == canvas.winfo_width()
+        assert canvas.winfo_width() >= 400
+    finally:
+        root.destroy()
 
 
 def test_attach_hover_tooltip_binds_widget_events() -> None:
@@ -6576,9 +7564,9 @@ def test_open_cursor_queues_home_log_for_dashboard_rebuild(
 
     app._on_open_cursor()
     assert lines
-    assert "Opened in Cursor" in lines[0]
+    assert "Opened in IDE" in lines[0]
     assert not app._pending_home_log
-    assert any("Opened in Cursor" in line for line in app._home_log_history)
+    assert any("Opened in IDE" in line for line in app._home_log_history)
 
 
 def test_open_cursor_prefers_projects_list_selection(
@@ -6624,7 +7612,7 @@ def test_open_cursor_prefers_projects_list_selection(
     app._on_open_cursor()
     assert opened["path"] == selected_s
     assert app.config.active_project == selected_s
-    assert lines and "Opened in Cursor" in lines[0]
+    assert lines and "Opened in IDE" in lines[0]
 
 
 def test_open_cursor_activate_preserves_unsaved_settings(
@@ -6988,3 +7976,50 @@ def test_wheel_handlers_install_once() -> None:
     assert len(bind_calls) == expected
     theme.reset_mousewheel_state_for_tests()
 
+
+
+def test_resize_pump_timer_never_arms_below_four_ms() -> None:
+    from hive_planner.launcher.app import HivePlannerApp, _RESIZE_PUMP_MIN_MS
+
+    delays: list[int] = []
+
+    class FakeHost:
+        def after(self, delay, _fn):
+            delays.append(delay)
+            return "job"
+
+        def after_cancel(self, _job):
+            return None
+
+    app = HivePlannerApp.__new__(HivePlannerApp)
+    app.root = FakeHost()
+    app._resize_clock = lambda: 100.0
+    scheduler = app._ensure_resize_scheduler()
+    scheduler.enqueue("canvas_redraw", now_ms=100.0)
+    app._arm_resize_pump()
+    scheduler.enqueue("scrollbar_pack", now_ms=100.0)
+    app._arm_resize_pump()
+    assert _RESIZE_PUMP_MIN_MS == 4
+    assert delays and all(delay >= 4 for delay in delays)
+
+
+def test_open_in_ide_passes_classic_only_to_cursor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`--classic` is a Cursor flag. Another IDE set in Settings gets the path alone."""
+    project = tmp_path / "app"
+    project.mkdir()
+    launched: dict[str, list] = {"cmd": []}
+    monkeypatch.setattr(
+        "hive_planner.launcher.service.subprocess.Popen",
+        lambda cmd, **kwargs: launched.update(cmd=cmd),
+    )
+    for name, classic in (("Cursor.exe", True), ("Code.exe", False), ("zed.exe", False)):
+        exe = tmp_path / name
+        exe.write_text("", encoding="utf-8")
+        monkeypatch.setattr(
+            "hive_planner.launcher.service.find_cursor_executable",
+            lambda _config=None, exe=exe: str(exe),
+        )
+        assert open_in_cursor(project)["ok"] is True
+        assert ("--classic" in launched["cmd"]) is classic
+        assert launched["cmd"][0] == str(exe)
+        assert launched["cmd"][-1] == str(project.resolve())

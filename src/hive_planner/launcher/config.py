@@ -5,6 +5,8 @@ import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from hive_planner.text_files import read_text as _read_json_text
+
 
 def default_config_dir() -> Path:
     from hive_planner.runtime_paths import default_config_dir as _portable_config_dir
@@ -122,6 +124,13 @@ class LauncherConfig:
     project_profiles: dict[str, str] = field(default_factory=dict)
     home_action_groups: list[dict] = field(default_factory=list)
     home_arrange_enabled: bool = False
+    # Larger targets and drag to scroll, for a touch screen (launcher-shell-style R11).
+    # None: no choice saved, so the touch screen decides (R15). True or False: the choice.
+    touch_mode: bool | None = None
+    # Voice panel width in pixels (launcher-shell-style R16). 0: the default width.
+    voice_panel_width: int = 0
+    # Keep the mouse focus where it is when a touch screen is tapped (launcher-shell-style R18). Off by default.
+    touch_keep_focus: bool = False
 
     def normalized_hive_root(self) -> Path:
         from hive_planner.runtime_paths import is_portable_runtime, portable_app_root
@@ -202,6 +211,47 @@ def clear_project_profile_cache(config: LauncherConfig, project_root: Path | str
         config.project_profiles.pop(key, None)
 
 
+def touch_screen_present() -> bool:
+    """True when Windows reports a touch digitizer (GetSystemMetrics SM_MAXIMUMTOUCHES, 95)."""
+    import sys
+
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+
+        return int(ctypes.windll.user32.GetSystemMetrics(95)) > 0
+    except (AttributeError, OSError, ImportError, ValueError):
+        return False
+
+
+def touch_mode_on(cfg: object) -> bool:
+    """The touch setting in force: the saved choice, or the touch screen when no choice is saved (R15)."""
+    value = getattr(cfg, "touch_mode", None)
+    if value is None:
+        return touch_screen_present()
+    return bool(value)
+
+
+def touch_choice_of(cfg: object) -> str:
+    """The Settings choice for touch: "auto" (no saved value), "on" or "off" (R15, R17)."""
+    value = getattr(cfg, "touch_mode", None)
+    if value is None:
+        return "auto"
+    return "on" if value else "off"
+
+
+def touch_mode_from_choice(choice: str) -> bool | None:
+    """The value to save for a Settings choice: None for "auto", so the touch screen decides."""
+    return {"on": True, "off": False}.get(choice)
+
+
+def _read_voice_width(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 0
+    return value if 0 < value <= 2000 else 0
+
+
 def config_path() -> Path:
     return default_config_dir() / "config.json"
 
@@ -241,8 +291,8 @@ def load_config() -> LauncherConfig:
         save_config(cfg)
         return cfg
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        data = json.loads(_read_json_text(path))
+    except (OSError, UnicodeError, json.JSONDecodeError):
         cfg = LauncherConfig(
             hive_planner_root=str(default_hive_root().resolve()),
             home_action_groups=normalize_home_groups(None),
@@ -250,16 +300,34 @@ def load_config() -> LauncherConfig:
         auto_complete_onboarding_if_ready(cfg)
         save_config(cfg)
         return cfg
+    if not isinstance(data, dict):
+        data = {}
     active = normalize_project_path(data.get("active_project") or "")
-    recent = [normalize_project_path(p) for p in data.get("recent_projects", []) if str(p).strip()]
+    recent_raw = data.get("recent_projects", [])
+    # A string is one path. Iterating it would save one recent entry per character.
+    if isinstance(recent_raw, str):
+        recent_raw = [recent_raw]
+    elif not isinstance(recent_raw, list):
+        recent_raw = []
+    # Null and other non-strings are not paths. str(None) is the folder name "None".
+    recent = [
+        normalize_project_path(item)
+        for item in recent_raw
+        if isinstance(item, str) and item.strip()
+    ]
     profiles_raw = data.get("project_profiles") or {}
+    if not isinstance(profiles_raw, dict):
+        profiles_raw = {}
     profiles = {
         normalize_project_path(k): str(v)
         for k, v in profiles_raw.items()
         if str(v) in ("minimal", "full") and str(k).strip()
     }
     cfg = LauncherConfig(
-        onboarding_complete=bool(data.get("onboarding_complete", False)),
+        onboarding_complete=_read_config_bool(
+            data.get("onboarding_complete", False),
+            default=False,
+        ),
         hive_planner_root=str(data.get("hive_planner_root") or default_hive_root().resolve()),
         python_executable=str(data.get("python_executable") or "py -3.11"),
         cursor_executable=str(data.get("cursor_executable") or ""),
@@ -278,6 +346,9 @@ def load_config() -> LauncherConfig:
         project_profiles=profiles,
         home_action_groups=normalize_home_groups(data.get("home_action_groups")),
         home_arrange_enabled=_read_config_bool(data.get("home_arrange_enabled"), default=False),
+        touch_mode=_read_config_bool(data.get("touch_mode"), default=None),
+        voice_panel_width=_read_voice_width(data.get("voice_panel_width")),
+        touch_keep_focus=_read_config_bool(data.get("touch_keep_focus"), default=False),
     )
     changed = prune_stale_projects(cfg)
     if _sync_portable_config_fields(cfg):
@@ -294,8 +365,12 @@ def save_config(config: LauncherConfig) -> None:
     old_python: str | None = None
     if path.is_file():
         try:
-            old_python = str(json.loads(path.read_text(encoding="utf-8")).get("python_executable") or "")
-        except (OSError, json.JSONDecodeError):
+            parsed = json.loads(_read_json_text(path))
+            # A JSON array or null has no settings. .get would crash the save
+            # that recovers that file.
+            if isinstance(parsed, dict):
+                old_python = str(parsed.get("python_executable") or "")
+        except (OSError, UnicodeError, json.JSONDecodeError):
             old_python = None
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(asdict(config), indent=2), encoding="utf-8")

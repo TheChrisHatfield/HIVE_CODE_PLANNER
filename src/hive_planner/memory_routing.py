@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from hive_planner.config import RepoPaths
+from hive_planner.text_files import read_text_lf
 
 ROUTING_STATS_FILE = ".hive/memory-routing.json"
 SCHEMA_VERSION = 1
@@ -46,7 +47,7 @@ class ArmStats:
 
     @classmethod
     def from_dict(cls, data: dict | None) -> ArmStats:
-        if not data:
+        if not isinstance(data, dict):
             return cls()
         return cls(
             successes=float(data.get("successes", 1.0)),
@@ -103,9 +104,11 @@ class RoutingStats:
     @classmethod
     def from_dict(cls, data: dict | None) -> RoutingStats:
         stats = cls()
-        if not data:
+        if not isinstance(data, dict):
             return stats
         arms = data.get("arms") or {}
+        if not isinstance(arms, dict):
+            return stats
         for name, payload in arms.items():
             stats.arms[str(name)] = ArmStats.from_dict(payload)
         return stats
@@ -121,7 +124,7 @@ def load_routing_stats(paths: RepoPaths) -> RoutingStats:
         return RoutingStats()
     try:
         return RoutingStats.from_dict(json.loads(path.read_text(encoding="utf-8")))
-    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+    except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError):
         return RoutingStats()
 
 
@@ -215,6 +218,14 @@ def _bullet_line_in_markdown(bullet: str, content: str) -> bool:
     return False
 
 
+def _read_candidates(path: Path) -> str:
+    """Read cl-candidates.md as UTF-8 or UTF-16. Unreadable bytes are not rewritten."""
+    try:
+        return read_text_lf(path)
+    except UnicodeError:
+        raise ValueError("docs/proposals/cl-candidates.md could not be read") from None
+
+
 def _append_behavioral_candidate(paths: RepoPaths, feature: str | None, bullet: str) -> tuple[Path, bool]:
     proposals = paths.root / "docs" / "proposals"
     proposals.mkdir(parents=True, exist_ok=True)
@@ -227,7 +238,7 @@ def _append_behavioral_candidate(paths: RepoPaths, feature: str | None, bullet: 
         "",
     ]
     if out.is_file():
-        existing = out.read_text(encoding="utf-8", errors="replace")
+        existing = _read_candidates(out)
         if _bullet_line_in_markdown(bullet, existing):
             return out, False
         out.write_text(existing.rstrip() + "\n" + "\n".join(block), encoding="utf-8", newline="\n")

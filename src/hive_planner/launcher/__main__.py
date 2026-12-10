@@ -29,6 +29,14 @@ def _console_python() -> str:
     return str(exe)
 
 
+def _install_python_cmd() -> list[str]:
+    """Interpreter argv for first-launch pip. Pin py.exe to this process's version."""
+    exe = _console_python()
+    if Path(exe).name.lower() == "py.exe":
+        return [exe, f"-{sys.version_info.major}.{sys.version_info.minor}"]
+    return [exe]
+
+
 def _package_installed() -> bool:
     try:
         import importlib.metadata
@@ -46,15 +54,17 @@ def _show_startup_error(message: str, detail: str = "") -> None:
         from tkinter import messagebox
 
         from hive_planner.launcher.theme import apply_app_icon
+        from hive_planner.portable_runtime import clear_stale_tk_library_env
         from hive_planner.runtime_paths import APP_DISPLAY_NAME
 
+        clear_stale_tk_library_env()
         root = tk.Tk()
         root.withdraw()
         apply_app_icon(root)
         messagebox.showerror(APP_DISPLAY_NAME, text)
         root.destroy()
     except Exception:
-        pass
+        sys.stderr.write(text + "\n")
     raise SystemExit(1)
 
 
@@ -71,15 +81,20 @@ def ensure_installed() -> None:
         _show_startup_error("Hive planner source not found.", str(root))
         return
 
-    proc = subprocess.run(
-        [_console_python(), "-m", "pip", "install", "-e", ".[dev]"],
-        cwd=root,
-        capture_output=True,
-        text=True,
-        check=False,
-        **_hidden_subprocess_kwargs(),
-    )
-    if _package_installed():
+    try:
+        proc = subprocess.run(
+            [*_install_python_cmd(), "-m", "pip", "install", "-e", ".[dev]"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=False,
+            **_hidden_subprocess_kwargs(),
+        )
+    except OSError as exc:
+        _show_startup_error("Could not install hive-planner.", str(exc))
+        return
+
+    if proc.returncode == 0 or _package_installed():
         return
 
     output = ((proc.stderr or "") + (proc.stdout or "")).strip()
@@ -105,6 +120,10 @@ def main(argv: list[str] | None = None) -> int:
         from hive_planner.launcher.console_win import show_console
 
         show_console()
+
+    from hive_planner.launcher.inspect_dap import maybe_start_dap
+
+    maybe_start_dap(role="launcher")
 
     from hive_planner.launcher.app import run_app
 

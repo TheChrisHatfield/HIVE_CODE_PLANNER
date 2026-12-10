@@ -4,7 +4,7 @@ import json
 import re
 from pathlib import Path
 
-from hive_planner.agents_memory import EDITABLE_SECTION, parse_sections
+from hive_planner.agents_memory import EDITABLE_SECTION, _read_text, parse_sections
 from hive_planner.config import RepoPaths, validate_feature_id
 from hive_planner.delta_emit import (
     DRAFT_MARKER,
@@ -14,6 +14,7 @@ from hive_planner.delta_emit import (
     _should_skip_existing,
     _strip_leading_banner,
 )
+from hive_planner.text_files import read_text_lf as _read_json_text
 
 REQUIRED_PACK_FILES = (
     "manifest.json",
@@ -236,8 +237,10 @@ def _should_skip_source_map(target: Path, *, force: bool) -> tuple[bool, str]:
     if force or not target.exists():
         return False, ""
     try:
-        data = json.loads(target.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
+        data = json.loads(_read_json_text(target))
+    except (json.JSONDecodeError, OSError, UnicodeError):
+        return False, ""
+    if not isinstance(data, dict):
         return False, ""
     if data.get("_manual") is True:
         return True, "manual source map (_manual flag)"
@@ -272,11 +275,16 @@ def validate_pack_completeness(paths: RepoPaths) -> list[str]:
     return missing
 
 
-def _agents_memory_section(paths: RepoPaths) -> str:
+def _agents_memory_section(paths: RepoPaths) -> str | None:
+    """Facts from AGENTS.md. None when the file cannot be read."""
     agents_path = paths.root / "AGENTS.md"
-    if not agents_path.exists():
+    if not agents_path.is_file():
         return ""
-    sections = parse_sections(agents_path.read_text(encoding="utf-8", errors="replace"))
+    try:
+        text = _read_text(agents_path)
+    except (OSError, UnicodeError):
+        return None
+    sections = parse_sections(text)
     for title, body in sections.items():
         if title.startswith(EDITABLE_SECTION):
             return body.strip()
@@ -332,7 +340,10 @@ def emit_cartridge_pack(
 
     memory_target = paths.cartridge / "memory.md"
     memory_facts = _agents_memory_section(paths)
-    if not memory_facts:
+    if memory_facts is None:
+        results["memory"] = "missing"
+        warnings.append("AGENTS.md could not be read for memory.md")
+    elif not memory_facts:
         results["memory"] = "missing"
         warnings.append("AGENTS.md has no Durable Workspace Facts section for memory.md")
     else:

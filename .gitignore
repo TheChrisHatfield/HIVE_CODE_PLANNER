@@ -42,3 +42,34 @@ vendor/tesseract/
 
 # Generated Windows shortcut (machine-specific paths; run CreateHivePlannerShortcut.ps1)
 scripts/HivePlanner.lnk
+.hive/bug-hunt/place-local.json
+.hive/bug-hunt/place-local.pending.json
+.hive/bug-hunt/donors.json
+!.hive/bug-hunt/slope-windows.json
+
+# PersonaPlex 7B weights (gated HF; never commit)
+models/personaplex/
+
+# Voice_Bot runtime secrets and session state (deploy hygiene D1)
+.hive/voice-bot/bridge-token
+.hive/voice-bot/bridge.json
+.hive/voice-bot/runner.lock
+.hive/voice-bot/state.json
+.hive/voice-bot/evidence/
+.hive/voice-bot/recordings/
+.hive/voice-bot/g6-live-probe.tmp
+.hive/voice-bot/live-write-check.txt
+.hive/voice-bot/live-write-run.json
+.hive/voice-bot/config.json
+.hive/voice-bot/profile-a/
+extensions/hive-voice-bot/test/edh/fixture/.hive/voice-bot/bridge-token
+extensions/hive-voice-bot/test/edh/fixture/.hive/voice-bot/bridge.json
+extensions/hive-voice-bot/test/edh/fixture/.hive/voice-bot/runner.lock
+extensions/hive-voice-bot/test/edh/fixture/.hive/voice-bot/state.json
+extensions/hive-voice-bot/test/edh/fixture/.hive/voice-bot/config.json
+extensions/hive-voice-bot/test/edh/fixture/.hive/voice-bot/evidence/
+
+# hive-pager local runtime state (R62); only the archive export is committed
+.hive/pager/
+# Local hook wiring for hive-pager (not shared; Claude Code only auto-ignores files it saves)
+.claude/settings.local.json

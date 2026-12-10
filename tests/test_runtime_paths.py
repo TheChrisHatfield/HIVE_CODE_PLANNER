@@ -67,6 +67,36 @@ def test_strip_cli_dispatch_argv_bare_flag_shows_help() -> None:
     ]
 
 
+def test_unfrozen_subcommand_runs_cli_not_gui(monkeypatch: pytest.MonkeyPatch) -> None:
+    import hive_planner.frozen_entry as entry
+    import hive_planner.runtime_paths as rp
+
+    monkeypatch.setattr(rp, "is_portable_runtime", lambda: False)
+    monkeypatch.setattr(rp, "is_cli_invocation", lambda _argv=None: True)
+    monkeypatch.setattr(
+        rp,
+        "strip_cli_dispatch_argv",
+        lambda _argv=None: ["frozen_entry.py", "roadmap-status"],
+    )
+    cli_called = {"value": False}
+    gui_called = {"value": False}
+
+    def _cli_main():
+        cli_called["value"] = True
+        return 0
+
+    def _gui_main():
+        gui_called["value"] = True
+        return 0
+
+    monkeypatch.setattr("hive_planner.cli.main", _cli_main)
+    monkeypatch.setattr("hive_planner.launcher.__main__.main", _gui_main)
+
+    assert entry.run() == 0
+    assert cli_called["value"] is True
+    assert gui_called["value"] is False
+
+
 def test_frozen_entry_bootstraps_before_cli(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     import hive_planner.frozen_entry as entry
     import hive_planner.portable_runtime as pr
@@ -130,6 +160,52 @@ def test_frozen_entry_exits_when_bootstrap_fails(monkeypatch: pytest.MonkeyPatch
 
     assert entry.run() == 1
     assert gui_called["value"] is False
+
+
+def test_frozen_entry_gui_bootstrap_failure_shows_startup_dialog(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import hive_planner.frozen_entry as entry
+    import hive_planner.portable_runtime as pr
+
+    monkeypatch.setenv("HIVE_PLANNER_PORTABLE", "1")
+    monkeypatch.setenv("HIVE_PLANNER_APP_ROOT", str(tmp_path))
+    monkeypatch.setattr(sys, "argv", ["HivePlanner.exe"])
+
+    def _fail(root: Path, *, force: bool = False):
+        return pr.PortableRuntimeReport(
+            ok=False,
+            bundled_ok=False,
+            deployed_ok=False,
+            detail="Bundled templates missing",
+            missing=["vendor_templates/manifest.json"],
+        )
+
+    monkeypatch.setattr(pr, "ensure_portable_runtime", _fail)
+    shown: list[tuple[str, str]] = []
+    gui_called = {"value": False}
+
+    def _dialog(message: str, detail: str = "") -> None:
+        shown.append((message, detail))
+        raise SystemExit(1)
+
+    def _gui_main():
+        gui_called["value"] = True
+        return 0
+
+    monkeypatch.setattr("hive_planner.launcher.__main__._show_startup_error", _dialog)
+    monkeypatch.setattr("hive_planner.launcher.__main__.main", _gui_main)
+
+    with pytest.raises(SystemExit) as exited:
+        entry.run()
+    assert exited.value.code == 1
+    assert gui_called["value"] is False
+    assert shown == [
+        (
+            "Portable runtime bootstrap failed.",
+            "Bundled templates missing\nMissing: vendor_templates/manifest.json",
+        )
+    ]
 
 
 def test_auto_complete_onboarding_portable(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -234,3 +310,31 @@ def test_save_settings_preserves_portable_paths(monkeypatch: pytest.MonkeyPatch,
     assert cfg.hive_planner_root == str(tmp_path)
     assert cfg.python_executable == "py -3.11"
     assert cfg.cursor_executable == r"C:\Cursor\Cursor.exe"
+
+
+def test_load_config_treats_onboarding_complete_false_string_as_false(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from hive_planner.launcher.config import load_config
+
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir()
+    monkeypatch.setattr("hive_planner.launcher.config.default_config_dir", lambda: cfg_dir)
+    monkeypatch.setattr(
+        "hive_planner.launcher.service.auto_complete_onboarding_if_ready",
+        lambda _cfg: False,
+    )
+    payload = {"hive_planner_root": str(tmp_path), "onboarding_complete": "false"}
+    (cfg_dir / "config.json").write_text(json.dumps(payload), encoding="utf-8")
+
+    assert load_config().onboarding_complete is False
+
+    payload["onboarding_complete"] = "true"
+    (cfg_dir / "config.json").write_text(json.dumps(payload), encoding="utf-8")
+    assert load_config().onboarding_complete is True
+
+    payload["onboarding_complete"] = False
+    (cfg_dir / "config.json").write_text(json.dumps(payload), encoding="utf-8")
+    assert load_config().onboarding_complete is False

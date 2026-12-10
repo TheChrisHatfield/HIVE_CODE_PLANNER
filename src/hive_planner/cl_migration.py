@@ -18,8 +18,10 @@ from hive_planner.agents_memory import (
     lint_agents_md,
     parse_sections,
     _preamble_lines,
+    _read_text,
 )
 from hive_planner.config import RepoPaths
+from hive_planner.text_files import read_text as _plugin_manifest_text
 
 LEGACY_WORKSPACE_FACTS = "Learned Workspace Facts"
 CL_MIGRATION_REL = ".hive/cl-migration.json"
@@ -60,11 +62,23 @@ def _plugin_name(plugin_root: Path) -> str | None:
     if not plugin_json.is_file():
         return None
     try:
-        data = json.loads(plugin_json.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        data = json.loads(_plugin_manifest_text(plugin_json))
+    except (OSError, UnicodeError):
         return None
+    except json.JSONDecodeError:
+        # Broken JSON is not a missing name. Missing names are removable; this
+        # one must be refused instead of deleting the tree.
+        return ""
+    # A JSON array or other non-object is not a missing name. Missing names are
+    # removable; this one must be refused instead of crashing .get.
+    if not isinstance(data, dict):
+        return ""
     name = data.get("name")
-    return str(name).strip() if name else None
+    # false and 0 are not a missing name. str(False) is "False", and a falsy
+    # value used to be treated as missing, which deleted the tree.
+    if name is None or isinstance(name, str):
+        return str(name).strip() if name else None
+    return ""
 
 
 def marketplace_plugin_tree_present(project_root: Path) -> bool:
@@ -117,21 +131,30 @@ def merge_learned_workspace_facts(agents_text: str) -> tuple[str, int]:
             merged.append(bullet)
             existing.add(normalized)
 
+    sections.pop(legacy_key, None)
     if merged:
+        # Compute the render order before assigning a new Durable section so it
+        # lands after Active feature, like agents-apply, instead of at EOF.
+        insert_key = None if durable_key in sections else durable_key
+        order = _section_render_order(sections, insert_key=insert_key)
         merged_lines = "\n".join(f"- {bullet}" for bullet in merged)
         sections[durable_key] = f"{durable_body}\n{merged_lines}".strip() if durable_body else merged_lines
+    else:
+        order = list(sections.keys())
+    return _render_agents_sections(agents_text, sections, order=order), len(merged)
 
-    sections.pop(legacy_key, None)
-    return _render_agents_sections(agents_text, sections), len(merged)
 
-
-def _render_agents_sections(agents_text: str, sections: dict[str, str]) -> str:
+def _render_agents_sections(
+    agents_text: str,
+    sections: dict[str, str],
+    *,
+    order: list[str] | None = None,
+) -> str:
     preamble = _preamble_lines(agents_text)
-    durable_key = _match_section(sections, EDITABLE_SECTION)
     out = list(preamble)
     if out and out[-1].strip():
         out.append("")
-    for heading in _section_render_order(sections, insert_key=None if durable_key else EDITABLE_SECTION):
+    for heading in (order if order is not None else list(sections.keys())):
         body = sections[heading]
         out.append(f"## {heading}")
         out.append("")
@@ -177,10 +200,10 @@ def migrate_marketplace_cl(
     """Transfer marketplace CL memory into Hive format and optionally remove marketplace plugin."""
     root = paths.root.resolve()
     report = ClMigrationReport(ok=True, dry_run=dry_run)
-    from hive_planner.cl_runtime import requires_cursor_plugin, resolve_cl_runtime
+    from hive_planner.cl_runtime import requires_ide_plugin, resolve_cl_runtime
 
     runtime = resolve_cl_runtime(root)
-    cursor_runtime = requires_cursor_plugin(runtime)
+    cursor_runtime = requires_ide_plugin(runtime)
 
     if cursor_runtime and not hive_cl_installed(root):
         report.ok = False
@@ -193,8 +216,10 @@ def migrate_marketplace_cl(
     original = ""
     merged_text = ""
     count = 0
+    before_bytes: bytes | None = None
     if agents_path.is_file():
-        original = agents_path.read_text(encoding="utf-8", errors="replace")
+        before_bytes = agents_path.read_bytes()
+        original = _read_text(agents_path)
         merged_text, count = merge_learned_workspace_facts(original)
     else:
         report.warnings.append("AGENTS.md not found — skipping Learned Workspace Facts merge.")
@@ -202,7 +227,7 @@ def migrate_marketplace_cl(
 
     if count:
         report.actions.append(f"Merged {count} bullet(s) from ## {LEGACY_WORKSPACE_FACTS} into ## {EDITABLE_SECTION}")
-    elif LEGACY_WORKSPACE_FACTS in original:
+    elif merged_text != original:
         report.actions.append(f"Removed empty ## {LEGACY_WORKSPACE_FACTS} section")
 
     if merged_text != original and agents_path.is_file():
@@ -211,7 +236,8 @@ def migrate_marketplace_cl(
             agents_path.write_text(merged_text, encoding="utf-8")
             lint = lint_agents_md(paths, agents_path=agents_path)
             if not lint.ok:
-                agents_path.write_text(original, encoding="utf-8")
+                if before_bytes is not None:
+                    agents_path.write_bytes(before_bytes)
                 report.ok = False
                 report.agents_updated = False
                 errors = [issue.message for issue in lint.issues if issue.severity == "error"]
@@ -225,24 +251,24 @@ def migrate_marketplace_cl(
                     try:
                         report.removed_marketplace_plugin = remove_marketplace_cl_plugin(root)
                     except ClMigrationError as exc:
-                        if report.agents_updated and agents_path.is_file():
-                            agents_path.write_text(original, encoding="utf-8")
+                        if report.agents_updated and before_bytes is not None:
+                            agents_path.write_bytes(before_bytes)
                             report.agents_updated = False
                         report.ok = False
                         report.warnings.append(str(exc))
             elif cursor_runtime:
                 report.warnings.append(
                     f"Marketplace plugin still present at {MARKETPLACE_CL_REL}/ — "
-                    "disable in Cursor or re-run with --remove-marketplace-plugin."
+                    "disable in your IDE or re-run with --remove-marketplace-plugin."
                 )
             else:
                 report.warnings.append(
-                    f"Cursor plugin tree still present at {MARKETPLACE_CL_REL}/ — "
+                    f"IDE plugin tree still present at {MARKETPLACE_CL_REL}/ — "
                     "re-run with --remove-marketplace-plugin or remove manually."
                 )
         elif not cursor_runtime:
             report.warnings.append(
-                f"Cursor plugin tree at {MARKETPLACE_CL_REL}/ detected but cl_runtime is {runtime!r} — "
+                f"IDE plugin tree at {MARKETPLACE_CL_REL}/ detected but cl_runtime is {runtime!r} — "
                 "remove manually or re-run with --remove-marketplace-plugin."
             )
         else:
@@ -285,11 +311,11 @@ def ci_cl_install_step(project_root: Path) -> tuple[bool, str]:
     if integrations.agent_handoff_mode != AGENT_HANDOFF_UNIFIED:
         return True, "skipped (not unified handoff)"
 
-    from hive_planner.cl_runtime import requires_cursor_plugin, resolve_cl_runtime
+    from hive_planner.cl_runtime import requires_ide_plugin, resolve_cl_runtime
 
     runtime = resolve_cl_runtime(project_root)
     findings = {item.code: item for item in scan_legacy_deployment(project_root).findings}
-    if not requires_cursor_plugin(runtime):
+    if not requires_ide_plugin(runtime):
         from hive_planner.cl_runtime import HEADLESS_CL_WORKFLOW_REL
 
         if not (project_root.resolve() / HEADLESS_CL_WORKFLOW_REL).is_file():
@@ -307,7 +333,7 @@ def ci_cl_install_step(project_root: Path) -> tuple[bool, str]:
                 False,
                 f"Marketplace Continual Learning plugin present on headless runtime ({runtime!r}) — run: {cmd}",
             )
-        return True, f"continual learning runtime={runtime} (headless — no Cursor plugin required)"
+        return True, f"continual learning runtime={runtime} (headless — no IDE plugin required)"
     if "dual_cl_install" in findings:
         return False, findings["dual_cl_install"].detail + " — run: py -3.11 -m hive_planner cl-migrate --remove-marketplace-plugin"
     if "marketplace_cl_only" in findings:

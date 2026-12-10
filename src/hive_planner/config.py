@@ -78,13 +78,15 @@ class RepoPaths:
 
 SUPPORTED_EXTENSIONS = {".md", ".txt", ".pdf", ".docx", ".html", ".htm", ".csv", ".pptx"}
 
-FEATURE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+# Shared grammar for feature ids. The implementation loop imports this same
+# pattern so the launcher and the loop never disagree about a valid id.
+FEATURE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+@#() -]{0,127}$")
 
 
 def validate_feature_id(feature: str) -> str:
-    if not FEATURE_ID_RE.match(feature):
+    if not FEATURE_ID_RE.fullmatch(feature) or feature[-1].isspace():
         raise ValueError(
-            f"Invalid feature id '{feature}' — use lowercase letters, digits, and hyphens only"
+            f"Invalid feature id '{feature}' — use letters, digits, spaces, and safe punctuation only"
         )
     return feature
 
@@ -126,3 +128,23 @@ def resolve_root(root: Path | None) -> tuple[Path, bool]:
 
 def is_repo_root(path: Path) -> bool:
     return (path / "START_HERE.md").exists() and (path / "docs" / "planning-rosetta-stone.md").exists()
+
+
+def resolve_project_dir(root: Path, error: type[Exception]) -> Path:
+    """Folder that receives installed files. A workspace file resolves to its folder.
+
+    Raises ``error`` when the workspace lists no folder on disk, or the path is not a
+    folder. Each installer passes its own error class, so its callers catch what they
+    always caught.
+    """
+    target = Path(root).resolve()
+    if target.is_file() and target.suffix.lower() == ".code-workspace":
+        from hive_planner.launcher.service import resolve_linked_project_root
+
+        folder = resolve_linked_project_root(target)
+        if folder is None:
+            raise error(f"workspace has no folder on disk: {target}")
+        target = folder
+    if not target.is_dir():
+        raise error(f"repo root is not a directory: {target}")
+    return target

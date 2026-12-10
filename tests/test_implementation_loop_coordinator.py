@@ -22,7 +22,13 @@ from hive_planner.implementation_loop import (
     _open_or_reuse_pull_request,
     _retrospective_due,
     _check_off_task,
+    _dirty_paths,
+    _dirty_scope_preflight,
+    _is_documentation_dirty,
+    _is_repo_root_agents_md,
+    _is_start_blocking_dirty,
     _last_outcome,
+    _plan_file_targets,
     _push_enabled,
     _gh,
     _git as loop_git,
@@ -35,6 +41,7 @@ from hive_planner.implementation_loop import (
     codespec_step_states,
     coordinator_handoff,
     coordinator_start,
+    diagnose_checker_blocker,
     install_implementation_loop,
     parse_result_entries,
     render_cursor_command,
@@ -64,12 +71,17 @@ def loop_root(tmp_path: Path) -> Path:
     (root / "docs" / "specs" / "feature-x").mkdir(parents=True)
     (root / "docs" / "delta" / "20_micro").mkdir(parents=True)
     (root / "docs" / "delta" / "20_micro" / "feature-x.md").write_text("# micro\n", encoding="utf-8")
-    (root / "docs" / "specs" / "feature-x" / "spec.md").write_text("# spec\n", encoding="utf-8")
+    from hive_planner.spec_drift import SPEC_CREATION_SPEC_TAIL, SPEC_CREATION_TASKS_TAIL
+
+    (root / "docs" / "specs" / "feature-x" / "spec.md").write_text(
+        "# spec\n" + SPEC_CREATION_SPEC_TAIL, encoding="utf-8"
+    )
     (root / "docs" / "specs" / "feature-x" / "plan.md").write_text("# plan\n", encoding="utf-8")
     (root / "docs" / "specs" / "feature-x" / "tasks.md").write_text(
-        "# tasks\n\n## Slice\n\n- [ ] T001 do the thing\n",
+        "# tasks\n\n## Slice\n\n- [ ] T001 do the thing\n" + SPEC_CREATION_TASKS_TAIL,
         encoding="utf-8",
     )
+    (root / "AGENTS.md").write_text("# AGENTS\n\n## Active feature\n\n**feature-x**\n", encoding="utf-8")
     (root / "pyproject.toml").write_text(
         '[project]\nname = "proj"\n\n[tool.pytest.ini_options]\ntestpaths = ["tests"]\n',
         encoding="utf-8",
@@ -127,23 +139,397 @@ def test_handoff_and_accept_normalize_role_case(loop_root: Path) -> None:
     assert accepted.role == "coder"
 
 
+def test_loop_and_config_share_feature_id_grammar() -> None:
+    from hive_planner.config import validate_feature_id
+    from hive_planner.implementation_loop import _validate_feature_id
+
+    for value in ("feature-x", "Feature Name_v2+@#", "bad_feature"):
+        assert _validate_feature_id(value) == validate_feature_id(value)
+    for value in ("../secret", "bad/feature", "feature:name"):
+        with pytest.raises(CoordinatorError):
+            _validate_feature_id(value)
+        with pytest.raises(ValueError):
+            validate_feature_id(value)
+
+
 def test_start_rejects_invalid_feature_id(loop_root: Path) -> None:
     _install_ready(loop_root)
     with pytest.raises(CoordinatorError, match="invalid feature id"):
         coordinator_start(loop_root, "../secret")
 
 
-def test_start_blocks_unrelated_dirty(loop_root: Path) -> None:
+def test_start_auto_allows_unrelated_dirty_after_preflight(
+    loop_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     _install_ready(loop_root)
-    (loop_root / "notes.txt").write_text("dirt\n", encoding="utf-8")
-    with pytest.raises(CoordinatorError, match="unrelated dirty") as exc:
+    (loop_root / "scratch.py").write_text("dirt\n", encoding="utf-8")
+    sleeps: list[float] = []
+    monkeypatch.setattr("hive_planner.implementation_loop.time.sleep", sleeps.append)
+    started = coordinator_start(loop_root, "feature-x")
+    assert started.dirty_confidence == 0.85
+    assert started.dirty_confidence_tier == "medium"
+    assert started.dirty_auto_start is True
+    assert started.unrelated_dirty == ["scratch.py"]
+    assert any("preflight passed" in reason for reason in started.dirty_confidence_reasons)
+    assert sleeps == [9, 9, 9]
+
+
+def test_start_blocks_unrelated_dirty_after_failed_preflight(loop_root: Path) -> None:
+    _install_ready(loop_root)
+    (loop_root / "scratch.py").write_text("dirt\n", encoding="utf-8")
+    commands_path = loop_root / ".hive/implementation-loop/commands.json"
+    commands = json.loads(commands_path.read_text(encoding="utf-8"))
+    fail_gate = "cmd /c exit 3" if sys.platform == "win32" else "/bin/sh -c 'exit 3'"
+    commands["build"] = fail_gate
+    commands["test:quick"] = fail_gate
+    commands_path.write_text(json.dumps(commands), encoding="utf-8")
+    with pytest.raises(CoordinatorError, match="low-confidence dirty") as exc:
         coordinator_start(loop_root, "feature-x")
-    assert "notes.txt" in exc.value.fields.get("dirty", [])
+    assert exc.value.fields["dirty_confidence"] == 0.25
+    assert exc.value.fields["dirty_confidence_tier"] == "low"
+    assert exc.value.fields["dirty_auto_start"] is False
+    assert any("preflight failed" in reason for reason in exc.value.fields["dirty_confidence_reasons"])
 
 
-def test_start_allow_dirty_and_handoff_cap(loop_root: Path) -> None:
+def test_start_auto_allows_documentation_only_dirty(loop_root: Path) -> None:
     _install_ready(loop_root)
-    (loop_root / "notes.txt").write_text("dirt\n", encoding="utf-8")
+    (loop_root / "notes.md").write_text("documentation\n", encoding="utf-8")
+
+    started = coordinator_start(loop_root, "feature-x")
+
+    assert started.ok is True
+    assert started.dirty_confidence == 0.85
+    assert started.dirty_confidence_tier == "medium"
+    assert started.dirty_auto_start is True
+    assert started.unrelated_dirty == ["notes.md"]
+
+
+def test_plan_file_targets_splits_multiple_backtick_paths(loop_root: Path) -> None:
+    plan = loop_root / "docs" / "specs" / "feature-x" / "plan.md"
+    plan.write_text(
+        "# plan\n\n## File targets\n\n"
+        "| File | Change |\n|------|--------|\n"
+        "| `src/one.py`, `src/two.py`, and `.cursor/hooks.json` | runtime |\n",
+        encoding="utf-8",
+    )
+
+    assert _plan_file_targets(loop_root, "feature-x") == [
+        "src/one.py",
+        "src/two.py",
+        ".cursor/hooks.json",
+    ]
+
+
+def test_plan_file_targets_accepts_annotated_heading(loop_root: Path) -> None:
+    plan = loop_root / "docs" / "specs" / "feature-x" / "plan.md"
+    plan.write_text(
+        "# plan\n\n## File targets (working copy unless noted)\n\n"
+        "| File | Change |\n|------|--------|\n"
+        "| `code-improvements/personaplex-migrate/moshi/moshi/server.py` | serve |\n",
+        encoding="utf-8",
+    )
+
+    assert _plan_file_targets(loop_root, "feature-x") == [
+        "code-improvements/personaplex-migrate/moshi/moshi/server.py",
+    ]
+
+
+def test_start_blocks_overlap_when_plan_heading_is_annotated(loop_root: Path) -> None:
+    _install_ready(loop_root)
+    (loop_root / "docs/specs/feature-x/plan.md").write_text(
+        "# plan\n\n## File targets (working copy unless noted)\n\n"
+        "| File | Change |\n|------|--------|\n| `src/shared.py` | both |\n",
+        encoding="utf-8",
+    )
+    coordinator_start(loop_root, "feature-x", allow_dirty=True)
+    before = (loop_root / ".hive/implementation-loop/state.json").read_text(encoding="utf-8")
+    _ready_feature(
+        loop_root,
+        "feature-y",
+        "# plan\n\n## File targets (working copy unless noted)\n\n"
+        "| File | Change |\n|------|--------|\n| src/shared.py | same |\n",
+    )
+    with pytest.raises(CoordinatorError, match="declared file overlap") as exc:
+        coordinator_start(loop_root, "feature-y", allow_dirty=True, force_feature=True)
+    assert exc.value.fields.get("overlap") == ["src/shared.py"]
+    assert (loop_root / ".hive/implementation-loop/state.json").read_text(encoding="utf-8") == before
+
+
+def test_start_auto_allows_unrelated_agent_configuration_after_preflight(
+    loop_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_ready(loop_root)
+    (loop_root / ".cursor" / "commands").mkdir(parents=True, exist_ok=True)
+    (loop_root / ".cursor" / "commands" / "changed.md").write_text(
+        "agent instructions\n", encoding="utf-8"
+    )
+    sleeps: list[float] = []
+    monkeypatch.setattr("hive_planner.implementation_loop.time.sleep", sleeps.append)
+
+    started = coordinator_start(loop_root, "feature-x")
+
+    assert started.dirty_confidence_tier == "medium"
+    assert started.dirty_auto_start is True
+    assert ".cursor/commands/changed.md" in started.unrelated_dirty
+    assert sleeps == [9, 9, 9]
+
+
+def test_start_still_blocks_secret_dirty_path(loop_root: Path) -> None:
+    _install_ready(loop_root)
+    (loop_root / ".env").write_text("TOKEN=redacted\n", encoding="utf-8")
+
+    with pytest.raises(CoordinatorError, match="low-confidence dirty") as exc:
+        coordinator_start(loop_root, "feature-x")
+
+    assert exc.value.fields["dirty_confidence_tier"] == "low"
+    assert ".env" in exc.value.fields["unrelated_dirty"]
+
+
+def test_start_still_blocks_destructive_configuration_dirty_path(loop_root: Path) -> None:
+    _install_ready(loop_root)
+    (loop_root / "production.yml").write_text("delete: false\n", encoding="utf-8")
+
+    with pytest.raises(CoordinatorError, match="low-confidence dirty"):
+        coordinator_start(loop_root, "feature-x")
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "secrets.md",
+        "tokens.txt",
+        ".env.md",
+        ".env.local",
+        "config/.env.production",
+        "secrets.json",
+        "config/auth.yaml",
+        "auth.json",
+        "password.txt",
+        "oauth_client.json",
+        "api_key.json",
+        "api_keys.json",
+        "api-keys.yaml",
+        "access_keys.txt",
+        "apikeys.json",
+        "private_keys.md",
+        "id_rsa",
+        "id_ed25519.pub",
+    ],
+)
+def test_secret_named_paths_are_start_blocking(path: str) -> None:
+    assert _is_start_blocking_dirty(path) is True
+
+
+def test_start_blocking_allows_benign_keys_doc() -> None:
+    assert not _is_start_blocking_dirty("docs/keys.md")
+
+
+def test_start_blocks_secret_named_doc_before_documentation_shortcut(loop_root: Path) -> None:
+    _install_ready(loop_root)
+    (loop_root / "secrets.md").write_text("notes\n", encoding="utf-8")
+
+    with pytest.raises(CoordinatorError, match="low-confidence dirty") as exc:
+        coordinator_start(loop_root, "feature-x")
+
+    assert exc.value.fields["dirty_confidence_tier"] == "low"
+    assert exc.value.fields["dirty_auto_start"] is False
+    assert "secrets.md" in exc.value.fields["unrelated_dirty"]
+
+
+def test_dirty_scope_preflight_failure_stops_cascade_without_pause(
+    loop_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+    sleeps: list[float] = []
+    monkeypatch.setattr(
+        "hive_planner.implementation_loop._run_named_command",
+        lambda root, key, **kwargs: (calls.append(key), subprocess.CompletedProcess([key], 1, "", "boom"))[1],
+    )
+    monkeypatch.setattr("hive_planner.implementation_loop.time.sleep", sleeps.append)
+
+    ok, reasons = _dirty_scope_preflight(loop_root)
+
+    assert ok is False
+    assert calls == ["build"]
+    assert sleeps == []
+    assert reasons[0] == "loop 1/4 failed"
+    assert "build preflight failed" in reasons
+
+
+def test_dirty_scope_preflight_runs_four_loops_with_nine_second_pauses(
+    loop_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+    sleeps: list[float] = []
+    monkeypatch.setattr(
+        "hive_planner.implementation_loop._run_named_command",
+        lambda root, key, **kwargs: (calls.append(key), subprocess.CompletedProcess([key], 0, "", ""))[1],
+    )
+    monkeypatch.setattr("hive_planner.implementation_loop.time.sleep", sleeps.append)
+
+    ok, reasons = _dirty_scope_preflight(loop_root)
+
+    assert ok is True
+    assert calls == ["build"] * 4
+    assert sleeps == [9, 9, 9]
+    assert [r for r in reasons if r.startswith("loop ")] == [
+        "loop 1/4 build preflight passed",
+        "loop 2/4 build preflight passed",
+        "loop 3/4 build preflight passed",
+        "loop 4/4 build preflight passed",
+    ]
+
+
+def test_dirty_scope_preflight_fails_closed_when_a_later_loop_fails(
+    loop_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+    sleeps: list[float] = []
+    outcomes = iter([0, 0, 1])
+
+    def fake_run(root: Path, key: str, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(key)
+        return subprocess.CompletedProcess([key], next(outcomes), "", "flaky")
+
+    monkeypatch.setattr("hive_planner.implementation_loop._run_named_command", fake_run)
+    monkeypatch.setattr("hive_planner.implementation_loop.time.sleep", sleeps.append)
+
+    ok, reasons = _dirty_scope_preflight(loop_root)
+
+    assert ok is False
+    assert len(calls) == 3
+    assert sleeps == [9, 9]
+    assert "loop 3/4 failed" in reasons
+
+
+def test_dirty_scope_preflight_unresolved_command_does_not_cascade(
+    loop_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+    sleeps: list[float] = []
+    monkeypatch.setattr(
+        "hive_planner.implementation_loop._run_named_command",
+        lambda root, key, **kwargs: (
+            calls.append(key),
+            subprocess.CompletedProcess([key], 127, "", f"commands.json missing {key}"),
+        )[1],
+    )
+    monkeypatch.setattr("hive_planner.implementation_loop.time.sleep", sleeps.append)
+
+    ok, reasons = _dirty_scope_preflight(loop_root)
+
+    assert ok is False
+    assert calls == ["build", "test:quick"]
+    assert sleeps == []
+    assert "unresolved preflight command; no cascade retry" in reasons
+
+
+def test_dirty_scope_preflight_does_not_retry_missing_command(
+    loop_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+    sleeps: list[float] = []
+    monkeypatch.setattr(
+        "hive_planner.implementation_loop._run_named_command",
+        lambda root, key, **kwargs: (calls.append(key), subprocess.CompletedProcess([key], 127, "", "commands.json missing build"))[1]
+        if key == "build"
+        else (calls.append(key), subprocess.CompletedProcess([key], 1, "", "quick failed"))[1],
+    )
+    monkeypatch.setattr("hive_planner.implementation_loop.time.sleep", sleeps.append)
+
+    ok, _ = _dirty_scope_preflight(loop_root)
+
+    assert ok is False
+    assert calls == ["build", "test:quick"]
+    assert sleeps == []
+
+
+def test_root_agents_md_is_documentation_class_not_start_blocking() -> None:
+    assert _is_documentation_dirty("AGENTS.md")
+    assert _is_documentation_dirty("./AGENTS.md")
+    assert not _is_start_blocking_dirty("AGENTS.md")
+    assert not _is_start_blocking_dirty("./AGENTS.md")
+
+
+def test_documentation_dirty_treats_mdc_as_safe() -> None:
+    assert _is_documentation_dirty(".cursor/rules/foo.mdc")
+    assert _is_documentation_dirty("notes.md")
+
+
+def test_dirty_scope_preflight_prefers_build_over_quick(
+    loop_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_ready(loop_root)
+    commands_path = loop_root / ".hive/implementation-loop/commands.json"
+    commands = json.loads(commands_path.read_text(encoding="utf-8"))
+    commands["build"] = "py -3.11 -c \"raise SystemExit(0)\""
+    commands["test:quick"] = "cmd /c exit 3" if sys.platform == "win32" else "/bin/sh -c 'exit 3'"
+    commands_path.write_text(json.dumps(commands), encoding="utf-8")
+    sleeps: list[float] = []
+    monkeypatch.setattr("hive_planner.implementation_loop.time.sleep", sleeps.append)
+    ok, reasons = _dirty_scope_preflight(loop_root)
+    assert ok is True
+    assert sleeps == [9, 9, 9]
+    assert "loop 1/4 build preflight passed" in reasons
+    assert not any("test:quick" in r for r in reasons)
+
+
+def test_start_auto_approves_dirty_root_agents_without_allow_dirty(loop_root: Path) -> None:
+    _install_ready(loop_root)
+    agents = loop_root / "AGENTS.md"
+    agents.write_text(agents.read_text(encoding="utf-8") + "\nchange\n", encoding="utf-8")
+
+    started = coordinator_start(loop_root, "feature-x")
+
+    assert started.ok is True
+    assert started.dirty_confidence_tier == "medium"
+    assert started.dirty_auto_start is True
+    assert "AGENTS.md" in started.unrelated_dirty
+
+
+def test_start_blocks_infrastructure_markdown_when_preflight_fails(loop_root: Path) -> None:
+    _install_ready(loop_root)
+    (loop_root / ".cursor" / "rules").mkdir(parents=True, exist_ok=True)
+    (loop_root / ".cursor" / "rules" / "changed.mdc").write_text("rule\n", encoding="utf-8")
+    commands_path = loop_root / ".hive/implementation-loop/commands.json"
+    commands = json.loads(commands_path.read_text(encoding="utf-8"))
+    fail_gate = "cmd /c exit 3" if sys.platform == "win32" else "/bin/sh -c 'exit 3'"
+    commands["build"] = fail_gate
+    commands["test:quick"] = fail_gate
+    commands_path.write_text(json.dumps(commands), encoding="utf-8")
+
+    with pytest.raises(CoordinatorError, match="low-confidence dirty") as exc:
+        coordinator_start(loop_root, "feature-x")
+
+    assert exc.value.fields["dirty_confidence_tier"] == "low"
+    assert exc.value.fields["dirty_auto_start"] is False
+    assert ".cursor/rules/changed.mdc" in exc.value.fields["unrelated_dirty"]
+
+
+def test_start_allows_dirty_declared_feature_target(loop_root: Path) -> None:
+    _install_ready(loop_root)
+    (loop_root / "docs/specs/feature-x/plan.md").write_text(
+        "# plan\n\n## File targets\n\n| File | Change |\n|------|--------|\n"
+        "| `src/ok.py` | implement |\n",
+        encoding="utf-8",
+    )
+    (loop_root / "src").mkdir()
+    (loop_root / "src/ok.py").write_text("already edited\n", encoding="utf-8")
+
+    started = coordinator_start(loop_root, "feature-x")
+
+    assert started.ok is True
+    state = json.loads((loop_root / ".hive/implementation-loop/state.json").read_text(encoding="utf-8"))
+    assert "src/ok.py" in state["baseline_dirty"]
+    assert "src/ok.py" in started.related_dirty
+    assert "src/ok.py" in started.feature_scope
+    assert started.unrelated_dirty == []
+
+
+def test_start_allow_dirty_and_handoff_cap(loop_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _install_ready(loop_root)
+    (loop_root / "scratch.py").write_text("dirt\n", encoding="utf-8")
+    monkeypatch.setattr("hive_planner.implementation_loop.time.sleep", lambda _seconds: None)
     started = coordinator_start(loop_root, "feature-x", allow_dirty=True)
     assert started.ok is True
     assert started.task == "T001"
@@ -158,6 +544,111 @@ def test_start_allow_dirty_and_handoff_cap(loop_root: Path) -> None:
     assert again.round_trips == 11
 
 
+def _ready_feature(root: Path, feature: str, plan: str, task: str = "T001 other work") -> None:
+    from hive_planner.spec_drift import SPEC_CREATION_SPEC_TAIL, SPEC_CREATION_TASKS_TAIL
+
+    spec = root / "docs" / "specs" / feature
+    spec.mkdir(parents=True, exist_ok=True)
+    (spec / "spec.md").write_text("# spec\n" + SPEC_CREATION_SPEC_TAIL, encoding="utf-8")
+    (spec / "plan.md").write_text(plan, encoding="utf-8")
+    (spec / "tasks.md").write_text(
+        f"# tasks\n\n## Slice\n\n- [ ] {task}\n" + SPEC_CREATION_TASKS_TAIL,
+        encoding="utf-8",
+    )
+    (root / "docs" / "delta" / "20_micro" / f"{feature}.md").write_text("# micro\n", encoding="utf-8")
+    (root / "AGENTS.md").write_text(f"# AGENTS\n\n## Active feature\n\n**{feature}**\n", encoding="utf-8")
+
+
+def test_start_blocks_declared_file_overlap(loop_root: Path) -> None:
+    _install_ready(loop_root)
+    (loop_root / "docs/specs/feature-x/plan.md").write_text(
+        "# plan\n\n## File targets\n\n| File | Change |\n|------|--------|\n| `src/shared.py` | both |\n",
+        encoding="utf-8",
+    )
+    coordinator_start(loop_root, "feature-x", allow_dirty=True)
+    before = (loop_root / ".hive/implementation-loop/state.json").read_text(encoding="utf-8")
+    _ready_feature(
+        loop_root,
+        "feature-y",
+        "# plan\n\n## File targets\n\n| File | Change |\n|------|--------|\n| src/shared.py | same |\n| `.hive/skip.json` | ignored |\n",
+    )
+    with pytest.raises(CoordinatorError, match="declared file overlap") as exc:
+        coordinator_start(loop_root, "feature-y", allow_dirty=True, force_feature=True)
+    assert exc.value.fields.get("overlap") == ["src/shared.py"]
+    assert "dirty" not in exc.value.fields
+    assert (loop_root / ".hive/implementation-loop/state.json").read_text(encoding="utf-8") == before
+
+    started = coordinator_start(
+        loop_root,
+        "feature-y",
+        allow_dirty=True,
+        force_feature=True,
+        allow_overlap=True,
+    )
+    assert started.ok is True
+    assert started.feature == "feature-y"
+
+
+def test_start_complete_feature_still_needs_force_when_another_is_running(loop_root: Path) -> None:
+    from hive_planner.spec_drift import SPEC_CREATION_TASKS_TAIL
+
+    _install_ready(loop_root)
+    coordinator_start(loop_root, "feature-x", allow_dirty=True)
+    before = (loop_root / ".hive/implementation-loop/state.json").read_text(encoding="utf-8")
+    _ready_feature(loop_root, "feature-y", "# plan\n")
+    (loop_root / "docs/specs/feature-y/tasks.md").write_text(
+        "# tasks\n\n- [x] T001 done\n" + SPEC_CREATION_TASKS_TAIL,
+        encoding="utf-8",
+    )
+    with pytest.raises(CoordinatorError, match="loop is running") as exc:
+        coordinator_start(loop_root, "feature-y", allow_dirty=True)
+    assert "feature-x" in str(exc.value)
+    assert (loop_root / ".hive/implementation-loop/state.json").read_text(encoding="utf-8") == before
+    started = coordinator_start(loop_root, "feature-y", allow_dirty=True, force_feature=True)
+    assert started.ok is True
+    assert started.blocked_reason == "complete"
+    assert started.feature == "feature-y"
+
+
+def test_start_blocks_overlap_when_plan_is_utf16_le_without_bom(loop_root: Path) -> None:
+    _install_ready(loop_root)
+    (loop_root / "docs/specs/feature-x/plan.md").write_text(
+        "# plan\n\n## File targets\n\n| File | Change |\n|------|--------|\n| `src/shared.py` | both |\n",
+        encoding="utf-8",
+    )
+    coordinator_start(loop_root, "feature-x", allow_dirty=True)
+    _ready_feature(
+        loop_root,
+        "feature-y",
+        "# plan\n\n## File targets\n\n| File | Change |\n|------|--------|\n| src/shared.py | same |\n",
+    )
+    plan = loop_root / "docs/specs/feature-y/plan.md"
+    plan.write_bytes(plan.read_bytes().decode("utf-8").encode("utf-16-le"))
+    with pytest.raises(CoordinatorError, match="declared file overlap"):
+        coordinator_start(loop_root, "feature-y", allow_dirty=True, force_feature=True)
+
+
+def test_start_overlap_directory_prefix_and_hive_ignored(loop_root: Path) -> None:
+    _install_ready(loop_root)
+    (loop_root / "docs/specs/feature-x/plan.md").write_text(
+        "# plan\n\n## File targets\n\n| File | Change |\n|------|--------|\n| `src/pkg/` | tree |\n| `.hive/state.json` | skip |\n",
+        encoding="utf-8",
+    )
+    coordinator_start(loop_root, "feature-x", allow_dirty=True)
+    _ready_feature(
+        loop_root,
+        "feature-y",
+        "# plan\n\n## File targets\n\n| File | Change |\n|------|--------|\n| `Src/Pkg/Mod.py` | child |\n| `.hive/state.json` | skip |\n",
+    )
+    if sys.platform == "win32":
+        with pytest.raises(CoordinatorError, match="declared file overlap") as exc:
+            coordinator_start(loop_root, "feature-y", force_feature=True, allow_dirty=True)
+        assert exc.value.fields.get("overlap") == ["Src/Pkg/Mod.py"]
+    else:
+        started = coordinator_start(loop_root, "feature-y", force_feature=True, allow_dirty=True)
+        assert started.ok is True
+
+
 def test_start_force_feature_resets_result_when_task_id_matches(loop_root: Path) -> None:
     _install_ready(loop_root)
     coordinator_start(loop_root, "feature-x")
@@ -165,9 +656,15 @@ def test_start_force_feature_resets_result_when_task_id_matches(loop_root: Path)
     _write_result(loop_root, "T001", "coder", "pass")
     spec = loop_root / "docs" / "specs" / "feature-y"
     spec.mkdir(parents=True)
-    (spec / "spec.md").write_text("# spec\n", encoding="utf-8")
+    from hive_planner.spec_drift import SPEC_CREATION_SPEC_TAIL, SPEC_CREATION_TASKS_TAIL
+
+    (spec / "spec.md").write_text("# spec\n" + SPEC_CREATION_SPEC_TAIL, encoding="utf-8")
     (spec / "plan.md").write_text("# plan\n", encoding="utf-8")
-    (spec / "tasks.md").write_text("# tasks\n\n## Slice\n\n- [ ] T001 other work\n", encoding="utf-8")
+    (spec / "tasks.md").write_text(
+        "# tasks\n\n## Slice\n\n- [ ] T001 other work\n" + SPEC_CREATION_TASKS_TAIL,
+        encoding="utf-8",
+    )
+    (loop_root / "AGENTS.md").write_text("# AGENTS\n\n## Active feature\n\n**feature-y**\n", encoding="utf-8")
     (loop_root / "docs" / "delta" / "20_micro" / "feature-y.md").write_text("# micro\n", encoding="utf-8")
     started = coordinator_start(loop_root, "feature-y", allow_dirty=True, force_feature=True)
     assert started.ok is True
@@ -211,13 +708,58 @@ def test_commit_refuses_when_current_task_already_checked(loop_root: Path) -> No
     assert "- [ ] T002 later" in tasks.read_text(encoding="utf-8")
 
 
+def test_is_repo_root_agents_md_ignores_nested_copies() -> None:
+    assert _is_repo_root_agents_md("AGENTS.md") is True
+    assert _is_repo_root_agents_md("./AGENTS.md") is True
+    assert _is_repo_root_agents_md(".cursor/plugins/hive-continual-learning/AGENTS.md") is False
+    assert _is_repo_root_agents_md("docs/AGENTS.md") is False
+    assert _is_repo_root_agents_md("AGENTS.md.bak") is False
+
+
+def test_commit_does_not_block_on_dirty_root_agents_md(loop_root: Path) -> None:
+    _install_ready(loop_root)
+    agents = loop_root / "AGENTS.md"
+    agents.write_text(agents.read_text(encoding="utf-8") + "\n- extra\n", encoding="utf-8")
+    coordinator_start(loop_root, "feature-x")
+    (loop_root / "src").mkdir()
+    (loop_root / "src" / "ok.py").write_text("x = 1\n", encoding="utf-8")
+    _pass_roles_to_reviewer(loop_root)
+    _write_result(loop_root, "T001", "reviewer", "pass")
+    coordinator_accept(loop_root, "reviewer")
+    report = coordinator_commit(loop_root)
+    assert report.ok is True
+    # Pre-existing AGENTS.md dirt is baseline: it stays unstaged, not committed.
+    assert "AGENTS.md" in _dirty_paths(loop_root)
+
+
+def test_commit_allows_nested_plugin_agents_md(loop_root: Path) -> None:
+    _install_ready(loop_root)
+    coordinator_start(loop_root, "feature-x")
+    (loop_root / "src").mkdir()
+    (loop_root / "src" / "ok.py").write_text("x = 1\n", encoding="utf-8")
+    _pass_roles_to_reviewer(loop_root)
+    _write_result(loop_root, "T001", "reviewer", "pass")
+    coordinator_accept(loop_root, "reviewer")
+    nested = loop_root / ".cursor" / "plugins" / "hive-continual-learning" / "AGENTS.md"
+    nested.parent.mkdir(parents=True)
+    nested.write_text("# plugin notes\n", encoding="utf-8")
+    report = coordinator_commit(loop_root)
+    assert report.ok is True
+
+
 def test_commit_checks_off_current_task_not_first_open(loop_root: Path) -> None:
     tasks = loop_root / "docs/specs/feature-x/tasks.md"
-    tasks.write_text("# tasks\n\n## Slice\n\n- [ ] T001 do the thing\n- [ ] T002 later\n", encoding="utf-8")
+    from hive_planner.spec_drift import SPEC_CREATION_TASKS_TAIL
+
+    tasks.write_text(
+        "# tasks\n\n## Slice\n\n- [ ] T001 do the thing\n- [ ] T002 later\n" + SPEC_CREATION_TASKS_TAIL,
+        encoding="utf-8",
+    )
     _install_ready(loop_root)
     coordinator_start(loop_root, "feature-x")
     tasks.write_text(
-        "# tasks\n\n## Slice\n\n- [ ] T000 inserted first\n- [ ] T001 do the thing\n- [ ] T002 later\n",
+        "# tasks\n\n## Slice\n\n- [ ] T000 inserted first\n- [ ] T001 do the thing\n- [ ] T002 later\n"
+        + SPEC_CREATION_TASKS_TAIL,
         encoding="utf-8",
     )
     (loop_root / "src").mkdir()
@@ -239,17 +781,102 @@ def test_commit_checks_off_current_task_not_first_open(loop_root: Path) -> None:
     assert "- [ ] T002 later" in text
 
 
-def test_commit_refuses_without_reviewer_pass(loop_root: Path) -> None:
+def test_commit_keeps_crlf_tasks_file_line_endings(loop_root: Path) -> None:
+    """Check-off must write tasks.md back with the line endings it read.
+
+    Text-mode write_text on Windows turned each saved CRLF into CR CR LF, one more CR per
+    commit. Reading in text mode hides that (CR CR LF reads as two newlines), so compare bytes.
+    """
+    tasks = loop_root / "docs/specs/feature-x/tasks.md"
+    from hive_planner.spec_drift import SPEC_CREATION_TASKS_TAIL
+
+    body = "# tasks\n\n## Slice\n\n- [ ] T001 do the thing\n- [ ] T002 later\n" + SPEC_CREATION_TASKS_TAIL
+    tasks.write_bytes(body.replace("\n", "\r\n").encode("utf-8"))
     _install_ready(loop_root)
     coordinator_start(loop_root, "feature-x")
+    (loop_root / "src").mkdir()
+    (loop_root / "src" / "ok.py").write_text("x = 1\n", encoding="utf-8")
+    _pass_roles_to_reviewer(loop_root)
+    _write_result(loop_root, "T001", "reviewer", "pass")
+    coordinator_accept(loop_root, "reviewer")
+    report = coordinator_commit(loop_root)
+    assert report.ok is True
+    data = tasks.read_bytes()
+    assert b"\r\r" not in data
+    assert data.count(b"\r\n") == data.count(b"\n")
+    assert b"- [x] T001 do the thing\r\n" in data
+    assert b"- [ ] T002 later\r\n" in data
+
+
+def test_commit_ignores_unresolved_assumption_inside_a_fence(loop_root: Path) -> None:
+    tasks = loop_root / "docs/specs/feature-x/tasks.md"
+    from hive_planner.spec_drift import SPEC_CREATION_TASKS_TAIL
+
+    _install_ready(loop_root)
+    coordinator_start(loop_root, "feature-x")
+    tasks.write_text(
+        "# tasks\n\n## Slice\n\n```\n- [ ] T001 assumption: unresolved\n```\n\n"
+        "- [ ] T001 do the thing\n" + SPEC_CREATION_TASKS_TAIL,
+        encoding="utf-8",
+    )
+    (loop_root / "src").mkdir()
+    (loop_root / "src" / "ok.py").write_text("x = 1\n", encoding="utf-8")
     coordinator_handoff(loop_root, "coder")
     _write_result(loop_root, "T001", "coder", "pass")
     coordinator_accept(loop_root, "coder")
     coordinator_handoff(loop_root, "checker")
     _write_result(loop_root, "T001", "checker", "pass")
     coordinator_accept(loop_root, "checker")
-    with pytest.raises(CoordinatorError, match="reviewer"):
+    coordinator_handoff(loop_root, "reviewer")
+    _write_result(loop_root, "T001", "reviewer", "pass")
+    coordinator_accept(loop_root, "reviewer")
+    report = coordinator_commit(loop_root)
+    assert report.ok is True
+    text = tasks.read_text(encoding="utf-8")
+    assert "- [ ] T001 assumption: unresolved" in text
+    assert "- [x] T001 do the thing" in text
+
+
+def test_commit_still_blocks_a_real_unresolved_assumption(loop_root: Path) -> None:
+    tasks = loop_root / "docs/specs/feature-x/tasks.md"
+    from hive_planner.spec_drift import SPEC_CREATION_TASKS_TAIL
+
+    _install_ready(loop_root)
+    coordinator_start(loop_root, "feature-x")
+    tasks.write_text(
+        "# tasks\n\n## Slice\n\n```\n- [ ] T001 do the thing\n```\n\n"
+        "- [ ] T001 do the thing assumption: unresolved\n" + SPEC_CREATION_TASKS_TAIL,
+        encoding="utf-8",
+    )
+    (loop_root / "src").mkdir()
+    (loop_root / "src" / "ok.py").write_text("x = 1\n", encoding="utf-8")
+    coordinator_handoff(loop_root, "coder")
+    _write_result(loop_root, "T001", "coder", "pass")
+    coordinator_accept(loop_root, "coder")
+    coordinator_handoff(loop_root, "checker")
+    _write_result(loop_root, "T001", "checker", "pass")
+    coordinator_accept(loop_root, "checker")
+    coordinator_handoff(loop_root, "reviewer")
+    _write_result(loop_root, "T001", "reviewer", "pass")
+    coordinator_accept(loop_root, "reviewer")
+    with pytest.raises(CoordinatorError, match="unresolved assumption"):
         coordinator_commit(loop_root)
+    assert "- [ ] T001 do the thing assumption: unresolved" in tasks.read_text(encoding="utf-8")
+
+
+def test_commit_succeeds_without_reviewer_pass(loop_root: Path) -> None:
+    _install_ready(loop_root)
+    coordinator_start(loop_root, "feature-x")
+    (loop_root / "src").mkdir()
+    (loop_root / "src" / "ok.py").write_text("x = 1\n", encoding="utf-8")
+    coordinator_handoff(loop_root, "coder")
+    _write_result(loop_root, "T001", "coder", "pass")
+    coordinator_accept(loop_root, "coder")
+    coordinator_handoff(loop_root, "checker")
+    _write_result(loop_root, "T001", "checker", "pass")
+    coordinator_accept(loop_root, "checker")
+    report = coordinator_commit(loop_root)
+    assert report.ok is True
 
 
 def test_commit_skips_pytest_cache(loop_root: Path) -> None:
@@ -344,7 +971,7 @@ def test_1pack_handoff_allows_any_role_name(loop_root: Path) -> None:
 
 def test_codespec_steps_follow_the_pack_and_mark_a_stop(loop_root: Path) -> None:
     idle = codespec_step_states(PACK_1)
-    assert [step["state"] for step in idle] == ["waiting", "waiting", "waiting", "waiting"]
+    assert [step["state"] for step in idle] == ["waiting", "waiting", "waiting"]
     assert "Coordinator implements" in codespec_progress_text(None, PACK_1)
     assert "Coordinator commits" in codespec_progress_text(None, PACK_4)
 
@@ -361,6 +988,21 @@ def test_codespec_steps_follow_the_pack_and_mark_a_stop(loop_root: Path) -> None
     assert "1. Coder — now" in stopped
     assert "2. Check — stopped" in stopped
     assert codespec_role_for(loop_root, PACK_4, "handoff") == "coder"
+
+
+def test_checker_fail_with_question_rehands_the_checker(loop_root: Path) -> None:
+    _install_ready(loop_root)
+    coordinator_start(loop_root, "feature-x")
+    _write_result(loop_root, "T001", "coder", "pass")
+    _write_result(loop_root, "T001", "checker", "fail", question="Which layout?")
+    progress = codespec_progress_text(loop_root, PACK_4)
+    assert "2. Check — stopped" in progress
+    assert "1. Coder — now" not in progress
+    role = codespec_role_for(loop_root, PACK_4, "handoff")
+    assert role == "checker"
+    handed = coordinator_handoff(loop_root, role)
+    assert handed.ok is True
+    assert handed.role == "checker"
 
 
 def test_1pack_steps_name_the_coordinator_pass(loop_root: Path) -> None:
@@ -500,11 +1142,17 @@ def test_commit_refuses_trunk_branch(loop_root: Path, monkeypatch: pytest.Monkey
 
 def test_handoff_describes_current_task_not_first_open(loop_root: Path) -> None:
     tasks = loop_root / "docs/specs/feature-x/tasks.md"
-    tasks.write_text("# tasks\n\n## Slice\n\n- [ ] T001 do the thing\n- [ ] T002 later\n", encoding="utf-8")
+    from hive_planner.spec_drift import SPEC_CREATION_TASKS_TAIL
+
+    tasks.write_text(
+        "# tasks\n\n## Slice\n\n- [ ] T001 do the thing\n- [ ] T002 later\n" + SPEC_CREATION_TASKS_TAIL,
+        encoding="utf-8",
+    )
     _install_ready(loop_root)
     coordinator_start(loop_root, "feature-x")
     tasks.write_text(
-        "# tasks\n\n## Slice\n\n- [ ] T000 inserted first\n- [ ] T001 do the thing\n- [ ] T002 later\n",
+        "# tasks\n\n## Slice\n\n- [ ] T000 inserted first\n- [ ] T001 do the thing\n- [ ] T002 later\n"
+        + SPEC_CREATION_TASKS_TAIL,
         encoding="utf-8",
     )
     coordinator_handoff(loop_root, "coder")
@@ -514,29 +1162,16 @@ def test_handoff_describes_current_task_not_first_open(loop_root: Path) -> None:
     assert "T000" not in text
 
 
-def test_reviewer_fail_returns_to_coder(loop_root: Path) -> None:
+def test_reviewer_fail_does_not_block_commit(loop_root: Path) -> None:
     _install_ready(loop_root)
     coordinator_start(loop_root, "feature-x")
+    (loop_root / "src").mkdir()
+    (loop_root / "src" / "ok.py").write_text("x = 1\n", encoding="utf-8")
     _pass_roles_to_reviewer(loop_root)
     _write_result(loop_root, "T001", "reviewer", "fail")
-    accepted = coordinator_accept(loop_root, "reviewer")
-    assert accepted.next_role == "coder"
-    with pytest.raises(CoordinatorError, match="returns to coder"):
-        coordinator_handoff(loop_root, "reviewer")
-    with pytest.raises(CoordinatorError, match="returns to coder"):
-        coordinator_handoff(loop_root, "checker")
-    again = coordinator_handoff(loop_root, "coder")
-    assert again.ok is True
-    _write_result(loop_root, "T001", "coder", "pass")
-    coordinator_accept(loop_root, "coder")
-    with pytest.raises(CoordinatorError, match="checker pass after the last coder"):
-        coordinator_handoff(loop_root, "reviewer")
-    checker = coordinator_handoff(loop_root, "checker")
-    assert checker.ok is True
-    _write_result(loop_root, "T001", "checker", "pass")
-    coordinator_accept(loop_root, "checker")
-    reviewer = coordinator_handoff(loop_root, "reviewer")
-    assert reviewer.ok is True
+    coordinator_accept(loop_root, "reviewer")
+    report = coordinator_commit(loop_root)
+    assert report.ok is True
 
 
 def test_commit_refuses_reviewer_pass_before_new_checker(loop_root: Path) -> None:
@@ -649,8 +1284,11 @@ def test_test_full_failure_does_not_advance_task(
     import hive_planner.implementation_loop as mod
 
     tasks = loop_root / "docs/specs/feature-x/tasks.md"
+    from hive_planner.spec_drift import SPEC_CREATION_TASKS_TAIL
+
     tasks.write_text(
-        "# tasks\n\n## Slice A\n\n- [ ] T001 do the thing\n\n## Slice B\n\n- [ ] T002 later\n",
+        "# tasks\n\n## Slice A\n\n- [ ] T001 do the thing\n\n## Slice B\n\n- [ ] T002 later\n"
+        + SPEC_CREATION_TASKS_TAIL,
         encoding="utf-8",
     )
     _install_ready(loop_root)
@@ -700,7 +1338,7 @@ def test_commit_refuses_detached_head(loop_root: Path, monkeypatch: pytest.Monke
         coordinator_commit(loop_root)
 
 
-def test_checker_needs_sign_off_blocks_coder(loop_root: Path) -> None:
+def test_checker_needs_sign_off_does_not_block_coder(loop_root: Path) -> None:
     _install_ready(loop_root)
     coordinator_start(loop_root, "feature-x")
     coordinator_handoff(loop_root, "coder")
@@ -709,14 +1347,17 @@ def test_checker_needs_sign_off_blocks_coder(loop_root: Path) -> None:
     coordinator_handoff(loop_root, "checker")
     _write_result(loop_root, "T001", "checker", "needs-sign-off")
     coordinator_accept(loop_root, "checker")
-    with pytest.raises(CoordinatorError, match="needs-sign-off"):
-        coordinator_handoff(loop_root, "coder")
+    handed = coordinator_handoff(loop_root, "coder")
+    assert handed.ok is True
 
 
 def test_missing_test_full_binary_blocks_without_crash(loop_root: Path) -> None:
     tasks = loop_root / "docs/specs/feature-x/tasks.md"
+    from hive_planner.spec_drift import SPEC_CREATION_TASKS_TAIL
+
     tasks.write_text(
-        "# tasks\n\n## Slice A\n\n- [ ] T001 do the thing\n\n## Slice B\n\n- [ ] T002 later\n",
+        "# tasks\n\n## Slice A\n\n- [ ] T001 do the thing\n\n## Slice B\n\n- [ ] T002 later\n"
+        + SPEC_CREATION_TASKS_TAIL,
         encoding="utf-8",
     )
     _install_ready(loop_root)
@@ -839,9 +1480,11 @@ def test_missing_gh_leaves_pr_url_empty(tmp_path: Path, monkeypatch: pytest.Monk
     assert _open_or_reuse_pull_request(tmp_path, state, "feature-x") == ""
 
 
-def test_needs_sign_off_blocks_commit_and_coder(loop_root: Path) -> None:
+def test_needs_sign_off_does_not_block_commit_or_coder(loop_root: Path) -> None:
     _install_ready(loop_root)
     coordinator_start(loop_root, "feature-x")
+    (loop_root / "src").mkdir()
+    (loop_root / "src" / "ok.py").write_text("x = 1\n", encoding="utf-8")
     coordinator_handoff(loop_root, "coder")
     _write_result(loop_root, "T001", "coder", "pass")
     coordinator_accept(loop_root, "coder")
@@ -852,10 +1495,8 @@ def test_needs_sign_off_blocks_commit_and_coder(loop_root: Path) -> None:
     _write_result(loop_root, "T001", "reviewer", "needs-sign-off")
     accepted = coordinator_accept(loop_root, "reviewer")
     assert accepted.blocked_reason == "needs-sign-off"
-    with pytest.raises(CoordinatorError, match="needs-sign-off"):
-        coordinator_commit(loop_root)
-    with pytest.raises(CoordinatorError, match="needs-sign-off"):
-        coordinator_handoff(loop_root, "coder")
+    report = coordinator_commit(loop_root)
+    assert report.ok is True
 
 
 def test_check_requires_coder_pass(loop_root: Path) -> None:
@@ -904,6 +1545,113 @@ def test_check_appends_fail_when_build_exits_nonzero(loop_root: Path) -> None:
     assert _last_outcome(entries, "T001", "checker") == "fail"
 
 
+def test_checker_diagnoses_repairable_blocker_and_handoff_carries_it(
+    loop_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_ready(loop_root)
+    monkeypatch.setattr("hive_planner.implementation_loop.time.sleep", lambda _seconds: None)
+    monkeypatch.setattr(
+        "hive_planner.implementation_loop._run_named_command",
+        lambda _root, key: subprocess.CompletedProcess(
+            [key], 1, stdout="", stderr="TypeError: got an unexpected keyword argument"
+        ),
+    )
+    coordinator_start(loop_root, "feature-x")
+    coordinator_handoff(loop_root, "coder")
+    _write_result(loop_root, "T001", "coder", "pass")
+    coordinator_accept(loop_root, "coder")
+
+    report = coordinator_check(loop_root)
+    assert report.ok is False
+    assert report.blocker["class"] == "interface-mismatch"
+    assert report.blocker["repairable"] is True
+    blocker_path = loop_root / ".hive/implementation-loop/blocker.json"
+    assert json.loads(blocker_path.read_text(encoding="utf-8"))["attempt"] == 1
+
+    coordinator_accept(loop_root, "checker")
+    handoff = coordinator_handoff(loop_root, "coder")
+    assert handoff.ok is True
+    handoff_text = (loop_root / ".hive/implementation-loop/handoff.md").read_text(encoding="utf-8")
+    assert "blocker_class: interface-mismatch" in handoff_text
+    assert "blocker_pause_seconds: 9" in handoff_text
+
+
+def test_checker_diagnosis_fails_closed_for_unknown_errors() -> None:
+    diagnosis = diagnose_checker_blocker("AssertionError: product behavior differs")
+    assert diagnosis["repairable"] is False
+    assert diagnosis["class"] == "unrecognized-checker-failure"
+
+
+def test_blocker_evidence_redacts_credentials() -> None:
+    from hive_planner.implementation_loop import _redact_blocker_evidence
+
+    safe = _redact_blocker_evidence("Authorization: Bearer abc123 token=xyz password: secret")
+    assert "abc123" not in safe
+    assert "xyz" not in safe
+    assert "secret" not in safe
+    assert "<redacted>" in safe
+
+
+def test_one_pack_repair_returns_to_coordinator(loop_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _install_ready(loop_root, PACK_1)
+    monkeypatch.setattr("hive_planner.implementation_loop.time.sleep", lambda _seconds: None)
+    monkeypatch.setattr(
+        "hive_planner.implementation_loop._run_named_command",
+        lambda _root, key: subprocess.CompletedProcess(
+            [key], 1, stdout="", stderr="TypeError: got an unexpected keyword argument"
+        ),
+    )
+    coordinator_start(loop_root, "feature-x")
+    report = coordinator_check(loop_root)
+    assert report.ok is False
+    assert report.next_role == "coordinator"
+    coordinator_accept(loop_root, "checker")
+    handoff = coordinator_handoff(loop_root, "coordinator")
+    assert handoff.ok is True
+    assert "blocker_class: interface-mismatch" in (
+        loop_root / ".hive/implementation-loop/handoff.md"
+    ).read_text(encoding="utf-8")
+
+
+def test_stale_blocker_is_not_attached_to_new_task(loop_root: Path) -> None:
+    _install_ready(loop_root, PACK_1)
+    coordinator_start(loop_root, "feature-x")
+    blocker_path = loop_root / ".hive/implementation-loop/blocker.json"
+    blocker_path.write_text(
+        json.dumps({"feature": "other", "task": "T999", "repairable": True}),
+        encoding="utf-8",
+    )
+    handoff = coordinator_handoff(loop_root, "coordinator")
+    assert handoff.ok is True
+    assert "blocker_class:" not in (
+        loop_root / ".hive/implementation-loop/handoff.md"
+    ).read_text(encoding="utf-8")
+
+
+def test_malformed_blocker_pause_is_bounded(
+    loop_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_ready(loop_root, PACK_1)
+    pauses: list[int] = []
+    monkeypatch.setattr("hive_planner.implementation_loop.time.sleep", pauses.append)
+    coordinator_start(loop_root, "feature-x")
+    (loop_root / ".hive/implementation-loop/blocker.json").write_text(
+        json.dumps(
+            {
+                "feature": "feature-x",
+                "task": "T001",
+                "repairable": True,
+                "attempt": 1,
+                "max_attempts": 4,
+                "pause_seconds": 10**100,
+            }
+        ),
+        encoding="utf-8",
+    )
+    coordinator_handoff(loop_root, "coordinator")
+    assert pauses == [9]
+
+
 def test_check_appends_fail_when_build_command_missing(loop_root: Path) -> None:
     _install_ready(loop_root)
     coordinator_start(loop_root, "feature-x")
@@ -921,6 +1669,56 @@ def test_check_appends_fail_when_build_command_missing(loop_root: Path) -> None:
     text = (loop_root / ".hive/implementation-loop/result.md").read_text(encoding="utf-8")
     assert "commands.json missing build" in text
     assert _last_outcome(parse_result_entries(text), "T001", "checker") == "fail"
+
+
+def test_cli_handoff_rejects_unknown_role_and_keeps_coder(loop_root: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from hive_planner.cli import main
+
+    _install_ready(loop_root)
+    coordinator_start(loop_root, "feature-x")
+    state_path = loop_root / ".hive/implementation-loop/state.json"
+    before = json.loads(state_path.read_text(encoding="utf-8"))["round_trips"]
+    code = main(
+        ["--root", str(loop_root), "implementation-loop", "handoff", "--role", "banana"]
+    )
+    assert code == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert payload["role"] == "banana"
+    assert json.loads(state_path.read_text(encoding="utf-8"))["round_trips"] == before
+    assert not (loop_root / ".hive/implementation-loop/handoff.md").is_file()
+    code = main(
+        ["--root", str(loop_root), "implementation-loop", "handoff", "--role", "Coder"]
+    )
+    assert code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["role"] == "coder"
+    assert json.loads(state_path.read_text(encoding="utf-8"))["round_trips"] == before + 1
+
+
+def test_mcp_handoff_rejects_unknown_role_and_keeps_coder(loop_root: Path) -> None:
+    from hive_planner.mcp_server import call_tool
+
+    _install_ready(loop_root)
+    coordinator_start(loop_root, "feature-x")
+    state_path = loop_root / ".hive/implementation-loop/state.json"
+    before = json.loads(state_path.read_text(encoding="utf-8"))["round_trips"]
+    payload = call_tool(
+        "hive_implementation_loop_handoff",
+        {"root": str(loop_root), "role": "banana"},
+    )
+    assert payload["ok"] is False
+    assert payload["role"] == "banana"
+    assert json.loads(state_path.read_text(encoding="utf-8"))["round_trips"] == before
+    assert not (loop_root / ".hive/implementation-loop/handoff.md").is_file()
+    payload = call_tool(
+        "hive_implementation_loop_handoff",
+        {"root": str(loop_root), "role": "Coder"},
+    )
+    assert payload["ok"] is True
+    assert payload["role"] == "coder"
+    assert json.loads(state_path.read_text(encoding="utf-8"))["round_trips"] == before + 1
 
 
 def test_cli_check_exits_2_when_checker_fails(loop_root: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -973,4 +1771,24 @@ def test_installed_text_calls_python_gates() -> None:
     assert "implementation-loop commit" in coordinator
     assert "Do not `git commit`" in command or "Do not `git commit`" in coordinator
     assert "bug hunt" in command.lower()
-    assert "then checker, then reviewer" in coordinator
+    assert "then checker" in coordinator
+    assert "Review and sign-off are not loop gates" in coordinator
+
+
+def test_utf16_result_still_shows_the_coder_pass(loop_root: Path) -> None:
+    _install_ready(loop_root)
+    coordinator_start(loop_root, "feature-x")
+    coordinator_handoff(loop_root, "coder")
+    result = loop_root / ".hive" / "implementation-loop" / "result.md"
+    result.write_text(
+        "\n- task: T001\n  role: coder\n  outcome: pass\n  evidence: test\n",
+        encoding="utf-16",
+    )
+
+    checked = coordinator_check(loop_root)
+
+    assert checked.ok is True
+    text = result.read_text(encoding="utf-8")
+    assert "role: coder" in text
+    assert "outcome: pass" in text
+    assert "role: checker" in text

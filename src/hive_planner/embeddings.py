@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass, field
 
 from hive_planner.discovery import content_hash
 from hive_planner.models import ChunkIndex, ChunkRecord, DocumentIndex
+from hive_planner.text_files import read_text as _read_json_text
 
 BUILTIN_MODEL_ID = "hive-tfidf-v1"
 ST_MODEL_ID = "all-MiniLM-L6-v2"
@@ -109,8 +110,8 @@ def load_embedding_index(path) -> EmbeddingIndex:
     if not path.exists():
         return EmbeddingIndex(model_id=active_model_id())
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
+        data = json.loads(_read_json_text(path))
+    except (json.JSONDecodeError, OSError, UnicodeError):
         return EmbeddingIndex(model_id=active_model_id())
     if not isinstance(data, dict):
         return EmbeddingIndex(model_id=active_model_id())

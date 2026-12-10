@@ -1,0 +1,8 @@
+---
+description: Start the agnostic loop when the user asks for the hive loop kit
+alwaysApply: true
+---
+
+When the user asks to run the agnostic loop — including "agnostic loop", "hive loop kit", "run the agnostic loop", "start the agnostic loop", `/agnostic-loop` — read `.cursor/commands/agnostic-loop.md` and execute it in this turn. If that file is missing, report that the loop is not installed and stop.
+
+A question about the loop is not a start signal. An implementation-loop or bug-hunt phrase is not a start signal.

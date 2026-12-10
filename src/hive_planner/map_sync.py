@@ -6,6 +6,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from hive_planner.config import RepoPaths
+from hive_planner.fs_links import is_reparse_dir as _is_reparse_dir
+from hive_planner.fs_links import walk_files
+from hive_planner.text_files import read_text_lf as _read_text
 
 TABLE_ROW_RE = re.compile(r"^\| `([^`]+)` \| (.+) \|$")
 PROJECT_ROW_RE = re.compile(r"^\| `([^`]+)` \| (.+) \| (.+) \|$")
@@ -31,21 +34,32 @@ class MapSyncReport:
         }
 
 
+def _iter_files(root: Path, match) -> list[Path]:
+    """Files under root. A link, a junction, or a cloud placeholder folder is not entered."""
+    return sorted(path for path in walk_files(root, _is_reparse_dir) if match(path))
+
+
 def discover_src_modules(paths: RepoPaths) -> list[str]:
     src_root = paths.root / "src"
     if not src_root.exists():
         return []
     modules: list[str] = []
     for pkg_dir in sorted(p for p in src_root.iterdir() if p.is_dir()):
-        for py_file in sorted(pkg_dir.rglob("*.py")):
-            if py_file.name == "__init__.py":
-                continue
+        for py_file in _iter_files(
+            pkg_dir,
+            lambda path: path.suffix == ".py" and path.name != "__init__.py",
+        ):
             modules.append(py_file.relative_to(paths.root).as_posix())
     return modules
 
 
-def import_module_to_src_path(import_module: str, repo_root: Path | None = None) -> str | None:
-    if not import_module or not import_module.startswith("hive_planner"):
+def import_module_to_src_path(
+    import_module: str,
+    repo_root: Path | None = None,
+    *,
+    package: str = "hive_planner",
+) -> str | None:
+    if not import_module or not import_module.startswith(package):
         return None
     parts = import_module.split(".")
     direct = Path("src", *parts).with_suffix(".py")
@@ -59,10 +73,34 @@ def import_module_to_src_path(import_module: str, repo_root: Path | None = None)
     return None
 
 
-def _imports_in_test_file(test_path: Path, repo_root: Path) -> set[str]:
+def _src_package_names(paths: RepoPaths) -> tuple[str, ...]:
+    """Import roots under src/. A bootstrapped project's own slug package counts."""
+    src_root = paths.root / "src"
+    if not src_root.is_dir():
+        return ("hive_planner",)
+    names = sorted(
+        p.name
+        for p in src_root.iterdir()
+        if p.is_dir() and p.name.isidentifier() and p.name != "__pycache__"
+    )
+    return tuple(names) or ("hive_planner",)
+
+
+def _match_package(module: str, packages: tuple[str, ...]) -> str | None:
+    for package in packages:
+        if module == package or module.startswith(f"{package}."):
+            return package
+    return None
+
+
+def _imports_in_test_file(
+    test_path: Path,
+    repo_root: Path,
+    packages: tuple[str, ...] = ("hive_planner",),
+) -> set[str]:
     try:
-        tree = ast.parse(test_path.read_text(encoding="utf-8"))
-    except (SyntaxError, OSError):
+        tree = ast.parse(_read_text(test_path))
+    except (SyntaxError, OSError, UnicodeError):
         return set()
     modules: set[str] = set()
     for node in ast.walk(tree):
@@ -71,37 +109,45 @@ def _imports_in_test_file(test_path: Path, repo_root: Path) -> set[str]:
                 continue
             if not node.module:
                 continue
-            if node.module == "hive_planner":
+            package = _match_package(node.module, packages)
+            if package is None:
+                continue
+            if node.module == package:
                 for alias in node.names:
                     if alias.name == "*":
                         continue
                     src_path = import_module_to_src_path(
-                        f"hive_planner.{alias.name}",
+                        f"{package}.{alias.name}",
                         repo_root=repo_root,
+                        package=package,
                     )
                     if src_path:
                         modules.add(src_path)
             else:
-                if not node.module.startswith("hive_planner"):
-                    continue
                 for alias in node.names:
                     if alias.name == "*":
                         continue
                     sub_path = import_module_to_src_path(
                         f"{node.module}.{alias.name}",
                         repo_root=repo_root,
+                        package=package,
                     )
                     if sub_path:
                         modules.add(sub_path)
                         continue
-                    src_path = import_module_to_src_path(node.module, repo_root=repo_root)
+                    src_path = import_module_to_src_path(
+                        node.module, repo_root=repo_root, package=package
+                    )
                     if src_path:
                         modules.add(src_path)
         elif isinstance(node, ast.Import):
             for alias in node.names:
-                if not alias.name.startswith("hive_planner"):
+                package = _match_package(alias.name, packages)
+                if package is None:
                     continue
-                src_path = import_module_to_src_path(alias.name, repo_root=repo_root)
+                src_path = import_module_to_src_path(
+                    alias.name, repo_root=repo_root, package=package
+                )
                 if src_path:
                     modules.add(src_path)
     return modules
@@ -112,23 +158,28 @@ def discover_test_mappings(paths: RepoPaths) -> dict[str, set[str]]:
     mapping: dict[str, set[str]] = {}
     if not tests_root.exists():
         return mapping
-    for test_file in sorted(tests_root.rglob("test_*.py")):
+    packages = _src_package_names(paths)
+    for test_file in _iter_files(
+        tests_root,
+        lambda path: path.name.startswith("test_") and path.suffix == ".py",
+    ):
         rel_test = test_file.relative_to(paths.root).as_posix()
-        for src_module in _imports_in_test_file(test_file, paths.root):
+        for src_module in _imports_in_test_file(test_file, paths.root, packages):
             mapping.setdefault(src_module, set()).add(rel_test)
     return mapping
 
 
 def _module_role(module_path: Path) -> str:
     try:
-        text = module_path.read_text(encoding="utf-8")
-    except OSError:
+        text = _read_text(module_path)
+    except (OSError, UnicodeError):
         return module_path.stem.replace("_", " ")
     if text.startswith('"""') or text.startswith("'''"):
         quote = text[0:3]
         end = text.find(quote, 3)
         if end != -1:
-            first = text[3:end].strip().splitlines()[0].strip()
+            lines = text[3:end].strip().splitlines()
+            first = lines[0].strip() if lines else ""
             if first:
                 return first[:80]
     return module_path.stem.replace("_", " ")
@@ -138,9 +189,16 @@ def _escape_table_cell(text: str) -> str:
     return text.replace("|", "\\|")
 
 
-def _parse_project_map(content: str) -> tuple[list[str], dict[str, tuple[str, str]], list[str]]:
+def _unescape_table_cell(text: str) -> str:
+    return text.replace("\\|", "|")
+
+
+def _parse_project_map(
+    content: str,
+) -> tuple[list[str], dict[str, tuple[str, str]], list[str], list[str]]:
     header: list[str] = []
     footer: list[str] = []
+    preserved: list[str] = []
     rows: dict[str, tuple[str, str]] = {}
     in_table = False
     table_seen = False
@@ -152,22 +210,26 @@ def _parse_project_map(content: str) -> tuple[list[str], dict[str, tuple[str, st
         if line.startswith("|--------"):
             continue
         if in_table:
-            match = PROJECT_ROW_RE.match(line)
-            if match:
-                module, role, deps = match.group(1), match.group(2), match.group(3)
-                rows[module] = (role, deps)
+            if line.startswith("|"):
+                match = PROJECT_ROW_RE.match(line)
+                if match:
+                    module, role, deps = match.group(1), match.group(2), match.group(3)
+                    rows[module] = (_unescape_table_cell(role), _unescape_table_cell(deps))
+                else:
+                    preserved.append(line)
                 continue
             in_table = False
         if table_seen and not in_table:
             footer.append(line)
         elif not table_seen:
             header.append(line)
-    return header, rows, footer
+    return header, rows, footer, preserved
 
 
-def _parse_test_map(content: str) -> tuple[list[str], dict[str, set[str]], list[str]]:
+def _parse_test_map(content: str) -> tuple[list[str], dict[str, set[str]], list[str], list[str]]:
     header: list[str] = []
     footer: list[str] = []
+    preserved: list[str] = []
     rows: dict[str, set[str]] = {}
     in_table = False
     table_seen = False
@@ -179,24 +241,31 @@ def _parse_test_map(content: str) -> tuple[list[str], dict[str, set[str]], list[
         if line.startswith("|---------------"):
             continue
         if in_table:
-            match = TABLE_ROW_RE.match(line)
-            if match:
-                module = match.group(1)
-                tests = [t.strip().strip("`") for t in match.group(2).split(",")]
-                rows[module] = {t for t in tests if t}
+            if line.startswith("|"):
+                match = TABLE_ROW_RE.match(line)
+                if match:
+                    module = match.group(1)
+                    tests = [
+                        t.strip().strip("`")
+                        for t in _unescape_table_cell(match.group(2)).split(",")
+                    ]
+                    rows[module] = {t for t in tests if t}
+                else:
+                    preserved.append(line)
                 continue
             in_table = False
         if table_seen and not in_table:
             footer.append(line)
         elif not table_seen:
             header.append(line)
-    return header, rows, footer
+    return header, rows, footer, preserved
 
 
 def _render_project_map(
     header_lines: list[str],
     rows: dict[str, tuple[str, str]],
     footer_lines: list[str] | None = None,
+    preserved_lines: list[str] | None = None,
 ) -> str:
     body = list(header_lines)
     if body and body[-1].strip():
@@ -212,6 +281,7 @@ def _render_project_map(
         body.append(
             f"| `{module}` | {_escape_table_cell(role)} | {_escape_table_cell(deps)} |"
         )
+    body.extend(preserved_lines or [])
     if footer_lines:
         if body and body[-1].strip():
             body.append("")
@@ -223,6 +293,7 @@ def _render_test_map(
     header_lines: list[str],
     rows: dict[str, set[str]],
     footer_lines: list[str] | None = None,
+    preserved_lines: list[str] | None = None,
 ) -> str:
     body = list(header_lines)
     if body and body[-1].strip():
@@ -236,6 +307,7 @@ def _render_test_map(
     for module in sorted(rows):
         tests = ", ".join(f"`{t}`" for t in sorted(rows[module]))
         body.append(f"| `{module}` | {_escape_table_cell(tests)} |")
+    body.extend(preserved_lines or [])
     if footer_lines:
         if body and body[-1].strip():
             body.append("")
@@ -252,8 +324,8 @@ def sync_impact_maps(paths: RepoPaths, *, dry_run: bool = False) -> MapSyncRepor
     src_modules = discover_src_modules(paths)
     test_mappings = discover_test_mappings(paths)
 
-    project_header, project_rows, project_footer = _parse_project_map(
-        project_path.read_text(encoding="utf-8") if project_path.exists() else "# Project Map\n"
+    project_header, project_rows, project_footer, project_preserved = _parse_project_map(
+        _read_text(project_path) if project_path.exists() else "# Project Map\n"
     )
     discovered_src = set(src_modules)
     # Non-src manuals + existing src/** rows not rediscovered (other packages / orphans).
@@ -273,13 +345,13 @@ def sync_impact_maps(paths: RepoPaths, *, dry_run: bool = False) -> MapSyncRepor
         merged_project[module] = (role, "(auto-sync)")
         report.project_added.append(module)
 
-    test_header, test_rows, test_footer = _parse_test_map(
-        test_path.read_text(encoding="utf-8") if test_path.exists() else "# Test Map\n"
+    test_header, test_rows, test_footer, test_preserved = _parse_test_map(
+        _read_text(test_path) if test_path.exists() else "# Test Map\n"
     )
     merged_tests: dict[str, set[str]] = {
         k: set(v)
         for k, v in test_rows.items()
-        if k.startswith("src/") and k not in discovered_src
+        if not k.startswith("src/") or k not in discovered_src
     }
     for module in src_modules:
         prior = test_rows.get(module, set())
@@ -303,11 +375,13 @@ def sync_impact_maps(paths: RepoPaths, *, dry_run: bool = False) -> MapSyncRepor
     if not dry_run:
         change_dir.mkdir(parents=True, exist_ok=True)
         project_path.write_text(
-            _render_project_map(project_header, merged_project, project_footer),
+            _render_project_map(
+                project_header, merged_project, project_footer, project_preserved
+            ),
             encoding="utf-8",
         )
         test_path.write_text(
-            _render_test_map(test_header, merged_tests, test_footer),
+            _render_test_map(test_header, merged_tests, test_footer, test_preserved),
             encoding="utf-8",
         )
 

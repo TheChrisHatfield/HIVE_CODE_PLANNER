@@ -33,6 +33,14 @@ def test_segment_text_ignores_headings_in_code_fences() -> None:
     assert not any(seg.startswith("not a heading") for seg in segments)
 
 
+def test_segment_text_keeps_a_heading_inside_an_indented_fence_line() -> None:
+    text = "# Real\n\n```\nexample\n    ```\n# Mission\nstill example\n```\n\nDone."
+    segments = segment_text(text)
+    assert not any(seg.startswith("Mission") for seg in segments)
+    assert any("still example" in seg for seg in segments)
+    assert any(seg.strip() == "Real\n\nDone." or "Done." in seg for seg in segments)
+
+
 def test_classify_holistic_segment() -> None:
     assert classify_segment("Our mission is to reduce coding drift.") == "holistic"
 
@@ -114,6 +122,39 @@ def test_translate_writes_only_under_cartridge(tmp_path: Path) -> None:
             assert paths.cartridge.resolve() in path.resolve().parents or path.resolve() == paths.cartridge.resolve()
 
     assert not (repo / "docs" / "delta").exists() or not any((repo / "docs" / "delta").rglob("*.md"))
+
+
+def test_translate_reads_a_utf16_source(tmp_path: Path) -> None:
+    repo = tmp_path / "repo-utf16"
+    repo.mkdir()
+    (repo / "START_HERE.md").write_text("# start\n", encoding="utf-8")
+    (repo / "docs").mkdir()
+    (repo / "docs" / "planning-rosetta-stone.md").write_text("# rosetta\n", encoding="utf-8")
+    input_md = repo / "research.md"
+    input_md.write_bytes("Mission: keep agents aligned with structured context.\n".encode("utf-16"))
+    paths = RepoPaths(root=repo)
+
+    result = translate_document(paths, input_md, "cartridge-translator-v1")
+
+    holistic = (paths.cartridge / "holistic.md").read_text(encoding="utf-8")
+    assert result.status == "ok"
+    assert "Mission" in holistic
+    assert input_md.read_bytes().startswith(b"\xff\xfe")
+
+
+def test_translate_refuses_an_undecodable_source(tmp_path: Path) -> None:
+    repo = tmp_path / "repo-bad"
+    repo.mkdir()
+    input_md = repo / "research.md"
+    original = b"Mission: caf\xe9\n"
+    input_md.write_bytes(original)
+    paths = RepoPaths(root=repo)
+
+    with pytest.raises(TranslatorError, match="Could not read source"):
+        translate_document(paths, input_md, "cartridge-translator-v1")
+
+    assert input_md.read_bytes() == original
+    assert not (paths.cartridge / "holistic.md").exists()
 
 
 def test_reject_segments_excluded_from_output(tmp_path: Path) -> None:

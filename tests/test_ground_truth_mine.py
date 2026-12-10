@@ -59,6 +59,15 @@ def test_cursor_rule_names_the_call_and_the_command() -> None:
     assert "how to call it" in rule
 
 
+def test_ground_truth_prompt_mines_organized_github_sources() -> None:
+    from hive_planner.ground_truth_mine import render_agent_prompt
+
+    prompt = render_agent_prompt()
+
+    assert "context-library/sources/github/" in prompt
+    assert "A staged repository is indexed evidence" in prompt
+
+
 def test_install_leaves_no_tmp_ground_truth_files(tmp_path: Path) -> None:
     install_ground_truth_mine(tmp_path)
     leftovers = [path for path in tmp_path.rglob("*.tmp") if path.is_file()]
@@ -83,6 +92,45 @@ def test_install_writes_hive_packet_and_keeps_overlay(tmp_path: Path) -> None:
     assert ".hive/ground-truth-on-mine/AGENT_PROMPT.md" in result.files_written
     assert missing_ground_truth_mine_artifacts(tmp_path) == []
     assert preview_agent_prompt(tmp_path).count("seam_flow.pdf pins the paper.") == 1
+
+
+def test_install_keeps_a_utf16_overlay_in_the_prompt(tmp_path: Path) -> None:
+    overlay = tmp_path / ".hive" / "ground-truth-on-mine" / "repo-overlay.md"
+    overlay.parent.mkdir(parents=True)
+    overlay.write_bytes("## This repo\n\nseam_flow.pdf pins the paper.\n".encode("utf-16"))
+
+    install_ground_truth_mine(tmp_path)
+
+    packet = (tmp_path / ".hive" / "ground-truth-on-mine" / "AGENT_PROMPT.md").read_text(encoding="utf-8")
+    assert "seam_flow.pdf pins the paper." in packet
+    assert overlay.read_bytes().startswith(b"\xff\xfe")
+
+
+def test_install_keeps_a_utf16_le_overlay_without_a_bom(tmp_path: Path) -> None:
+    overlay = tmp_path / ".hive" / "ground-truth-on-mine" / "repo-overlay.md"
+    overlay.parent.mkdir(parents=True)
+    overlay.write_bytes("## This repo\n\nseam_flow.pdf pins the paper.\n".encode("utf-16-le"))
+    before = overlay.read_bytes()
+
+    install_ground_truth_mine(tmp_path)
+
+    packet = (tmp_path / ".hive" / "ground-truth-on-mine" / "AGENT_PROMPT.md").read_text(encoding="utf-8")
+    assert "seam_flow.pdf pins the paper." in packet
+    assert "\x00" not in packet
+    assert overlay.read_bytes() == before
+
+
+def test_install_leaves_an_undecodable_overlay_out_of_the_prompt(tmp_path: Path) -> None:
+    overlay = tmp_path / ".hive" / "ground-truth-on-mine" / "repo-overlay.md"
+    overlay.parent.mkdir(parents=True)
+    original = b"## caf\xe9\n"
+    overlay.write_bytes(original)
+
+    install_ground_truth_mine(tmp_path)
+
+    packet = (tmp_path / ".hive" / "ground-truth-on-mine" / "AGENT_PROMPT.md").read_text(encoding="utf-8")
+    assert "caf" not in packet
+    assert overlay.read_bytes() == original
 
 
 def test_cli_print_does_not_write(tmp_path: Path) -> None:

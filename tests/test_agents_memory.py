@@ -13,6 +13,8 @@ from hive_planner.agents_memory import (
     parse_sections,
     propose_agents_memory,
     run_agents_memory,
+    _parse_active_feature_from_sections,
+    _section_render_order,
 )
 from hive_planner.config import RepoPaths
 
@@ -74,6 +76,25 @@ body
     assert sections["Real"] == "body"
 
 
+def test_parse_sections_keeps_a_heading_after_an_indented_fence_line() -> None:
+    text = """## Outside
+
+```
+keep
+    ```
+still
+```
+
+## After
+
+body
+"""
+    sections = parse_sections(text)
+    assert "After" in sections
+    assert sections["After"] == "body"
+    assert "still" in sections["Outside"]
+
+
 def test_parse_sections_appends_duplicate_heading_bodies() -> None:
     text = """## Facts
 
@@ -93,6 +114,41 @@ other body
     assert sections["Other"] == "other body"
 
 
+def test_lint_prefix_heading_does_not_satisfy_active_feature(tmp_path: Path) -> None:
+    paths = RepoPaths(root=tmp_path)
+    text = _minimal_agents().replace("## Active feature\n", "## Active feature notes\n")
+    (paths.root / "AGENTS.md").write_text(text, encoding="utf-8")
+    report = lint_agents_md(paths)
+    assert not report.ok
+    assert any("Missing required section: ## Active feature" in issue.message for issue in report.issues)
+
+
+def test_lint_does_not_treat_a_longer_facts_heading_as_the_editable_section(tmp_path: Path) -> None:
+    paths = RepoPaths(root=tmp_path)
+    text = _minimal_agents() + (
+        "\n## Durable Workspace Facts notebook\n\n"
+        "- The launcher must refuse an unsigned spec before opening a project.\n"
+    )
+    (paths.root / "AGENTS.md").write_text(text, encoding="utf-8")
+    report = lint_agents_md(paths)
+    assert report.ok
+    assert not any("Behavioral bullet" in issue.message for issue in report.issues)
+
+
+def test_lint_still_flags_behavioral_bullets_in_a_facts_continuation(tmp_path: Path) -> None:
+    paths = RepoPaths(root=tmp_path)
+    text = _minimal_agents().replace(
+        "## Durable Workspace Facts\n",
+        "## Durable Workspace Facts — local\n",
+    ).replace(
+        "- Existing durable fact one.",
+        "- The launcher must refuse an unsigned spec before opening a project.",
+    )
+    (paths.root / "AGENTS.md").write_text(text, encoding="utf-8")
+    report = lint_agents_md(paths)
+    assert any("Behavioral bullet" in issue.message for issue in report.issues)
+
+
 def test_lint_missing_section_errors(tmp_path: Path) -> None:
     paths = RepoPaths(root=tmp_path)
     agents = paths.root / "AGENTS.md"
@@ -100,6 +156,103 @@ def test_lint_missing_section_errors(tmp_path: Path) -> None:
     report = lint_agents_md(paths)
     assert not report.ok
     assert any("Missing required section" in i.message for i in report.issues)
+
+
+def test_lint_still_flags_a_bullet_after_an_indented_fence_line(tmp_path: Path) -> None:
+    paths = RepoPaths(root=tmp_path)
+    text = _minimal_agents().replace(
+        "- Existing durable fact one.",
+        "\n".join(
+            [
+                "- Existing durable fact one.",
+                "",
+                "```markdown",
+                "example",
+                "    ```",
+                "still inside",
+                "```",
+                "",
+                "- The launcher must refuse an unsigned spec before opening a project.",
+            ]
+        ),
+    )
+    (paths.root / "AGENTS.md").write_text(text, encoding="utf-8")
+    report = lint_agents_md(paths)
+    assert sum("Behavioral bullet" in issue.message for issue in report.issues) == 1
+
+
+def test_lint_ignores_bullets_inside_fenced_code(tmp_path: Path) -> None:
+    paths = RepoPaths(root=tmp_path)
+    text = _minimal_agents().replace(
+        "- Existing durable fact one.",
+        "\n".join(
+            [
+                "- Existing durable fact one.",
+                "",
+                "```markdown",
+                "## Active feature",
+                "",
+                "- The launcher must refuse an unsigned spec before opening a project.",
+                "- Existing durable fact one.",
+                "```",
+                "",
+                "- The launcher must refuse an unsigned spec before opening a project.",
+            ]
+        ),
+    )
+    (paths.root / "AGENTS.md").write_text(text, encoding="utf-8")
+    report = lint_agents_md(paths)
+    assert any("Behavioral bullet" in issue.message for issue in report.issues)
+    assert not any("Duplicate bullet" in issue.message for issue in report.issues)
+    assert sum("Behavioral bullet" in issue.message for issue in report.issues) == 1
+
+
+def test_fenced_example_does_not_block_the_same_operational_bullet() -> None:
+    from hive_planner.agents_memory import _evaluate_candidates
+
+    text = _minimal_agents().replace(
+        "- Existing durable fact one.",
+        "\n".join(
+            [
+                "- Existing durable fact one.",
+                "",
+                "```markdown",
+                "- Use the portable rebuild script.",
+                "```",
+            ]
+        ),
+    )
+    accepted, rejected, _, _ = _evaluate_candidates(
+        parse_sections(text),
+        ["Use the portable rebuild script. # operational"],
+    )
+    assert [item.split(" # ")[0] for item in accepted] == ["Use the portable rebuild script."]
+    assert rejected == []
+
+
+def test_apply_does_not_rewrite_an_unreadable_agents_file(tmp_path: Path) -> None:
+    paths = RepoPaths(root=tmp_path)
+    text = _minimal_agents().replace("Existing durable fact one.", "Cafe durable fact one.")
+    raw = bytearray(text.encode("ascii"))
+    raw[raw.index(b"Cafe") + 1] = 0xE9
+    agents = paths.root / "AGENTS.md"
+    agents.write_bytes(bytes(raw))
+    before = agents.read_bytes()
+    candidates = paths.root / "candidates.md"
+    candidates.write_text("- Valid operational candidate bullet.\n", encoding="utf-8")
+
+    with pytest.raises(UnicodeError):
+        run_agents_memory(paths, candidates, apply=True)
+
+    assert agents.read_bytes() == before
+
+
+def test_utf16_agents_file_still_has_its_sections(tmp_path: Path) -> None:
+    paths = RepoPaths(root=tmp_path)
+    (paths.root / "AGENTS.md").write_text(_minimal_agents(), encoding="utf-16")
+    report = lint_agents_md(paths)
+    assert not any("Missing required section" in issue.message for issue in report.issues)
+    assert not any("Duplicate bullet" in issue.message for issue in report.issues)
 
 
 def test_lint_duplicate_bullets_warns(tmp_path: Path) -> None:
@@ -198,6 +351,30 @@ def test_apply_merges_operational_candidates(tmp_path: Path) -> None:
     assert "New durable fact from guarded apply." in updated
     assert "Existing durable fact one." in updated
     assert lint_agents_md(paths).ok
+
+
+def test_apply_places_a_new_facts_section_after_active_feature(tmp_path: Path) -> None:
+    paths = RepoPaths(root=tmp_path)
+    agents = paths.root / "AGENTS.md"
+    without_facts = _minimal_agents().replace(
+        "## Durable Workspace Facts\n\n- Existing durable fact one.\n",
+        "",
+    ).replace(
+        "## Active feature\n\n**feature-x**\n",
+        "## Active feature\n\n**feature-x**\n\n## Planning source archive\n\n- archive\n",
+    )
+    assert "## Durable Workspace Facts" not in without_facts
+    agents.write_text(without_facts, encoding="utf-8")
+    candidates = paths.root / "candidates.md"
+    candidates.write_text("- New durable fact from guarded apply.\n", encoding="utf-8")
+
+    result = run_agents_memory(paths, candidates, apply=True)
+
+    assert result.applied
+    updated = agents.read_text(encoding="utf-8")
+    assert "New durable fact from guarded apply." in updated
+    assert updated.index("## Active feature") < updated.index("## Durable Workspace Facts")
+    assert updated.index("## Durable Workspace Facts") < updated.index("## Planning source archive")
 
 
 def test_apply_preserves_preamble_before_first_section(tmp_path: Path) -> None:
@@ -589,6 +766,26 @@ def test_apply_rejects_behavioral_candidate(tmp_path: Path) -> None:
         run_agents_memory(paths, candidates, apply=True)
 
 
+def test_apply_rollback_restores_utf16_agents_bytes(tmp_path: Path) -> None:
+    paths = RepoPaths(root=tmp_path)
+    broken = _minimal_agents().replace("## Planning Rosetta Stone", "## Missing Rosetta")
+    agents = paths.root / "AGENTS.md"
+    agents.write_bytes(broken.encode("utf-16"))
+    before = agents.read_bytes()
+    candidates = paths.root / "candidates.md"
+    candidates.write_text("- Valid operational candidate bullet.\n", encoding="utf-8")
+
+    with pytest.raises(AgentsMemoryError, match="Apply rolled back"):
+        run_agents_memory(paths, candidates, apply=True)
+    assert agents.read_bytes() == before
+
+    from hive_planner.agents_memory import apply_agents_memory_accepted
+
+    with pytest.raises(AgentsMemoryError, match="Apply rolled back"):
+        apply_agents_memory_accepted(paths, accepted=["Another operational fact."])
+    assert agents.read_bytes() == before
+
+
 def test_apply_rolls_back_on_lint_failure(tmp_path: Path) -> None:
     paths = RepoPaths(root=tmp_path)
     broken = _minimal_agents().replace("## Planning Rosetta Stone", "## Missing Rosetta")
@@ -967,6 +1164,29 @@ def test_normalize_candidates_requires_bullets() -> None:
         normalize_candidates_text("user: hello\nassistant: hi\n")
 
 
+def test_agents_ingest_cli_accepts_an_output_outside_the_repo(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    from hive_planner.cli import main
+
+    project = tmp_path / "proj"
+    project.mkdir()
+    source = project / "export.md"
+    source.write_text("- Use py -3.11 for local commands.\n", encoding="utf-8")
+    outside = tmp_path / "elsewhere" / "candidates.md"
+
+    code = main(
+        ["--root", str(project), "agents-ingest", "--from", str(source), "--out", str(outside)]
+    )
+
+    captured = capsys.readouterr()
+    assert code == 0
+    assert outside.is_file()
+    assert "Use py -3.11 for local commands." in outside.read_text(encoding="utf-8")
+    assert str(outside) in captured.out
+    assert captured.err == ""
+
+
 def test_agents_apply_cli_prints_noop_when_already_present(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
 ) -> None:
@@ -993,3 +1213,58 @@ def test_agents_apply_cli_prints_noop_when_already_present(
     assert code == 0
     assert "no-op" in captured.out
     assert "Applied accepted bullets" not in captured.out
+
+
+def test_active_feature_reader_prefers_exact_section_over_earlier_notes(tmp_path: Path) -> None:
+    from hive_planner.spec_drift import parse_active_feature
+
+    text = """# AGENTS.md
+
+## Active feature notes
+
+See **old-feature** for history.
+
+## Active feature
+
+**my-feature**
+"""
+    (tmp_path / "AGENTS.md").write_text(text, encoding="utf-8")
+    sections = parse_sections(text)
+    assert _parse_active_feature_from_sections(sections) == "my-feature"
+    assert parse_active_feature(RepoPaths(root=tmp_path)) == "my-feature"
+
+
+def test_empty_active_feature_does_not_take_the_id_from_notes() -> None:
+    text = """# AGENTS.md
+
+## Active feature
+
+## Active feature notes
+
+**old-feature**
+"""
+    sections = parse_sections(text)
+    assert _parse_active_feature_from_sections(sections) is None
+
+
+def test_active_feature_continuation_heading_still_supplies_the_id() -> None:
+    text = """# AGENTS.md
+
+## Active feature — current
+
+**my-feature**
+"""
+    sections = parse_sections(text)
+    assert _parse_active_feature_from_sections(sections) == "my-feature"
+
+
+def test_new_facts_section_is_not_inserted_after_a_notes_heading() -> None:
+    order = _section_render_order(
+        {
+            "Active feature notes": "see **old-feature**",
+            "Active feature": "**my-feature**",
+        },
+        insert_key="Durable Workspace Facts",
+    )
+    assert order == ["Active feature notes", "Active feature", "Durable Workspace Facts"]
+

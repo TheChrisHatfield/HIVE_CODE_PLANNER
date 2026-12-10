@@ -70,6 +70,46 @@ def test_normalize_pdf_rejects_zero_page_document(
         normalize_pdf(tmp_path / "empty.pdf")
 
 
+def test_pdf_annotation_is_indexed_with_page_text(tmp_path: Path) -> None:
+    pytest.importorskip("fitz")
+    import fitz
+
+    pdf_path = tmp_path / "noted.pdf"
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((72, 72), "Page line")
+    page.add_text_annot(fitz.Point(72, 120), "Annot fact")
+    doc.save(pdf_path)
+    doc.close()
+
+    result = normalize_pdf(pdf_path)
+
+    assert "Page line" in result.raw_text
+    assert "Annot fact" in result.raw_text
+    assert result.raw_text.index("Page line") < result.raw_text.index("Annot fact")
+
+
+def test_annotation_only_pdf_is_not_empty(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("fitz")
+    import fitz
+
+    pdf_path = tmp_path / "annot.pdf"
+    doc = fitz.open()
+    page = doc.new_page()
+    page.add_text_annot(fitz.Point(72, 72), "Only annot")
+    doc.save(pdf_path)
+    doc.close()
+    monkeypatch.setattr(
+        "hive_planner.normalizers.pdf.ocr_pdf_enabled",
+        type("Flag", (), {"get": staticmethod(lambda: False)})(),
+    )
+
+    result = normalize_pdf(pdf_path)
+
+    assert "Only annot" in result.normalized_body
+    assert result.extra_metadata.get("extraction") == "text"
+
+
 def test_normalize_pdf_ocr_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     pytest.importorskip("fitz")
     import fitz
@@ -293,6 +333,30 @@ def test_scan_drive_skips_invalid_tesseract(tmp_path: Path) -> None:
     assert found == (good / "tesseract.exe").resolve()
 
 
+def test_scan_drive_skips_tesseract_behind_a_junction(tmp_path: Path) -> None:
+    import subprocess
+
+    from hive_planner.ocr_runtime import _scan_drive_for_tesseract
+
+    outside = tmp_path / "outside" / "Tesseract-OCR"
+    tessdata = outside / "tessdata"
+    tessdata.mkdir(parents=True)
+    (tessdata / "eng.traineddata").write_bytes(b"x")
+    (outside / "tesseract.exe").write_bytes(b"stub")
+    scan_root = tmp_path / "drive"
+    scan_root.mkdir()
+    link = scan_root / "jump"
+    created = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(link), str(outside.parent)],
+        capture_output=True,
+        text=True,
+    )
+    if created.returncode != 0:
+        pytest.skip("directory junction is not permitted")
+
+    assert _scan_drive_for_tesseract(scan_root) is None
+
+
 def test_ensure_ocr_runtime_refreshes_when_cached_install_missing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -415,11 +479,68 @@ def test_run_tesseract_on_png_tolerates_non_utf8_output(
 
     class Completed:
         returncode = 0
-        stdout = "caf\xe9 scan"
-        stderr = ""
+        stdout = "caf\xe9 scan".encode("utf-8")
+        stderr = b""
 
     monkeypatch.setattr("hive_planner.ocr_runtime.subprocess.run", lambda *a, **k: Completed())
     assert _run_tesseract_on_png(install, png_path) == "caf\xe9 scan"
+
+
+def test_run_tesseract_on_png_hides_console_window_on_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: each page spawned a visible tesseract console window from the GUI app."""
+    import subprocess
+    import sys
+
+    from hive_planner.ocr_runtime import TesseractInstall, _run_tesseract_on_png
+
+    install = TesseractInstall(
+        exe=tmp_path / "tesseract.exe",
+        tessdata_dir=tmp_path / "tessdata",
+        source="test",
+    )
+    png_path = tmp_path / "page.png"
+    png_path.write_bytes(b"png")
+    captured: dict = {}
+
+    class Completed:
+        returncode = 0
+        stdout = b"text"
+        stderr = b""
+
+    def fake_run(*args, **kwargs):
+        captured.update(kwargs)
+        return Completed()
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr("hive_planner.ocr_runtime.subprocess.run", fake_run)
+    assert _run_tesseract_on_png(install, png_path) == "text"
+    assert captured["creationflags"] == getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    assert captured["stdin"] == subprocess.DEVNULL
+
+
+def test_run_tesseract_on_png_rejects_output_that_is_not_utf8(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hive_planner.ocr_runtime import TesseractInstall, _run_tesseract_on_png
+
+    install = TesseractInstall(
+        exe=tmp_path / "tesseract.exe",
+        tessdata_dir=tmp_path / "tessdata",
+        source="test",
+    )
+    png_path = tmp_path / "page.png"
+    png_path.write_bytes(b"png")
+
+    class Completed:
+        returncode = 0
+        stdout = b"caf\xe9 scan"
+        stderr = b""
+
+    monkeypatch.setattr("hive_planner.ocr_runtime.subprocess.run", lambda *a, **k: Completed())
+    with pytest.raises(RuntimeError, match="not UTF-8"):
+        _run_tesseract_on_png(install, png_path)
 
 
 def test_convert_pdf_to_markdown_rejects_password_protected_pdf(tmp_path: Path) -> None:

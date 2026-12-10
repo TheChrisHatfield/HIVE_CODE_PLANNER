@@ -11,7 +11,11 @@ from hive_planner.implementation_loop import (
     PACK_1,
     PACK_4,
     CoordinatorError,
+    _check_off_task,
+    _first_open_task,
+    _has_open_task_text,
     _normalize_git_branch,
+    _slice_has_open_after,
     assess_implementation_readiness,
     coordinator_start,
     install_implementation_loop,
@@ -30,10 +34,17 @@ def project_root(tmp_path: Path) -> Path:
     (root / "docs" / "specs" / "feature-x").mkdir(parents=True)
     (root / "docs" / "delta" / "20_micro").mkdir(parents=True)
     (root / "docs" / "delta" / "20_micro" / "feature-x.md").write_text("# micro\n", encoding="utf-8")
-    (root / "docs" / "specs" / "feature-x" / "spec.md").write_text("# spec\n", encoding="utf-8")
+    from hive_planner.spec_drift import SPEC_CREATION_SPEC_TAIL, SPEC_CREATION_TASKS_TAIL
+
+    (root / "docs" / "specs" / "feature-x" / "spec.md").write_text(
+        "# spec\n" + SPEC_CREATION_SPEC_TAIL, encoding="utf-8"
+    )
     (root / "docs" / "specs" / "feature-x" / "plan.md").write_text("# plan\n", encoding="utf-8")
     (root / "docs" / "specs" / "feature-x" / "tasks.md").write_text(
-        "# tasks\n\n- [ ] T001 do the thing\n", encoding="utf-8"
+        "# tasks\n\n- [ ] T001 do the thing\n" + SPEC_CREATION_TASKS_TAIL, encoding="utf-8"
+    )
+    (root / "AGENTS.md").write_text(
+        "# AGENTS\n\n## Active feature\n\n**feature-x**\n", encoding="utf-8"
     )
     (root / "pyproject.toml").write_text(
         '[project]\nname = "proj"\n\n[tool.pytest.ini_options]\ntestpaths = ["tests"]\n',
@@ -111,6 +122,17 @@ def test_install_4pack_writes_all_files(project_root: Path) -> None:
     assert commands["test:quick"] == "py -3.11 -m pytest"
     # This fixture is not a Hive project, so ci-check is not discovered.
     assert commands["test:full"] == ""
+
+
+def test_discover_commands_reads_utf16_pyproject(tmp_path: Path) -> None:
+    from hive_planner.implementation_loop import _discover_commands
+
+    (tmp_path / "pyproject.toml").write_text(
+        "[tool.pytest.ini_options]\ntestpaths = ['tests']\n",
+        encoding="utf-16",
+    )
+    commands = _discover_commands(tmp_path)
+    assert commands["test:quick"] == "py -3.11 -m pytest"
 
 
 def test_install_leaves_no_tmp_loop_files(project_root: Path) -> None:
@@ -220,6 +242,27 @@ def test_readiness_missing_tasks(project_root: Path) -> None:
     assert any("no open task" in m for m in report.missing)
 
 
+def test_readiness_unreadable_tasks_is_not_ready(
+    project_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hive_planner.implementation_loop as mod
+
+    monkeypatch.setattr(mod, "_current_branch", lambda root: "feature-x")
+    monkeypatch.setattr(mod, "_resolve_trunk", lambda root: "main")
+    install_implementation_loop(project_root, PACK_4)
+    commands_path = project_root / ".hive/implementation-loop/commands.json"
+    commands = json.loads(commands_path.read_text(encoding="utf-8"))
+    commands["build"] = "echo build"
+    commands["test:full"] = "echo test-full"
+    commands_path.write_text(json.dumps(commands), encoding="utf-8")
+    (project_root / "docs" / "specs" / "feature-x" / "tasks.md").write_bytes(b"\x80\x81\x82")
+    report = assess_implementation_readiness(project_root, "feature-x")
+    assert report.ready is False
+    assert any("cannot read" in m and "tasks.md" in m for m in report.missing)
+    with pytest.raises(CoordinatorError, match="cannot read"):
+        coordinator_start(project_root, "feature-x")
+
+
 def test_readiness_missing_commands(project_root: Path) -> None:
     install_implementation_loop(project_root, PACK_4)
     commands_path = project_root / ".hive/implementation-loop/commands.json"
@@ -323,7 +366,11 @@ def test_readiness_complete_without_state_flag(project_root: Path, monkeypatch: 
     commands["build"] = "echo build"
     commands["test:full"] = "echo test-full"
     commands_path.write_text(json.dumps(commands), encoding="utf-8")
-    (project_root / "docs/specs/feature-x/tasks.md").write_text("# tasks\n\n- [x] T001 done\n", encoding="utf-8")
+    from hive_planner.spec_drift import SPEC_CREATION_TASKS_TAIL
+
+    (project_root / "docs/specs/feature-x/tasks.md").write_text(
+        "# tasks\n\n- [x] T001 done\n" + SPEC_CREATION_TASKS_TAIL, encoding="utf-8"
+    )
     report = assess_implementation_readiness(project_root, "feature-x")
     assert report.ready is True
     assert report.blocked_reason == "complete"
@@ -341,7 +388,11 @@ def test_readiness_complete_is_exit_ready(project_root: Path, monkeypatch: pytes
     commands["build"] = "echo build"
     commands["test:full"] = "echo test-full"
     commands_path.write_text(json.dumps(commands), encoding="utf-8")
-    (project_root / "docs/specs/feature-x/tasks.md").write_text("# tasks\n\n- [x] T001 done\n", encoding="utf-8")
+    from hive_planner.spec_drift import SPEC_CREATION_TASKS_TAIL
+
+    (project_root / "docs/specs/feature-x/tasks.md").write_text(
+        "# tasks\n\n- [x] T001 done\n" + SPEC_CREATION_TASKS_TAIL, encoding="utf-8"
+    )
     state_path = project_root / ".hive/implementation-loop/state.json"
     state = json.loads(state_path.read_text(encoding="utf-8"))
     state["feature"] = "feature-x"
@@ -455,6 +506,30 @@ def test_init_pack_failure_is_bootstrap_error(tmp_path: Path, monkeypatch: pytes
         init_project(RepoPaths(root=source_root), tmp_path / "new-project", implementation_loop_pack=PACK_4)
 
 
+def test_init_pack_change_names_init_force_and_keeps_the_pack(tmp_path: Path) -> None:
+    from hive_planner.bootstrap import BootstrapError, init_project
+    from hive_planner.config import RepoPaths
+
+    source_root = tmp_path / "hive-planner"
+    kit = source_root / "starter-kit"
+    rules = source_root / ".cursor" / "rules"
+    rules.mkdir(parents=True)
+    kit.mkdir(parents=True)
+    (rules / "architecture.mdc").write_text("# Architecture\n", encoding="utf-8")
+    (rules / "task-execution.mdc").write_text("# Task Execution\n", encoding="utf-8")
+    (rules / "validation.mdc").write_text("# Validation\n", encoding="utf-8")
+    (kit / "spec-kit-agent-integration.md").write_text("# Spec Kit\n", encoding="utf-8")
+    target = tmp_path / "new-project"
+    init_project(RepoPaths(root=source_root), target, implementation_loop_pack=PACK_1)
+    with pytest.raises(BootstrapError, match="use --force to change") as raised:
+        init_project(RepoPaths(root=source_root), target, implementation_loop_pack=PACK_4)
+    assert "--force-pack" not in str(raised.value)
+    state = json.loads((target / ".hive/implementation-loop/state.json").read_text(encoding="utf-8"))
+    assert state["pack"] == PACK_1
+    with pytest.raises(ValueError, match="--force-pack"):
+        install_implementation_loop(target, PACK_4)
+
+
 def test_init_with_pack_installs_loop(tmp_path: Path) -> None:
     from hive_planner.bootstrap import init_project
     from hive_planner.config import RepoPaths
@@ -473,3 +548,65 @@ def test_init_with_pack_installs_loop(tmp_path: Path) -> None:
     assert (target / ".cursor" / "commands" / "implementation-loop.md").is_file()
     assert (target / ".hive" / "implementation-loop" / "roles" / "coordinator.md").is_file()
     assert not (target / ".hive" / "implementation-loop" / "roles" / "coder.md").exists()
+
+
+def test_wiring_checklist_boxes_are_not_tasks_but_task_ids_still_are() -> None:
+    text = """## Slice
+
+- [x] T001 done
+
+## After each implementation task — Integration wiring audit (required)
+
+- [ ] Traced caller → handler → core (no layer break)
+- [ ] T010 write the audit log
+"""
+    assert _has_open_task_text(text) is True
+    task_id, _heading, body = _first_open_task(text)
+    assert task_id == "T010"
+    assert body.startswith("T010")
+    assert _slice_has_open_after(text, "Slice") is False
+    checked = _check_off_task(text, "T010", body)
+    assert "- [x] T010 write the audit log" in checked
+    assert "- [ ] Traced caller → handler → core (no layer break)" in checked
+    assert _has_open_task_text(checked) is False
+
+
+def test_fenced_wiring_heading_does_not_hide_the_next_task() -> None:
+    text = """```markdown
+## Integration wiring audit
+
+- [ ] T099 example only
+```
+
+## Slice
+
+- [ ] Review the promoted spec
+"""
+    assert _has_open_task_text(text) is True
+    task_id, heading, body = _first_open_task(text)
+    assert task_id == ""
+    assert heading == "Slice"
+    assert body == "Review the promoted spec"
+    checked = _check_off_task(text, "", body)
+    assert "- [x] Review the promoted spec" in checked
+    assert "- [ ] T099 example only" in checked
+    assert _has_open_task_text(checked) is False
+
+
+def test_indented_fence_line_does_not_check_off_an_example() -> None:
+    text = """```
+example
+    ```
+- [ ] T001 example only
+```
+
+## Slice
+
+- [ ] T001 do the real work
+"""
+    task_id, _heading, body = _first_open_task(text)
+    assert task_id == "T001"
+    assert body == "T001 do the real work"
+    checked = _check_off_task(text, task_id, body)
+    assert "- [ ] T001 example only" in checked
+    assert "- [x] T001 do the real work" in checked

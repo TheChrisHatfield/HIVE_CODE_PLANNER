@@ -55,6 +55,50 @@ def _unified_project(root: Path) -> Path:
     return root
 
 
+def test_promote_reads_a_utf16_draft(tmp_path: Path) -> None:
+    project = _unified_project(tmp_path / "proj")
+    feature = "example-feature"
+    paths = RepoPaths(root=project)
+    holistic = paths.cartridge / "holistic.md"
+    holistic.parent.mkdir(parents=True, exist_ok=True)
+    holistic.write_text(f"{DRAFT_BANNER}\n\n# From UTF-16\n", encoding="utf-16")
+
+    result = promote_cartridge_drafts(
+        paths,
+        feature,
+        run_spec_drift=False,
+        only_cartridge_paths=[holistic],
+    )
+
+    assert result.promotions["holistic"] == "written"
+    promoted = (project / "docs" / "delta" / "00_holistic.md").read_text(encoding="utf-8")
+    assert "# From UTF-16" in promoted
+
+
+def test_promote_does_not_write_a_damaged_copy_of_an_unreadable_draft(tmp_path: Path) -> None:
+    project = _unified_project(tmp_path / "proj")
+    feature = "example-feature"
+    paths = RepoPaths(root=project)
+    holistic = paths.cartridge / "holistic.md"
+    holistic.parent.mkdir(parents=True, exist_ok=True)
+    raw = bytearray(f"{DRAFT_BANNER}\n\n# Cafe\n".encode("ascii"))
+    raw[raw.rindex(ord("a"))] = 0xE9
+    holistic.write_bytes(bytes(raw))
+    before = holistic.read_bytes()
+
+    result = promote_cartridge_drafts(
+        paths,
+        feature,
+        run_spec_drift=False,
+        only_cartridge_paths=[holistic],
+    )
+
+    assert result.promotions["holistic"] == "skipped (unreadable)"
+    assert any("not UTF-8" in warning for warning in result.warnings)
+    assert holistic.read_bytes() == before
+    assert not (project / "docs" / "delta" / "00_holistic.md").exists()
+
+
 def test_promote_skips_stale_draft_layers_not_in_emit_outputs(tmp_path: Path) -> None:
     project = _unified_project(tmp_path / "proj")
     feature = "example-feature"
@@ -77,6 +121,9 @@ def test_promote_skips_stale_draft_layers_not_in_emit_outputs(tmp_path: Path) ->
     assert result.promotions["micro"] == "skipped (not emitted)"
     assert (project / "docs" / "delta" / "00_holistic.md").is_file()
     assert not (project / "docs" / "delta" / "20_micro" / f"{feature}.md").exists()
+    from hive_planner.spec_drift import parse_active_feature
+
+    assert parse_active_feature(paths) is None
 
 
 def test_promote_strips_draft_and_auto_sync_banners(tmp_path: Path) -> None:
@@ -110,6 +157,18 @@ def test_promote_strips_draft_and_auto_sync_banners(tmp_path: Path) -> None:
     assert AUTO_SYNC_PREFIX not in delta_text
     assert "Holistic mission" in delta_text
     assert DRAFT_BANNER not in delta_text
+    banner = delta_text.splitlines()[0]
+    assert banner == (
+        "<!-- PROMOTED: from cartridge — review before handoff; "
+        "source: cartridge/holistic.md -->"
+    )
+    again = promote_cartridge_drafts(
+        paths,
+        feature,
+        run_spec_drift=False,
+        only_cartridge_paths=[holistic],
+    )
+    assert again.promotions["holistic"] == "updated"
 
 
 def test_promote_micro_and_spec_scaffold_from_draft(tmp_path: Path) -> None:
@@ -126,6 +185,7 @@ def test_promote_micro_and_spec_scaffold_from_draft(tmp_path: Path) -> None:
     result = promote_cartridge_drafts(paths, feature)
 
     assert result.promotions["micro"] == "written"
+    assert result.promotions["memory_candidates"] == "skipped (missing)"
     assert (project / "docs" / "delta" / "20_micro" / f"{feature}.md").is_file()
     assert (project / "docs" / "specs" / feature / "spec.md").is_file()
     assert (project / "docs" / "specs" / feature / "plan.md").is_file()
@@ -136,7 +196,8 @@ def test_promote_micro_and_spec_scaffold_from_draft(tmp_path: Path) -> None:
     assert "Agent navigation (Rosetta Stone)" in spec_text
     assert "planning.rosetta" in spec_text
     assert result.handoff is not None
-    assert result.handoff["ok"] is True
+    assert result.handoff["ok"] is False
+    assert any("User Scenarios" in item for item in result.handoff["missing"])
 
 
 def test_promote_appends_wiring_audit_to_existing_tasks(tmp_path: Path) -> None:
@@ -161,6 +222,129 @@ def test_promote_appends_wiring_audit_to_existing_tasks(tmp_path: Path) -> None:
     tasks_text = (spec_dir / "tasks.md").read_text(encoding="utf-8")
     assert "Integration wiring audit" in tasks_text
     assert result.promotions.get("tasks") == "updated (wiring audit)"
+
+
+def test_promote_appends_wiring_audit_when_phrase_is_only_prose_or_fenced(tmp_path: Path) -> None:
+    project = _unified_project(tmp_path / "proj")
+    feature = "legacy-feature"
+    paths = RepoPaths(root=project)
+    spec_dir = project / "docs" / "specs" / feature
+    spec_dir.mkdir(parents=True, exist_ok=True)
+    (spec_dir / "tasks.md").write_text(
+        """# Tasks: legacy-feature
+
+Mention the Integration wiring audit in prose.
+
+```markdown
+## After each implementation task — Integration wiring audit (required)
+- [ ] example box
+```
+""",
+        encoding="utf-8",
+    )
+    micro = paths.cartridge / "micro" / f"{feature}.md"
+    micro.parent.mkdir(parents=True, exist_ok=True)
+    micro.write_text(
+        f"{DRAFT_BANNER}\n\n# Micro Brief: {feature}\n\n- Acceptance criteria: emit works.\n",
+        encoding="utf-8",
+    )
+
+    result = promote_cartridge_drafts(paths, feature)
+
+    tasks_text = (spec_dir / "tasks.md").read_text(encoding="utf-8")
+    after_fence = tasks_text.rsplit("```", 1)[-1]
+    assert "## After each implementation task — Integration wiring audit (required)" in after_fence
+    assert result.promotions.get("tasks") == "updated (wiring audit)"
+
+
+def test_promote_wiring_audit_survives_an_unclosed_fence(tmp_path: Path) -> None:
+    from hive_planner.spec_drift import _tasks_have_wiring_audit_heading
+
+    project = _unified_project(tmp_path / "proj")
+    feature = "legacy-feature"
+    paths = RepoPaths(root=project)
+    spec_dir = project / "docs" / "specs" / feature
+    spec_dir.mkdir(parents=True, exist_ok=True)
+    tasks_path = spec_dir / "tasks.md"
+    tasks_path.write_text("# Tasks: legacy-feature\n\n```\nexample with no closer\n", encoding="utf-8")
+    micro = paths.cartridge / "micro" / f"{feature}.md"
+    micro.parent.mkdir(parents=True, exist_ok=True)
+    micro.write_text(
+        f"{DRAFT_BANNER}\n\n# Micro Brief: {feature}\n\n- Acceptance criteria: emit works.\n",
+        encoding="utf-8",
+    )
+
+    first = promote_cartridge_drafts(paths, feature)
+    tasks_text = tasks_path.read_text(encoding="utf-8")
+    assert _tasks_have_wiring_audit_heading(tasks_text)
+    assert first.promotions.get("tasks") == "updated (wiring audit)"
+    assert tasks_text.count("## After each implementation task — Integration wiring audit (required)") == 1
+
+    second = promote_cartridge_drafts(paths, feature)
+    again = tasks_path.read_text(encoding="utf-8")
+    assert again.count("## After each implementation task — Integration wiring audit (required)") == 1
+    assert second.promotions.get("tasks") != "updated (wiring audit)"
+
+
+def test_promote_closes_an_unclosed_tilde_fence_before_the_checklist(tmp_path: Path) -> None:
+    from hive_planner.spec_drift import _tasks_have_wiring_audit_heading
+
+    project = _unified_project(tmp_path / "proj")
+    feature = "legacy-feature"
+    paths = RepoPaths(root=project)
+    spec_dir = project / "docs" / "specs" / feature
+    spec_dir.mkdir(parents=True, exist_ok=True)
+    tasks_path = spec_dir / "tasks.md"
+    tasks_path.write_text("# Tasks: legacy-feature\n\n~~~\nexample with no closer\n", encoding="utf-8")
+    micro = paths.cartridge / "micro" / f"{feature}.md"
+    micro.parent.mkdir(parents=True, exist_ok=True)
+    micro.write_text(
+        f"{DRAFT_BANNER}\n\n# Micro Brief: {feature}\n\n- Acceptance criteria: emit works.\n",
+        encoding="utf-8",
+    )
+
+    first = promote_cartridge_drafts(paths, feature)
+    tasks_text = tasks_path.read_text(encoding="utf-8")
+    assert _tasks_have_wiring_audit_heading(tasks_text)
+    assert tasks_text.count("## After each implementation task — Integration wiring audit (required)") == 1
+    assert "\n~~~\n" in tasks_text
+
+    second = promote_cartridge_drafts(paths, feature)
+    again = tasks_path.read_text(encoding="utf-8")
+    assert again.count("## After each implementation task — Integration wiring audit (required)") == 1
+    assert second.promotions.get("tasks") != "updated (wiring audit)"
+
+
+def test_promote_does_not_open_a_fence_for_an_indented_fence_line(tmp_path: Path) -> None:
+    from hive_planner.spec_drift import _tasks_have_wiring_audit_heading
+
+    project = _unified_project(tmp_path / "proj")
+    feature = "legacy-feature"
+    paths = RepoPaths(root=project)
+    spec_dir = project / "docs" / "specs" / feature
+    spec_dir.mkdir(parents=True, exist_ok=True)
+    tasks_path = spec_dir / "tasks.md"
+    tasks_path.write_text(
+        "# Tasks: legacy-feature\n\n```\nexample\n    ```\nstill\n```\n",
+        encoding="utf-8",
+    )
+    micro = paths.cartridge / "micro" / f"{feature}.md"
+    micro.parent.mkdir(parents=True, exist_ok=True)
+    micro.write_text(
+        f"{DRAFT_BANNER}\n\n# Micro Brief: {feature}\n\n- Acceptance criteria: emit works.\n",
+        encoding="utf-8",
+    )
+
+    first = promote_cartridge_drafts(paths, feature)
+    tasks_text = tasks_path.read_text(encoding="utf-8")
+    assert _tasks_have_wiring_audit_heading(tasks_text)
+    assert first.promotions.get("tasks") == "updated (wiring audit)"
+    assert tasks_text.count("\n```\n") == 2
+
+    second = promote_cartridge_drafts(paths, feature)
+    again = tasks_path.read_text(encoding="utf-8")
+    assert again.count("## After each implementation task — Integration wiring audit (required)") == 1
+    assert second.promotions.get("tasks") != "updated (wiring audit)"
 
 
 def test_promote_memory_writes_classified_candidates(tmp_path: Path) -> None:
@@ -191,6 +375,35 @@ def test_promote_memory_writes_classified_candidates(tmp_path: Path) -> None:
     assert "# behavioral" in text
     assert "404" in text
     assert "(none classified)" not in text
+
+
+def test_promote_memory_ignores_a_fenced_example_bullet(tmp_path: Path) -> None:
+    project = _unified_project(tmp_path / "proj")
+    feature = "fenced-mem"
+    paths = RepoPaths(root=project)
+    (paths.cartridge / "memory.md").write_text(
+        "\n".join(
+            [
+                DRAFT_BANNER,
+                "",
+                "# Memory Candidates (draft)",
+                "",
+                "- Run ci-check before handoff.",
+                "",
+                "```markdown",
+                "- API must return 404 when disabled.",
+                "```",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    result = promote_cartridge_drafts(paths, feature)
+
+    assert result.candidates_path is not None
+    text = (project / result.candidates_path).read_text(encoding="utf-8")
+    assert "ci-check" in text
+    assert "404" not in text
 
 
 def test_promote_memory_skips_empty_candidate_sections(tmp_path: Path) -> None:
@@ -508,3 +721,47 @@ def test_emit_cli_mark_draft_without_promote(tmp_path: Path, monkeypatch: pytest
     text = stdout.getvalue()
     payload = json.loads(text[text.index("{") :])
     assert payload["mark_draft"]["holistic"] == "marked draft"
+
+
+def test_promote_sets_active_feature_only_when_spec_gates_pass(tmp_path: Path) -> None:
+    from hive_planner.rosetta_nav import (
+        delta_micro_navigation_block,
+        inject_after_header,
+        plan_navigation_block,
+        spec_navigation_block,
+        tasks_navigation_block,
+    )
+    from hive_planner.spec_drift import (
+        SPEC_CREATION_SPEC_TAIL,
+        SPEC_CREATION_TASKS_TAIL,
+        parse_active_feature,
+    )
+
+    project = _unified_project(tmp_path / "proj")
+    feature = "my-feature"
+    paths = RepoPaths(root=project)
+    spec_dir = project / "docs" / "specs" / feature
+    spec_dir.mkdir(parents=True)
+    (spec_dir / "spec.md").write_text(
+        inject_after_header("# Spec\n\n", spec_navigation_block(feature)) + SPEC_CREATION_SPEC_TAIL,
+        encoding="utf-8",
+    )
+    (spec_dir / "plan.md").write_text(
+        inject_after_header("# Plan\n\n", plan_navigation_block(feature)),
+        encoding="utf-8",
+    )
+    (spec_dir / "tasks.md").write_text(
+        inject_after_header("# Tasks\n\n", tasks_navigation_block(feature)) + SPEC_CREATION_TASKS_TAIL,
+        encoding="utf-8",
+    )
+    micro = project / "docs" / "delta" / "20_micro"
+    micro.mkdir(parents=True)
+    (micro / f"{feature}.md").write_text(
+        inject_after_header("# Micro\n\n", delta_micro_navigation_block(feature)),
+        encoding="utf-8",
+    )
+
+    result = promote_cartridge_drafts(paths, feature, run_spec_drift=False)
+
+    assert result.agents_repair["feature"] == feature
+    assert parse_active_feature(paths) == feature

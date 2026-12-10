@@ -6,10 +6,14 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
-CL_RUNTIME_CURSOR = "cursor"
+from hive_planner.text_files import read_json_object
+from hive_planner.text_files import read_text as _read_manifest_text
+
+CL_RUNTIME_IDE = "ide"
+LEGACY_CL_RUNTIME_CURSOR = "cursor"  # saved in older configs and manifests; read as ide
 CL_RUNTIME_HEADLESS = "headless"
 CL_RUNTIME_EXTERNAL = "external"
-CL_RUNTIMES = frozenset({CL_RUNTIME_CURSOR, CL_RUNTIME_HEADLESS, CL_RUNTIME_EXTERNAL})
+CL_RUNTIMES = frozenset({CL_RUNTIME_IDE, CL_RUNTIME_HEADLESS, CL_RUNTIME_EXTERNAL})
 CL_RUNTIME_MANIFEST = ".hive/cl-runtime.json"
 HEADLESS_CL_WORKFLOW_REL = ".hive/continual-learning/WORKFLOW.md"
 
@@ -32,44 +36,39 @@ HEADLESS_CL_ARTIFACTS = (
 )
 
 
-def normalize_cl_runtime(value: str | None, *, default: str = CL_RUNTIME_CURSOR) -> str:
+def normalize_cl_runtime(value: str | None, *, default: str = CL_RUNTIME_IDE) -> str:
     runtime = str(value or default).strip().lower()
     if runtime in CL_RUNTIMES:
         return runtime
+    if runtime == LEGACY_CL_RUNTIME_CURSOR:
+        return CL_RUNTIME_IDE
     if runtime in {"cli", "portable", "agnostic", "none-plugin"}:
         return CL_RUNTIME_HEADLESS
     return default
 
 
-def requires_cursor_plugin(runtime: str) -> bool:
-    return normalize_cl_runtime(runtime) == CL_RUNTIME_CURSOR
+def requires_ide_plugin(runtime: str) -> bool:
+    return normalize_cl_runtime(runtime) == CL_RUNTIME_IDE
 
 
 def cl_runtime_launcher_choice(current: str) -> str:
-    """Map a resolved runtime to the launcher dialog choice (cursor | headless only)."""
+    """Map a resolved runtime to the launcher dialog choice (ide | headless only)."""
     resolved = normalize_cl_runtime(current)
     if resolved == CL_RUNTIME_EXTERNAL:
         return CL_RUNTIME_HEADLESS
-    if resolved in {CL_RUNTIME_CURSOR, CL_RUNTIME_HEADLESS}:
+    if resolved in {CL_RUNTIME_IDE, CL_RUNTIME_HEADLESS}:
         return resolved
-    return CL_RUNTIME_CURSOR
+    return CL_RUNTIME_IDE
 
 
 def continual_learning_artifact_paths(runtime: str) -> tuple[str, ...]:
-    if requires_cursor_plugin(runtime):
+    if requires_ide_plugin(runtime):
         return CURSOR_CL_ARTIFACTS
     return HEADLESS_CL_ARTIFACTS
 
 
 def read_cl_runtime_manifest(project_root: Path) -> dict | None:
-    path = project_root.resolve() / CL_RUNTIME_MANIFEST
-    if not path.is_file():
-        return None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    return data if isinstance(data, dict) else None
+    return read_json_object(project_root.resolve() / CL_RUNTIME_MANIFEST)
 
 
 def resolve_cl_runtime(project_root: Path) -> str:
@@ -81,16 +80,14 @@ def resolve_cl_runtime(project_root: Path) -> str:
     manifest = read_cl_runtime_manifest(project_root)
     if manifest and manifest.get("runtime"):
         return normalize_cl_runtime(str(manifest["runtime"]))
-    if meta and meta.cl_source:
-        return CL_RUNTIME_CURSOR
-    return CL_RUNTIME_CURSOR
+    return CL_RUNTIME_IDE
 
 
 def _headless_workflow_markdown(runtime: str) -> str:
     runtime_label = "headless (CLI)" if runtime == CL_RUNTIME_HEADLESS else "external IDE"
     return f"""# Continual Learning — {runtime_label}
 
-Hive unified handoff supports Continual Learning without the Cursor plugin.
+Hive unified handoff supports Continual Learning without the IDE plugin.
 
 ## Memory loop (IDE-agnostic)
 
@@ -108,10 +105,10 @@ Or ingest exported bullets: `py -3.11 -m hive_planner agents-ingest --from path/
 Behavioral truth stays in Spec Kit `docs/specs/<feature>/spec.md`. Operational bullets only in
 `AGENTS.md` `## Durable Workspace Facts`. See `docs/cl-spec-integration.md`.
 
-## Switch to Cursor plugin runtime
+## Switch to the IDE plugin runtime
 
 ```powershell
-py -3.11 -m hive_planner cl-runtime set cursor
+py -3.11 -m hive_planner cl-runtime set ide
 py -3.11 -m hive_planner deploy-handoff
 ```
 
@@ -122,9 +119,17 @@ Use **Home → Deploy agent handoff** in Hive Planner, or re-run unified bootstr
 def write_cl_runtime_manifest(project_root: Path, runtime: str) -> Path:
     root = project_root.resolve()
     path = root / CL_RUNTIME_MANIFEST
+    normalized = normalize_cl_runtime(runtime)
+    if path.is_file():
+        try:
+            current = json.loads(_read_manifest_text(path))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            current = None
+        if isinstance(current, dict) and current.get("runtime") == normalized:
+            return path
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
-        "runtime": normalize_cl_runtime(runtime),
+        "runtime": normalized,
         "updated_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
     }
     path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
@@ -137,21 +142,46 @@ def deploy_headless_cl_artifacts(
     *,
     force: bool = False,
     written: list[str] | None = None,
+    refresh_changed: bool = False,
+    refresh_stats: dict | None = None,
 ) -> None:
     normalized = normalize_cl_runtime(runtime, default=CL_RUNTIME_HEADLESS)
-    if normalized == CL_RUNTIME_CURSOR:
+    if normalized == CL_RUNTIME_IDE:
         raise ValueError("deploy_headless_cl_artifacts requires headless or external runtime")
     root = target.resolve()
     workflow_path = root / HEADLESS_CL_WORKFLOW_REL
-    if force or not workflow_path.is_file():
+    desired = _headless_workflow_markdown(normalized).replace("\r\n", "\n")
+    same = False
+    if workflow_path.is_file():
+        try:
+            same = workflow_path.read_text(encoding="utf-8").replace("\r\n", "\n") == desired
+        except (OSError, UnicodeError):
+            same = False
+    if workflow_path.is_file() and same:
+        if refresh_changed and refresh_stats is not None:
+            refresh_stats["unchanged"] = int(refresh_stats.get("unchanged", 0)) + 1
+    elif force or not workflow_path.is_file() or (refresh_changed and not same):
         workflow_path.parent.mkdir(parents=True, exist_ok=True)
-        workflow_path.write_text(_headless_workflow_markdown(normalized), encoding="utf-8")
+        workflow_path.write_text(desired, encoding="utf-8")
         if written is not None:
             rel = HEADLESS_CL_WORKFLOW_REL
             if rel not in written:
                 written.append(rel)
+    manifest_path = root / CL_RUNTIME_MANIFEST
+    try:
+        manifest_before = manifest_path.read_bytes() if manifest_path.is_file() else None
+    except OSError:
+        manifest_before = None
     manifest_path = write_cl_runtime_manifest(root, normalized)
-    if written is not None:
+    try:
+        manifest_after = manifest_path.read_bytes() if manifest_path.is_file() else None
+    except OSError:
+        manifest_after = None
+    manifest_changed = manifest_before != manifest_after
+    if refresh_changed and not manifest_changed:
+        if refresh_stats is not None:
+            refresh_stats["unchanged"] = int(refresh_stats.get("unchanged", 0)) + 1
+    elif written is not None and (manifest_changed or not refresh_changed):
         rel = manifest_path.relative_to(root).as_posix()
         if rel not in written:
             written.append(rel)

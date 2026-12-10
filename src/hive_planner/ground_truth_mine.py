@@ -10,6 +10,9 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from hive_planner.config import resolve_project_dir
+from hive_planner.text_files import read_overlay_block
+
 COMMAND_REL = Path(".cursor") / "commands" / "ground-truth-on-mine.md"
 RULE_REL = Path(".cursor") / "rules" / "ground-truth-on-mine.mdc"
 PACKET_REL = Path(".hive") / "ground-truth-on-mine" / "AGENT_PROMPT.md"
@@ -80,28 +83,11 @@ def is_ground_truth_mine_request(text: str) -> bool:
 
 def resolve_ground_truth_root(root: Path) -> Path:
     """Directory that receives mine files. Workspace files resolve to their folder."""
-    target = Path(root).resolve()
-    if target.is_file() and target.suffix.lower() == ".code-workspace":
-        from hive_planner.launcher.service import resolve_linked_project_root
-
-        folder = resolve_linked_project_root(target)
-        if folder is None:
-            raise GroundTruthMineError(f"workspace has no folder on disk: {target}")
-        target = folder
-    if not target.is_dir():
-        raise GroundTruthMineError(f"repo root is not a directory: {target}")
-    return target
+    return resolve_project_dir(root, GroundTruthMineError)
 
 
 def _read_repo_overlay(root: Path) -> str:
-    path = Path(root) / OVERLAY_REL
-    if not path.is_file():
-        return ""
-    try:
-        text = path.read_text(encoding="utf-8").strip()
-    except (OSError, UnicodeDecodeError):
-        return ""
-    return f"\n{text}\n" if text else ""
+    return read_overlay_block(Path(root) / OVERLAY_REL)
 
 
 def render_agent_prompt(*, overlay: str = "") -> str:
@@ -121,9 +107,9 @@ A trained network fits a distribution. Read the stones and cartridges the same w
 ## Sources, in this order
 
 1. **Prior (bootstrap, not evidence).** `docs/planning-rosetta-stone.md`, `AGENTS.md`, the active feature named there or in `.hive/project.json`, `docs/delta/20_micro/<feature>.md`, and `docs/specs/<feature>/spec.md`. Use only the slices the question needs.
-2. **Stones (index, not the body).** Search `context-library/sources/imported/` for the note that maps each cartridge file to its own Rosetta Stone. A cut-off at the end of a file is an export boundary.
+2. **Stones (index, not the body).** Search `context-library/sources/imported/` and organized sources under `context-library/sources/github/` for the note that maps each cartridge file to its own Rosetta Stone. A cut-off at the end of a file is an export boundary.
 3. **Cartridges (the conversation).** The file the stone names, at the span the stone names. Do not treat a stage banner as the hook map.
-4. **PDFs (paper distribution).** `context-library/indexes/document-index.json` and the files under `context-library/sources/`. Start with the paper the question is about. Reference repos stay external evidence. They do not raise empirical fidelity by themselves.
+4. **PDFs and staged repositories (paper distribution).** `context-library/indexes/document-index.json` and the files under `context-library/sources/`, including `context-library/sources/github/`. Start with the source the question is about. A staged repository is indexed evidence; it does not raise empirical fidelity by itself.
 
 Repo-specific pins, when this project has them, are appended below. Edit `.hive/ground-truth-on-mine/repo-overlay.md` and refresh with `py -3.11 -m hive_planner ground-truth-on-mine`.
 

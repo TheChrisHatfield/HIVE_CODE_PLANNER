@@ -2048,6 +2048,40 @@ steps:
         errors = validate_workflow(definition)
         assert any("lowercase alphanumeric" in e for e in errors)
 
+    @pytest.mark.parametrize("value", [123, None, []])
+    def test_non_string_workflow_id_returns_validation_error(self, value):
+        from specify_cli.workflows.engine import WorkflowDefinition, validate_workflow
+
+        definition = WorkflowDefinition(
+            {
+                "workflow": {"id": value, "name": "Test", "version": "1.0.0"},
+                "steps": [],
+            }
+        )
+        errors = validate_workflow(definition)
+        assert any("workflow.id" in error.lower() for error in errors)
+
+    @pytest.mark.parametrize("value", [123, None, []])
+    def test_non_string_workflow_version_returns_validation_error(self, value):
+        from specify_cli.workflows.engine import WorkflowDefinition, validate_workflow
+
+        definition = WorkflowDefinition(
+            {
+                "workflow": {"id": "test", "name": "Test", "version": value},
+                "steps": [],
+            }
+        )
+        errors = validate_workflow(definition)
+        assert any("workflow.version" in error.lower() for error in errors)
+
+    @pytest.mark.parametrize("value", [None, []])
+    def test_non_mapping_workflow_defaults_to_validation_errors(self, value):
+        from specify_cli.workflows.engine import WorkflowDefinition, validate_workflow
+
+        definition = WorkflowDefinition({"workflow": value, "steps": []})
+        errors = validate_workflow(definition)
+        assert any("workflow.id" in error.lower() for error in errors)
+
     def test_no_steps(self):
         from specify_cli.workflows.engine import WorkflowDefinition, validate_workflow
 
@@ -3610,6 +3644,48 @@ class TestRunState:
         with pytest.raises(FileNotFoundError):
             RunState.load("nonexistent", project_dir)
 
+    def test_load_keeps_directory_run_id_when_state_json_differs(self, project_dir):
+        """Resume must stay in the folder named by the CLI, not state.json.
+
+        Copying ``runs/oldid`` to ``runs/copyid`` leaves ``"run_id": "oldid"``
+        in the JSON. Loading via the copy and saving must not write back
+        into ``runs/oldid``.
+        """
+        from specify_cli.workflows.engine import RunState
+        from specify_cli.workflows.base import RunStatus
+
+        copy_dir = project_dir / ".specify" / "workflows" / "runs" / "copyid"
+        copy_dir.mkdir(parents=True)
+        (copy_dir / "state.json").write_text(
+            json.dumps(
+                {
+                    "run_id": "oldid",
+                    "workflow_id": "copied-workflow",
+                    "status": "paused",
+                    "current_step_index": 0,
+                    "step_results": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+        (copy_dir / "inputs.json").write_text(
+            json.dumps({"inputs": {"name": "login"}}),
+            encoding="utf-8",
+        )
+
+        loaded = RunState.load("copyid", project_dir)
+        assert loaded.run_id == "copyid"
+        assert loaded.workflow_id == "copied-workflow"
+        assert loaded.status == RunStatus.PAUSED
+        loaded.status = RunStatus.RUNNING
+        loaded.save()
+
+        assert (copy_dir / "state.json").exists()
+        saved = json.loads((copy_dir / "state.json").read_text(encoding="utf-8"))
+        assert saved["run_id"] == "copyid"
+        assert saved["status"] == "running"
+        assert not (project_dir / ".specify" / "workflows" / "runs" / "oldid").exists()
+
     @pytest.mark.parametrize(
         "malicious_run_id",
         [
@@ -4494,6 +4570,53 @@ class TestStepCatalog:
 
         results = catalog.search(query="missing")
         assert len(results) == 0
+
+    def test_workflow_search_with_non_string_fields(self, project_dir, monkeypatch):
+        """Non-string workflow catalog fields must not raise TypeError."""
+        from specify_cli.workflows.catalog import WorkflowCatalog
+
+        catalog = WorkflowCatalog(project_dir)
+        monkeypatch.setattr(catalog, "_get_merged_workflows", lambda **kw: {
+            "42": {
+                "id": 42,
+                "name": None,
+                "description": 99,
+                "_catalog_name": "test",
+                "_install_allowed": True,
+            },
+        })
+
+        results = catalog.search()
+        assert len(results) == 1
+
+        results = catalog.search(query="42")
+        assert len(results) == 1
+
+        results = catalog.search(query="missing")
+        assert len(results) == 0
+
+    def test_get_merged_workflows_normalizes_list_ids_to_strings(self, project_dir, monkeypatch):
+        """List-based workflow entries with non-string ids must be normalized."""
+        from specify_cli.workflows.catalog import WorkflowCatalog, WorkflowCatalogEntry
+
+        catalog = WorkflowCatalog(project_dir)
+        entry = WorkflowCatalogEntry(
+            name="test",
+            url="https://example.com/workflows.json",
+            priority=1,
+            install_allowed=True,
+        )
+        monkeypatch.setattr(catalog, "get_active_catalogs", lambda: [entry])
+        monkeypatch.setattr(
+            catalog,
+            "_fetch_single_catalog",
+            lambda _entry, _force_refresh=False: {
+                "workflows": [{"id": 42, "name": "Integer ID"}]
+            },
+        )
+        merged = catalog._get_merged_workflows()
+        assert "42" in merged
+        assert merged["42"]["id"] == "42"
 
     def test_get_merged_steps_normalizes_list_ids_to_strings(self, project_dir, monkeypatch):
         """List-based catalog entries with non-string ids must be normalized."""

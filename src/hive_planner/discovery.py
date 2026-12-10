@@ -5,6 +5,7 @@ import re
 from pathlib import Path
 
 from hive_planner.config import SUPPORTED_EXTENSIONS, RepoPaths
+from hive_planner.fs_links import is_reparse_dir as _is_reparse_dir
 
 
 def doc_id_for_path(relative_path: str) -> str:
@@ -17,7 +18,19 @@ def content_hash(text: str) -> str:
 
 
 def infer_title(text: str, fallback: str) -> str:
+    """First Markdown heading outside a code fence. A fenced heading is not the title."""
+    from hive_planner.chunker import _closes_fence, _open_fence
+
+    fence = ""
     for line in text.splitlines():
+        if fence:
+            if _closes_fence(line, fence):
+                fence = ""
+            continue
+        opened = _open_fence(line)
+        if opened:
+            fence = opened
+            continue
         stripped = line.strip()
         if stripped.startswith("#"):
             return re.sub(r"^#+\s*", "", stripped).strip() or fallback
@@ -32,13 +45,26 @@ def infer_category(relative_path: str) -> str:
 
 
 def discover_sources(paths: RepoPaths) -> list[Path]:
-    if not paths.sources.exists():
+    root = paths.sources
+    if not root.exists():
         return []
     found: list[Path] = []
-    for path in sorted(paths.sources.rglob("*")):
-        if path.is_file() and path.suffix.lower() in SUPPORTED_EXTENSIONS:
-            found.append(path)
-    return found
+
+    def scan(current: Path) -> None:
+        try:
+            entries = sorted(current.iterdir())
+        except OSError:
+            return
+        for path in entries:
+            if path.is_dir():
+                if not _is_reparse_dir(path):
+                    scan(path)
+                continue
+            if path.is_file() and path.suffix.lower() in SUPPORTED_EXTENSIONS:
+                found.append(path)
+
+    scan(root)
+    return sorted(found)
 
 
 def relative_source_path(paths: RepoPaths, file_path: Path) -> str:

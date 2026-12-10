@@ -5,18 +5,11 @@ from dataclasses import asdict
 from pathlib import Path
 
 from hive_planner.models import ChunkIndex, ChunkRecord, DocumentIndex, SourceDocument
+from hive_planner.text_files import read_json_object
 
 
 def _load_json_list(path: Path, key: str) -> list[dict]:
-    if not path.exists():
-        return []
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
-        return []
-    if not isinstance(data, dict):
-        return []
-    rows = data.get(key, [])
+    rows = (read_json_object(path) or {}).get(key, [])
     return list(rows) if isinstance(rows, list) else []
 
 

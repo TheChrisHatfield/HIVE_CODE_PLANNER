@@ -11,6 +11,7 @@ import json
 import math
 import random
 import re
+import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -121,7 +122,8 @@ def parse_catalog(data: dict[str, Any]) -> LoopCatalog:
         hooks_raw = body.get("hooks") or ()
         if not isinstance(hooks_raw, (list, tuple)):
             continue
-        hooks = tuple(str(h) for h in hooks_raw if str(h).strip())
+        # null is not a hook. str(None) is "None", which became a real step.
+        hooks = tuple(h.strip() for h in hooks_raw if isinstance(h, str) and h.strip())
         rule = str(body.get("rule") or "Do only this hook's job. Then review and stop.")
         if hooks:
             rewards[str(name)] = (hooks, rule)
@@ -170,6 +172,14 @@ def _catalog_path(root: Path) -> Path:
     return _loop_dir(root) / CATALOG_NAME
 
 
+def _read_text(path: Path) -> str:
+    """Read loop JSON saved as UTF-8 (with or without BOM) or UTF-16."""
+    try:
+        return path.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError:
+        return path.read_text(encoding="utf-16")
+
+
 def try_load_catalog(root: Path | None = None) -> tuple[LoopCatalog, str | None]:
     if root is None:
         return default_catalog(), None
@@ -177,8 +187,8 @@ def try_load_catalog(root: Path | None = None) -> tuple[LoopCatalog, str | None]
     if not path.is_file():
         return default_catalog(), None
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError):
+        data = json.loads(_read_text(path))
+    except (OSError, UnicodeError):
         return default_catalog(), "catalog.json could not be read"
     except json.JSONDecodeError:
         return default_catalog(), "catalog.json is not valid JSON"
@@ -253,20 +263,27 @@ def _fresh_state(root: Path) -> dict[str, Any]:
     }
 
 
+def _json_count(raw: object, default: int) -> int:
+    """A saved cycle count. JSON true is not the number 1."""
+    if isinstance(raw, bool):
+        return default
+    return int(raw or default)
+
+
 def _load_state(root: Path) -> dict[str, Any]:
     path = _state_path(root)
     if not path.is_file():
         return _fresh_state(root)
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        data = json.loads(_read_text(path))
+    except (OSError, json.JSONDecodeError, UnicodeError):
         return _fresh_state(root)
     if not isinstance(data, dict):
         return _fresh_state(root)
     try:
-        data["completed"] = int(data.get("completed", 0) or 0)
-        data["max_cycles"] = int(data.get("max_cycles") or MAX_CYCLES)
-        data["hook_index"] = int(data.get("hook_index", 0) or 0)
+        data["completed"] = _json_count(data.get("completed", 0), 0)
+        data["max_cycles"] = _json_count(data.get("max_cycles"), MAX_CYCLES)
+        data["hook_index"] = _json_count(data.get("hook_index", 0), 0)
     except (TypeError, ValueError):
         return _fresh_state(root)
     if data["max_cycles"] < 1:
@@ -469,6 +486,17 @@ def review(root: Path, note: str) -> tuple[dict[str, Any], int]:
     return payload, 0
 
 
+def _observation_count(raw: object) -> int:
+    """A saved observation count. JSON true is not the number 1."""
+    if isinstance(raw, bool) or raw is None:
+        return 0
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return 0
+    return value if value >= 0 else 0
+
+
 def _fresh(names: tuple[str, ...]) -> dict[str, Any]:
     return {
         "arms": {name: {"alpha": 1.0, "beta": 1.0} for name in names},
@@ -483,8 +511,8 @@ def load_policy(root: Path, names: tuple[str, ...] | None = None) -> dict[str, A
     if not path.is_file():
         return _fresh(names)
     try:
-        policy = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        policy = json.loads(_read_text(path))
+    except (OSError, json.JSONDecodeError, UnicodeError):
         return _fresh(names)
     if not isinstance(policy, dict):
         return _fresh(names)
@@ -501,13 +529,13 @@ def load_policy(root: Path, names: tuple[str, ...] | None = None) -> dict[str, A
             beta = float(raw.get("beta", 1.0) or 1.0)
         except (TypeError, ValueError):
             alpha, beta = 1.0, 1.0
-        if alpha <= 0:
+        if not math.isfinite(alpha) or alpha <= 0:
             alpha = 1.0
-        if beta <= 0:
+        if not math.isfinite(beta) or beta <= 0:
             beta = 1.0
         arms[name] = {"alpha": alpha, "beta": beta}
     try:
-        policy["observations"] = int(policy.get("observations", 0) or 0)
+        policy["observations"] = _observation_count(policy.get("observations", 0))
     except (TypeError, ValueError):
         policy["observations"] = 0
     return policy
@@ -711,7 +739,7 @@ def observe(root: Path, reward: str, hit: bool, names: tuple[str, ...] | None = 
     else:
         arm["beta"] += 1.0
     policy["last_reward"] = reward
-    policy["observations"] = int(policy.get("observations", 0)) + 1
+    policy["observations"] = _observation_count(policy.get("observations", 0)) + 1
     save_policy(root, policy)
     return (
         _payload(
@@ -887,7 +915,17 @@ After the rest of a reply, follow `skills/lay-footnote/SKILL.md`.
 
 def render_kit_entry() -> str:
     """Install the same engine as a portable scripts/agnostic_loop.py."""
-    return Path(__file__).read_text(encoding="utf-8")
+    candidates = [Path(__file__)]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "hive_planner" / "agnostic_loop.py")
+    for source in candidates:
+        if source.is_file():
+            return source.read_text(encoding="utf-8")
+    raise OSError(
+        "Agnostic loop script is not in this Hive Planner build "
+        f"({candidates[0]}). Rebuild the portable app so that file is packaged."
+    )
 
 
 def render_kit_remap() -> str:

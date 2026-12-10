@@ -1,9 +1,9 @@
 {
   "version": 1,
-  "feature": "implementation-loop",
-  "recorded_at": "2026-10-25T21:53:37.384907+00:00",
-  "evidence": "py -3.11 -m hive_planner spec-drift-check --feature implementation-loop: ok",
-  "summary": "CLI, bootstrap, and Home all call install_implementation_loop; status exits 2 on blocked fixture",
+  "feature": "pager_system",
+  "recorded_at": "2026-12-09T20:15:43.142704+00:00",
+  "evidence": "tests/test_pager.py::test_reoffer_keeps_the_page_id_and_an_ack_ends_it",
+  "summary": "TL61: re-offer keeps the page id; ack ends it (R78, R43, R8)",
   "max_age_hours": 168,
   "checks": {
     "trace_verified": true,

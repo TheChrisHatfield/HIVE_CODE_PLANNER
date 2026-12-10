@@ -12,6 +12,19 @@ from hive_planner.project_profile import resolve_project_integrations
 from hive_planner.roadmap_status import validate_roadmap
 from hive_planner.runtime_paths import is_frozen, is_portable_runtime
 from hive_planner.spec_drift import check_memory_spec_drift, check_spec_handoff
+from hive_planner.text_files import read_json_object
+from hive_planner.text_files import read_text as _read_text
+
+
+def _loop_feature(paths: RepoPaths) -> str | None:
+    """Feature the implementation loop is working on, or None when no loop state exists.
+
+    The wiring attestation is per feature. The loop's own commit gate must check the
+    feature it is committing, not whichever lane AGENTS.md lists first.
+    """
+    data = read_json_object(paths.root / ".hive" / "implementation-loop" / "state.json")
+    feature = str(data.get("feature") or "").strip() if data else ""
+    return feature or None
 
 
 def _is_hive_planner_source(paths: RepoPaths) -> bool:
@@ -19,8 +32,8 @@ def _is_hive_planner_source(paths: RepoPaths) -> bool:
     if not pyproject.is_file():
         return False
     try:
-        return 'name = "hive-planner"' in pyproject.read_text(encoding="utf-8")
-    except OSError:
+        return 'name = "hive-planner"' in _read_text(pyproject)
+    except (OSError, UnicodeError):
         return False
 
 
@@ -95,7 +108,7 @@ def run_ci_check(
         from hive_planner.wiring_audit import check_wiring_audit, wiring_audit_enforced
 
         if wiring_audit_enforced(paths):
-            wiring = check_wiring_audit(paths)
+            wiring = check_wiring_audit(paths, feature=_loop_feature(paths))
             report.steps.append(CiStepResult("wiring-audit", wiring.ok, wiring.detail))
         else:
             report.steps.append(CiStepResult("wiring-audit", True, "skipped (wiring audit not enforced)"))

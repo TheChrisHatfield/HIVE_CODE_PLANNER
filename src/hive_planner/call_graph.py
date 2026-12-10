@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from hive_planner.config import RepoPaths
+from hive_planner.fs_links import is_reparse_dir as _is_reparse_dir
 
 
 @dataclass
@@ -105,6 +106,26 @@ def _def_key_for_call(
     return None
 
 
+def _python_files(root: Path) -> list[Path]:
+    found: list[Path] = []
+
+    def scan(current: Path) -> None:
+        try:
+            entries = list(current.iterdir())
+        except OSError:
+            return
+        for path in entries:
+            if path.is_dir():
+                if not _is_reparse_dir(path):
+                    scan(path)
+                continue
+            if path.is_file() and path.suffix == ".py":
+                found.append(path)
+
+    scan(root)
+    return sorted(found)
+
+
 def build_package_graph(paths: RepoPaths) -> PackageGraph:
     graph = PackageGraph()
     src_root = paths.root / "src" / "hive_planner"
@@ -112,13 +133,14 @@ def build_package_graph(paths: RepoPaths) -> PackageGraph:
         return graph
 
     parsed: dict[str, tuple[ast.Module, set[str], dict[str, str]]] = {}
-    for py_file in sorted(src_root.rglob("*.py")):
+    for py_file in _python_files(src_root):
         if py_file.name == "__init__.py":
             continue
         repo_path = py_file.relative_to(paths.root).as_posix()
         try:
             tree = ast.parse(py_file.read_text(encoding="utf-8"))
-        except (SyntaxError, OSError):
+        except (SyntaxError, OSError, UnicodeError):
+            # One file that is not UTF-8 must not drop the rest of the package.
             continue
         if not isinstance(tree, ast.Module):
             continue

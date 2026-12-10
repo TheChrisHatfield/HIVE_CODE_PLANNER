@@ -11,6 +11,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from hive_planner.config import RepoPaths
+from hive_planner.fs_links import is_reparse_dir as _is_reparse_dir
+from hive_planner.text_files import read_json_object
+from hive_planner.text_files import read_text_lf as _read_json_text
 
 MANIFEST_SCHEMA = "hive-upstream-pins/v1"
 PROJECT_PINS_REL = ".hive/upstream-pins.json"
@@ -142,8 +145,8 @@ def resolve_manifest_path(repo_root: Path) -> Path:
 
 def load_manifest(path: Path) -> dict:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        data = json.loads(_read_json_text(path))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise VendorSyncError(f"Could not read manifest: {path}") from exc
     if not isinstance(data, dict):
         raise VendorSyncError(f"Manifest must be a JSON object: {path}")
@@ -261,15 +264,28 @@ def write_project_pins(target: Path, manifest: dict, *, force: bool = False) -> 
     return dest
 
 
-def read_project_pins(project_root: Path) -> dict | None:
-    path = project_root.resolve() / PROJECT_PINS_REL
-    if not path.is_file():
-        return None
+def _read_cursor_json_text(path: Path) -> tuple[str, bool]:
+    """Return hook JSON text and whether Cursor can load it as UTF-8.
+
+    An unreadable file returns empty text and True so the existing missing-hook
+    checks still run. UTF-16 returns False because Cursor rejects that encoding.
+    """
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    return data if isinstance(data, dict) else None
+        raw = path.read_bytes()
+    except OSError:
+        return "", True
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")) or b"\x00" in raw:
+        # UTF-16 LE without a BOM still has a NUL between characters. Those
+        # bytes decode as UTF-8, so the hook names look missing.
+        return "", False
+    try:
+        return raw.decode("utf-8-sig"), True
+    except UnicodeDecodeError:
+        return "", False
+
+
+def read_project_pins(project_root: Path) -> dict | None:
+    return read_json_object(project_root.resolve() / PROJECT_PINS_REL)
 
 
 def _pin_snapshot_for_compare(data: dict) -> dict:
@@ -327,38 +343,43 @@ def _verify_cl_overlay(root: Path, *, manifest: dict | None = None) -> list[str]
             issues.append(f"continual-learning overlay missing: {CL_OVERLAY_REL}/{rel}")
     hooks_json = overlay_root / "hooks" / "hooks.json"
     if hooks_json.is_file():
-        try:
-            hooks_text = hooks_json.read_text(encoding="utf-8")
-        except OSError:
-            hooks_text = ""
-        if "bun " in hooks_text or "bun\t" in hooks_text or '"bun' in hooks_text:
+        hooks_text, hooks_utf8 = _read_cursor_json_text(hooks_json)
+        if not hooks_utf8:
             issues.append(
-                f"continual-learning overlay uses Bun stop hook (need Python): "
+                f"continual-learning overlay hooks.json is not UTF-8: "
                 f"{CL_OVERLAY_REL}/hooks/hooks.json"
             )
-        if "continual-learning-stop.py" not in hooks_text:
-            issues.append(
-                f"continual-learning overlay hooks.json must invoke continual-learning-stop.py: "
-                f"{CL_OVERLAY_REL}/hooks/hooks.json"
-            )
+        else:
+            if "bun " in hooks_text or "bun\t" in hooks_text or '"bun' in hooks_text:
+                issues.append(
+                    f"continual-learning overlay uses Bun stop hook (need Python): "
+                    f"{CL_OVERLAY_REL}/hooks/hooks.json"
+                )
+            if "continual-learning-stop.py" not in hooks_text:
+                issues.append(
+                    f"continual-learning overlay hooks.json must invoke continual-learning-stop.py: "
+                    f"{CL_OVERLAY_REL}/hooks/hooks.json"
+                )
     # Cursor 3.x does not auto-discover project plugins; workspaceOpen must register them.
     project_hooks = root / ".cursor" / "hooks.json"
     workspace_hook = root / ".cursor" / "hooks" / "hive_workspace_open.py"
     if not project_hooks.is_file():
         issues.append("continual-learning registration missing: .cursor/hooks.json (workspaceOpen)")
     else:
-        try:
-            project_hooks_text = project_hooks.read_text(encoding="utf-8")
-        except OSError:
-            project_hooks_text = ""
-        if "workspaceOpen" not in project_hooks_text:
+        project_hooks_text, project_hooks_utf8 = _read_cursor_json_text(project_hooks)
+        if not project_hooks_utf8:
             issues.append(
-                "continual-learning registration missing workspaceOpen in .cursor/hooks.json"
+                ".cursor/hooks.json is not UTF-8, so the IDE cannot load the continual-learning registration"
             )
-        if "hive_workspace_open.py" not in project_hooks_text:
-            issues.append(
-                "continual-learning registration missing hive_workspace_open.py in .cursor/hooks.json"
-            )
+        else:
+            if "workspaceOpen" not in project_hooks_text:
+                issues.append(
+                    "continual-learning registration missing workspaceOpen in .cursor/hooks.json"
+                )
+            if "hive_workspace_open.py" not in project_hooks_text:
+                issues.append(
+                    "continual-learning registration missing hive_workspace_open.py in .cursor/hooks.json"
+                )
     if not workspace_hook.is_file():
         issues.append(
             "continual-learning registration missing: .cursor/hooks/hive_workspace_open.py"
@@ -385,12 +406,12 @@ def _verify_headless_cl_artifacts(root: Path, *, runtime: str) -> list[str]:
 
 
 def _verify_unified_overlays(root: Path, *, manifest: dict | None, cl_runtime: str | None = None) -> list[str]:
-    from hive_planner.cl_runtime import requires_cursor_plugin, resolve_cl_runtime
+    from hive_planner.cl_runtime import requires_ide_plugin, resolve_cl_runtime
 
     runtime = cl_runtime or resolve_cl_runtime(root)
     issues: list[str] = []
     issues.extend(_verify_spec_kit_overlay(root, manifest=manifest))
-    if requires_cursor_plugin(runtime):
+    if requires_ide_plugin(runtime):
         issues.extend(_verify_cl_overlay(root, manifest=manifest))
     else:
         issues.extend(_verify_headless_cl_artifacts(root, runtime=runtime))
@@ -399,30 +420,36 @@ def _verify_unified_overlays(root: Path, *, manifest: dict | None, cl_runtime: s
 
 def overlay_issues_as_missing(root: Path, manifest: dict | None) -> list[str]:
     """Map overlay verification issues to artifact paths for handoff validation."""
-    from hive_planner.cl_runtime import requires_cursor_plugin, resolve_cl_runtime
+    from hive_planner.cl_runtime import requires_ide_plugin, resolve_cl_runtime
 
     runtime = resolve_cl_runtime(root)
     missing: list[str] = []
+
+    def add(rel: str) -> None:
+        if rel and rel not in missing:
+            missing.append(rel)
+
     for issue in _verify_spec_kit_overlay(root, manifest=manifest):
         if issue.startswith("spec-kit overlay missing: "):
-            rel = issue.split("spec-kit overlay missing: ", 1)[1]
-            if rel not in missing:
-                missing.append(rel)
+            add(issue.split("spec-kit overlay missing: ", 1)[1])
         elif "spec-kit overlay stale" in issue:
-            rel = f"{SPEC_KIT_OVERLAY_REL}/{OVERLAY_REV_FILE}"
-            if rel not in missing:
-                missing.append(rel)
-    if not requires_cursor_plugin(runtime):
+            add(f"{SPEC_KIT_OVERLAY_REL}/{OVERLAY_REV_FILE}")
+    if not requires_ide_plugin(runtime):
         return missing
     for issue in _verify_cl_overlay(root, manifest=manifest):
         if issue.startswith("continual-learning overlay missing: "):
-            rel = issue.split("continual-learning overlay missing: ", 1)[1]
-            if rel not in missing:
-                missing.append(rel)
+            add(issue.split("continual-learning overlay missing: ", 1)[1])
         elif "continual-learning overlay stale" in issue:
-            rel = f"{CL_OVERLAY_REL}/{OVERLAY_REV_FILE}"
-            if rel not in missing:
-                missing.append(rel)
+            add(f"{CL_OVERLAY_REL}/{OVERLAY_REV_FILE}")
+        elif "uses Bun" in issue or "must invoke continual-learning-stop.py" in issue:
+            add(f"{CL_OVERLAY_REL}/hooks/hooks.json")
+        elif issue.startswith("continual-learning registration missing: "):
+            rest = issue.split("continual-learning registration missing: ", 1)[1]
+            add(rest.split(" (", 1)[0].strip())
+        elif "in .cursor/hooks.json" in issue or ".cursor/hooks.json is not UTF-8" in issue:
+            add(".cursor/hooks.json")
+        elif "overlay hooks.json is not UTF-8" in issue:
+            add(f"{CL_OVERLAY_REL}/hooks/hooks.json")
     return missing
 
 
@@ -651,6 +678,11 @@ def vendor_sync_apply(repo_root: Path) -> VendorManifestReport:
     return validate_manifest_data(manifest, manifest_path=manifest_path, repo_root=root)
 
 
+def _note_refresh_unchanged(stats: dict | None) -> None:
+    if stats is not None:
+        stats["unchanged"] = int(stats.get("unchanged", 0)) + 1
+
+
 def write_unified_vendor_pins(
     source_root: Path,
     target: Path,
@@ -658,6 +690,8 @@ def write_unified_vendor_pins(
     force: bool = False,
     written: list[str] | None = None,
     warnings: list[str] | None = None,
+    refresh_changed: bool = False,
+    refresh_stats: dict | None = None,
 ) -> bool:
     try:
         manifest_path = resolve_manifest_path(source_root)
@@ -666,26 +700,46 @@ def write_unified_vendor_pins(
         if warnings is not None:
             warnings.append(str(exc))
         return False
+    dest = target.resolve() / PROJECT_PINS_REL
+    try:
+        before = dest.read_bytes() if dest.is_file() else None
+    except OSError:
+        before = None
     write_project_pins(target, manifest, force=force)
-    if written is not None:
+    try:
+        after = dest.read_bytes() if dest.is_file() else None
+    except OSError:
+        after = None
+    changed = before != after
+    if refresh_changed and not changed:
+        _note_refresh_unchanged(refresh_stats)
+    elif written is not None:
         rel = PROJECT_PINS_REL
         if rel not in written:
             written.append(rel)
     return True
 
 
+def _component_patch_rev(manifest: dict, key: str) -> str:
+    block = manifest.get(key)
+    if not isinstance(block, dict):
+        return ""
+    rev = block.get("hive_patch_rev", "")
+    # null is unset. str(None) is "None", which verify treated as a real rev
+    # and then reported the overlay stale.
+    if rev is None or isinstance(rev, bool):
+        return ""
+    if not isinstance(rev, (str, int, float)):
+        return ""
+    return str(rev).strip()
+
+
 def _spec_kit_patch_rev(manifest: dict) -> str:
-    block = manifest.get("spec_kit")
-    if isinstance(block, dict):
-        return str(block.get("hive_patch_rev", "")).strip()
-    return ""
+    return _component_patch_rev(manifest, "spec_kit")
 
 
 def _continual_learning_patch_rev(manifest: dict) -> str:
-    block = manifest.get("continual_learning")
-    if isinstance(block, dict):
-        return str(block.get("hive_patch_rev", "")).strip()
-    return ""
+    return _component_patch_rev(manifest, "continual_learning")
 
 
 def _read_component_overlay_rev(target: Path, overlay_rel: str) -> str | None:
@@ -693,8 +747,8 @@ def _read_component_overlay_rev(target: Path, overlay_rel: str) -> str | None:
     if not marker.is_file():
         return None
     try:
-        return marker.read_text(encoding="utf-8").strip() or None
-    except OSError:
+        return _read_json_text(marker).strip() or None
+    except (OSError, UnicodeError):
         return None
 
 
@@ -714,6 +768,87 @@ def _write_overlay_patch_rev(target: Path, patch_rev: str) -> None:
     _write_component_overlay_rev(target, SPEC_KIT_OVERLAY_REL, patch_rev)
 
 
+def _overlay_files(root: Path) -> list[Path]:
+    found: list[Path] = []
+
+    def scan(current: Path) -> None:
+        try:
+            entries = list(current.iterdir())
+        except OSError:
+            return
+        for path in entries:
+            if path.is_dir():
+                if not _is_reparse_dir(path):
+                    scan(path)
+                continue
+            if path.is_file():
+                found.append(path)
+
+    scan(root)
+    return sorted(found)
+
+
+def _sync_overlay_tree(
+    overlay_root: Path,
+    dest_root: Path,
+    target: Path,
+    *,
+    overlay_force: bool,
+    refresh_changed: bool,
+    refresh_stats: dict | None,
+    written: list[str] | None,
+) -> None:
+    for src in _overlay_files(overlay_root):
+        if not src.is_file():
+            continue
+        rel = src.relative_to(overlay_root)
+        dest = dest_root / rel
+        if dest.exists() and not overlay_force:
+            if not refresh_changed:
+                continue
+            try:
+                if src.read_bytes() == dest.read_bytes():
+                    _note_refresh_unchanged(refresh_stats)
+                    continue
+            except OSError:
+                pass
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dest)
+        if written is not None:
+            rel_dest = dest.relative_to(target).as_posix()
+            if rel_dest not in written:
+                written.append(rel_dest)
+
+
+def _stamp_overlay_rev(
+    target: Path,
+    overlay_rel: str,
+    patch_rev: str,
+    *,
+    refresh_changed: bool,
+    refresh_stats: dict | None,
+    written: list[str] | None,
+) -> None:
+    if not patch_rev:
+        return
+    marker = target / overlay_rel / OVERLAY_REV_FILE
+    desired = patch_rev + "\n"
+    same = False
+    if marker.is_file():
+        try:
+            same = _read_json_text(marker) == desired
+        except (OSError, UnicodeError):
+            same = False
+    if refresh_changed and same:
+        _note_refresh_unchanged(refresh_stats)
+        return
+    _write_component_overlay_rev(target, overlay_rel, patch_rev)
+    if written is not None:
+        rel_marker = f"{overlay_rel}/{OVERLAY_REV_FILE}"
+        if rel_marker not in written:
+            written.append(rel_marker)
+
+
 def deploy_spec_kit_overlay(
     source_root: Path,
     target: Path,
@@ -721,6 +856,8 @@ def deploy_spec_kit_overlay(
     force: bool = False,
     written: list[str] | None = None,
     warnings: list[str] | None = None,
+    refresh_changed: bool = False,
+    refresh_stats: dict | None = None,
 ) -> None:
     try:
         overlay_root = resolve_spec_kit_overlay_path(source_root)
@@ -743,29 +880,27 @@ def deploy_spec_kit_overlay(
             patch_rev = pins_rev
     dest_root = target / SPEC_KIT_OVERLAY_REL
     overlay_force = force
-    if not overlay_force and patch_rev:
+    if not refresh_changed and not overlay_force and patch_rev:
         deployed_rev = _read_overlay_patch_rev(target)
         if deployed_rev != patch_rev:
             overlay_force = True
-    for src in sorted(overlay_root.rglob("*")):
-        if not src.is_file():
-            continue
-        rel = src.relative_to(overlay_root)
-        dest = dest_root / rel
-        if dest.exists() and not overlay_force:
-            continue
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dest)
-        if written is not None:
-            rel_dest = dest.relative_to(target).as_posix()
-            if rel_dest not in written:
-                written.append(rel_dest)
-    if patch_rev:
-        _write_overlay_patch_rev(target, patch_rev)
-        if written is not None:
-            rel_marker = f"{SPEC_KIT_OVERLAY_REL}/{OVERLAY_REV_FILE}"
-            if rel_marker not in written:
-                written.append(rel_marker)
+    _sync_overlay_tree(
+        overlay_root,
+        dest_root,
+        target,
+        overlay_force=overlay_force,
+        refresh_changed=refresh_changed,
+        refresh_stats=refresh_stats,
+        written=written,
+    )
+    _stamp_overlay_rev(
+        target,
+        SPEC_KIT_OVERLAY_REL,
+        patch_rev,
+        refresh_changed=refresh_changed,
+        refresh_stats=refresh_stats,
+        written=written,
+    )
 
 
 def deploy_continual_learning_overlay(
@@ -775,6 +910,8 @@ def deploy_continual_learning_overlay(
     force: bool = False,
     written: list[str] | None = None,
     warnings: list[str] | None = None,
+    refresh_changed: bool = False,
+    refresh_stats: dict | None = None,
 ) -> None:
     try:
         overlay_root = resolve_continual_learning_overlay_path(source_root)
@@ -797,29 +934,27 @@ def deploy_continual_learning_overlay(
             patch_rev = pins_rev
     dest_root = target / CL_OVERLAY_REL
     overlay_force = force
-    if not overlay_force and patch_rev:
+    if not refresh_changed and not overlay_force and patch_rev:
         deployed_rev = _read_component_overlay_rev(target, CL_OVERLAY_REL)
         if deployed_rev != patch_rev:
             overlay_force = True
-    for src in sorted(overlay_root.rglob("*")):
-        if not src.is_file():
-            continue
-        rel = src.relative_to(overlay_root)
-        dest = dest_root / rel
-        if dest.exists() and not overlay_force:
-            continue
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dest)
-        if written is not None:
-            rel_dest = dest.relative_to(target).as_posix()
-            if rel_dest not in written:
-                written.append(rel_dest)
-    if patch_rev:
-        _write_component_overlay_rev(target, CL_OVERLAY_REL, patch_rev)
-        if written is not None:
-            rel_marker = f"{CL_OVERLAY_REL}/{OVERLAY_REV_FILE}"
-            if rel_marker not in written:
-                written.append(rel_marker)
+    _sync_overlay_tree(
+        overlay_root,
+        dest_root,
+        target,
+        overlay_force=overlay_force,
+        refresh_changed=refresh_changed,
+        refresh_stats=refresh_stats,
+        written=written,
+    )
+    _stamp_overlay_rev(
+        target,
+        CL_OVERLAY_REL,
+        patch_rev,
+        refresh_changed=refresh_changed,
+        refresh_stats=refresh_stats,
+        written=written,
+    )
     # Cursor 3.x does not auto-discover `.cursor/plugins/`; workspaceOpen must register them.
     # Overlay-only deploy (Home handoff / unified-verify) used to skip this and fail verify.
     from hive_planner.bootstrap import _copy_cursor_workspace_plugin_hooks
@@ -831,6 +966,8 @@ def deploy_continual_learning_overlay(
         force=overlay_force,
         written=hook_written,
         warnings=hook_warnings,
+        refresh_changed=refresh_changed,
+        refresh_stats=refresh_stats,
     )
 
 
@@ -842,22 +979,26 @@ def deploy_unified_vendor_artifacts(
     written: list[str] | None = None,
     warnings: list[str] | None = None,
     cl_runtime: str | None = None,
+    refresh_changed: bool = False,
+    refresh_stats: dict | None = None,
 ) -> None:
     from hive_planner.cl_runtime import (
-        CL_RUNTIME_CURSOR,
+        CL_RUNTIME_IDE,
         deploy_headless_cl_artifacts,
         normalize_cl_runtime,
-        requires_cursor_plugin,
+        requires_ide_plugin,
         set_project_cl_runtime,
     )
 
-    runtime = normalize_cl_runtime(cl_runtime or CL_RUNTIME_CURSOR)
+    runtime = normalize_cl_runtime(cl_runtime or CL_RUNTIME_IDE)
     if not write_unified_vendor_pins(
         source_root,
         target,
         force=force,
         written=written,
         warnings=warnings,
+        refresh_changed=refresh_changed,
+        refresh_stats=refresh_stats,
     ):
         return
     deploy_spec_kit_overlay(
@@ -866,23 +1007,34 @@ def deploy_unified_vendor_artifacts(
         force=force,
         written=written,
         warnings=warnings,
+        refresh_changed=refresh_changed,
+        refresh_stats=refresh_stats,
     )
-    if requires_cursor_plugin(runtime):
+    if requires_ide_plugin(runtime):
         deploy_continual_learning_overlay(
             source_root,
             target,
             force=force,
             written=written,
             warnings=warnings,
+            refresh_changed=refresh_changed,
+            refresh_stats=refresh_stats,
         )
     else:
-        deploy_headless_cl_artifacts(target, runtime, force=force, written=written)
+        deploy_headless_cl_artifacts(
+            target,
+            runtime,
+            force=force,
+            written=written,
+            refresh_changed=refresh_changed,
+            refresh_stats=refresh_stats,
+        )
         from hive_planner.agent_handoff import MARKETPLACE_CL_REL
         from hive_planner.cl_migration import marketplace_plugin_tree_present
 
         if marketplace_plugin_tree_present(target):
             message = (
-                f"Cursor CL plugin tree still present at {MARKETPLACE_CL_REL}/ — "
+                f"IDE CL plugin tree still present at {MARKETPLACE_CL_REL}/ — "
                 "remove manually or switch to cl-runtime cursor and re-deploy."
             )
             if warnings is not None:
@@ -890,14 +1042,29 @@ def deploy_unified_vendor_artifacts(
         hive_overlay = target / CL_OVERLAY_REL
         if hive_overlay.is_dir():
             message = (
-                f"Cursor hive-continual-learning overlay still present at {CL_OVERLAY_REL}/ — "
+                f"IDE hive-continual-learning overlay still present at {CL_OVERLAY_REL}/ — "
                 "safe to remove for headless runtime."
             )
             if warnings is not None:
                 warnings.append(message)
         try:
+            profile_path = target / ".hive" / "project.json"
+            try:
+                profile_before = profile_path.read_bytes() if profile_path.is_file() else None
+            except OSError:
+                profile_before = None
             set_project_cl_runtime(target, runtime)
-            if written is not None and ".hive/project.json" not in written:
+            try:
+                profile_after = profile_path.read_bytes() if profile_path.is_file() else None
+            except OSError:
+                profile_after = None
+            # Scaffold already counted an unchanged profile. Listing it here
+            # made a headless Update report project.json as rewritten.
+            if (
+                written is not None
+                and profile_before != profile_after
+                and ".hive/project.json" not in written
+            ):
                 written.append(".hive/project.json")
         except ValueError:
             if warnings is not None:

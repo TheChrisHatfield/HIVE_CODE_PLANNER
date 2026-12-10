@@ -123,6 +123,20 @@ def test_html_skips_duplicate_title_h1(html_dep, tmp_path: Path) -> None:
     assert "Body text here" in result.normalized_body
 
 
+def test_html_keeps_a_table_after_a_paragraph(html_dep, tmp_path: Path) -> None:
+    html_path = tmp_path / "page.html"
+    html_path.write_text(
+        "<html><body><p>Intro</p><table><tr><td>Cell fact</td></tr></table></body></html>",
+        encoding="utf-8",
+    )
+
+    result = normalize_html(html_path)
+
+    assert "Intro" in result.raw_text
+    assert "Cell fact" in result.raw_text
+    assert result.raw_text.index("Intro") < result.raw_text.index("Cell fact")
+
+
 def test_html_normalization(html_dep, tmp_path: Path) -> None:
     html_path = tmp_path / "page.html"
     _make_html(html_path, "<h2>Section</h2><p>Hello HTML world.</p>", title="My Page")
@@ -131,6 +145,33 @@ def test_html_normalization(html_dep, tmp_path: Path) -> None:
     assert "Section" in result.normalized_body
     chunks = chunk_markdown("doc1", result.normalized_body)
     assert any("Hello" in c.text for c in chunks)
+
+
+def test_html_reads_utf16(html_dep, tmp_path: Path) -> None:
+    html_path = tmp_path / "page.html"
+    html_path.write_bytes(
+        (
+            "<html><head><title>My Page</title></head>"
+            "<body><p>Body text here.</p></body></html>"
+        ).encode("utf-16")
+    )
+
+    result = normalize_html(html_path)
+
+    assert "My Page" in result.normalized_body
+    assert "Body text here" in result.normalized_body
+    assert html_path.read_bytes().startswith(b"\xff\xfe")
+
+
+def test_html_leaves_an_undecodable_file(html_dep, tmp_path: Path) -> None:
+    html_path = tmp_path / "page.html"
+    original = b"<html><title>caf\xe9</title></html>"
+    html_path.write_bytes(original)
+
+    with pytest.raises(UnicodeError):
+        normalize_html(html_path)
+
+    assert html_path.read_bytes() == original
 
 
 def test_pptx_slide_metadata(pptx_dep, tmp_path: Path) -> None:
@@ -147,6 +188,31 @@ def test_pptx_slide_metadata(pptx_dep, tmp_path: Path) -> None:
     assert 1 in pages or 2 in pages
 
 
+def test_csv_reads_utf16(tmp_path: Path) -> None:
+    paths = RepoPaths(root=tmp_path)
+    paths.sources.mkdir(parents=True)
+    csv_path = paths.sources / "data.csv"
+    csv_path.write_bytes("name,value\nalpha,1\n".encode("utf-16"))
+
+    _, body, _ = normalize_document(paths, csv_path)
+
+    assert "alpha" in body
+    assert csv_path.read_bytes().startswith(b"\xff\xfe")
+
+
+def test_csv_leaves_an_undecodable_file(tmp_path: Path) -> None:
+    paths = RepoPaths(root=tmp_path)
+    paths.sources.mkdir(parents=True)
+    csv_path = paths.sources / "data.csv"
+    original = b"name,value\ncaf\xe9,1\n"
+    csv_path.write_bytes(original)
+
+    with pytest.raises(UnicodeError):
+        normalize_document(paths, csv_path)
+
+    assert csv_path.read_bytes() == original
+
+
 def test_csv_table_format(tmp_path: Path) -> None:
     paths = RepoPaths(root=tmp_path)
     paths.sources.mkdir(parents=True)
@@ -157,6 +223,16 @@ def test_csv_table_format(tmp_path: Path) -> None:
     doc, body, _ = normalize_document(paths, csv_path)
     assert "| name | value |" in body
     assert doc.format == "csv"
+
+
+def test_csv_keeps_a_cell_past_the_header(tmp_path: Path) -> None:
+    paths = RepoPaths(root=tmp_path)
+    paths.sources.mkdir(parents=True)
+    csv_path = paths.sources / "wide.csv"
+    csv_path.write_text("name,value\nalpha,1,extra\n", encoding="utf-8")
+    _, body, raw = normalize_document(paths, csv_path)
+    assert "| name | value | col3 |" in body
+    assert "extra" in raw
 
 
 def test_csv_escapes_pipe_in_cells(tmp_path: Path) -> None:

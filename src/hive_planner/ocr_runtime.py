@@ -6,10 +6,13 @@ import os
 import hashlib
 import shutil
 import subprocess
+import sys
 import tempfile
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from hive_planner.fs_links import is_reparse_dir as _is_reparse_dir
 
 ocr_pdf_enabled: ContextVar[bool] = ContextVar("ocr_pdf_enabled", default=True)
 
@@ -95,6 +98,7 @@ def _scan_drive_for_tesseract(drive_root: Path, *, max_depth: int = 4) -> Path |
     if not drive_root.is_dir():
         return None
     drive_root = drive_root.resolve()
+    skipped = {"windows", "$recycle.bin", "system volume information"}
     for root, dirs, files in os.walk(drive_root):
         depth = len(Path(root).relative_to(drive_root).parts)
         if depth > max_depth:
@@ -104,7 +108,11 @@ def _scan_drive_for_tesseract(drive_root: Path, *, max_depth: int = 4) -> Path |
             candidate = Path(root) / TESSERACT_EXE_NAME
             if _validate_install(candidate, "d-drive:scan") is not None:
                 return candidate
-        dirs[:] = [name for name in dirs if name.lower() not in {"windows", "$recycle.bin", "system volume information"}]
+        dirs[:] = [
+            name
+            for name in dirs
+            if name.lower() not in skipped and not _is_reparse_dir(Path(root) / name)
+        ]
     return None
 
 
@@ -198,6 +206,17 @@ def ensure_ocr_runtime(*, scan_d_drive: bool | None = None) -> OcrRuntimeStatus:
     return discover_tesseract(scan_d_drive=scan_d_drive, refresh=True)
 
 
+def _hidden_process_kwargs() -> dict:
+    """Keep the console-subsystem tesseract.exe from opening a window per page on Windows.
+
+    The Hive GUI is a windowed app, so every child console process would otherwise
+    get its own visible console. Same flag the launcher uses in service.py.
+    """
+    if sys.platform != "win32":
+        return {}
+    return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+
+
 def _run_tesseract_on_png(install: TesseractInstall, png_path: Path, *, lang: str = DEFAULT_OCR_LANG) -> str:
     env = os.environ.copy()
     env["TESSDATA_PREFIX"] = str(install.tessdata_dir.parent)
@@ -212,17 +231,24 @@ def _run_tesseract_on_png(install: TesseractInstall, png_path: Path, *, lang: st
             "3",
         ],
         capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
         env=env,
+        stdin=subprocess.DEVNULL,
         timeout=180,
         check=False,
+        **_hidden_process_kwargs(),
     )
     if completed.returncode != 0:
-        err = (completed.stderr or completed.stdout or "").strip()
-        raise RuntimeError(err or f"Tesseract exited {completed.returncode}")
-    return completed.stdout.strip()
+        err = completed.stderr or completed.stdout or b""
+        try:
+            detail = err.decode("utf-8").strip()
+        except UnicodeDecodeError:
+            detail = ""
+        raise RuntimeError(detail or f"Tesseract exited {completed.returncode}")
+    try:
+        text = completed.stdout.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise RuntimeError("Tesseract output is not UTF-8") from exc
+    return text.strip()
 
 
 def ocr_pdf_pages(

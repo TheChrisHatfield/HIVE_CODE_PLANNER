@@ -209,7 +209,7 @@ Question: <what to mine, or leave blank for the active feature's open unknowns>"
 
 Start the project's continuous bug-hunt loop now. Read @.cursor/commands/bug-hunt.md (or @scripts/bug-hunt.md if the command is missing) and do the first iteration in this turn, then end the turn.
 
-One iteration is one inference pass. After the outcome row, write the continue file named in the script and end the turn. The stop hook waits the script's pause: a positive number of seconds is not skippable, and 0 means it does not wait. Then the hook starts the next inference pass. Do not ask whether to continue. Enable, the fix ceiling, and Pause seconds live on a Controls block (Home → Loop controls, Bug hunt). Leave Pause seconds blank for 10. Enter 0 to skip the wait. The fix ceiling field defaults to 50. Do not explain how to invoke the command.""",
+One iteration is one inference pass. Write the continue file named in the script (`file`, `scenario`, `outcome`) and end the turn. The stop hook appends the rank row from that continue file. The stop hook waits the script's pause: a positive number of seconds is not skippable, and 0 means it does not wait. Then the hook starts the next inference pass. Do not ask whether to continue. Enable, the fix ceiling, and Pause seconds live on a Controls block (Home → Loop controls, Bug hunt). The Pause seconds box starts at 10. Clearing it still means 10. Enter 0 to skip the wait. The fix ceiling field defaults to 50. Do not explain how to invoke the command.""",
         ),
         AgentPromptTemplate(
             id="change.implementation_loop",
@@ -219,7 +219,7 @@ One iteration is one inference pass. After the outcome row, write the continue f
 
 Start this project's implementation loop now. Read @.cursor/commands/implementation-loop.md (or @scripts/implementation-loop.md if the command is missing) and execute it in this turn.
 
-Hive Planner calls this loop CodeSpec on the Controls tab. Home has a CodeSpec button and Loop controls. Each block has its own Run, including Enable and Check pack, then Status, Start, Handoff, Check, Accept, and Commit. Saying code spec in chat is the same start. Controls Install CodeSpec installs on the Cursor window in front. Chat and Controls are both valid. Do not explain how to invoke the command.""",
+Hive Planner calls this loop CodeSpec on the Controls tab. Home has a CodeSpec button and Loop controls. Each block has its own Run, including Enable and Check pack, then Status, Start, Handoff, Check, Accept, and Commit. Saying code spec in chat is the same start. Controls Install CodeSpec installs on the IDE window in front. Chat and Controls are both valid. Do not explain how to invoke the command.""",
         ),
         AgentPromptTemplate(
             id="change.agnostic_loop",
@@ -234,7 +234,7 @@ This is not CodeSpec and not a bug hunt. Enable is Run on an Agnostic loop block
         AgentPromptTemplate(
             id="planning.external_rosetta",
             title="External planning — Rosetta session (Gemini / Perplexity)",
-            description="Paste after uploading the ejected Rosetta contract in a non-Cursor planning AI.",
+            description="Paste after uploading the ejected Rosetta contract in another planning AI.",
             prompt=external_rosetta_session_prompt(),
         ),
         AgentPromptTemplate(
@@ -286,7 +286,7 @@ def format_agent_prompt_templates_markdown() -> str:
     lines = [
         "# Agent prompt templates",
         "",
-        "Copy-paste these into Cursor (or your agent) to use Hive planning, sources, and cartridges effectively.",
+        "Copy-paste these into your IDE (or your agent) to use Hive planning, sources, and cartridges effectively.",
         "Load files via `@` references — do not paste large repo files inline.",
         "",
     ]

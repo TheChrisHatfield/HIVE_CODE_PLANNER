@@ -15,9 +15,12 @@ from hive_planner.format_deps import (
     pdf_support_message,
 )
 from hive_planner.emitter import emit_source_context
+from hive_planner.fs_links import is_reparse_dir as _is_reparse_dir
+from hive_planner.fs_links import walk_files
 from hive_planner.indexer import load_document_index
 from hive_planner.ocr_runtime import ocr_pdf_enabled
 from hive_planner.pipeline import ingest
+from hive_planner.text_files import read_text as _read_json_text
 
 SOURCE4S_DIR_NAME = "source4s"
 SOURCE4S_EXTENSIONS = {".txt", ".pdf"}
@@ -44,6 +47,7 @@ SOURCE4S_DISCOVER_SKIP_DIR_NAMES = {
     "tests",
     "vendor",
 }
+_SOURCE4S_DISCOVER_SKIP_DIR_KEYS = {name.casefold() for name in SOURCE4S_DISCOVER_SKIP_DIR_NAMES}
 
 
 def discover_source4s_files_in_folder(folder: Path, *, recursive: bool = True) -> list[Path]:
@@ -52,9 +56,17 @@ def discover_source4s_files_in_folder(folder: Path, *, recursive: bool = True) -
     if not root.is_dir():
         return []
     found: list[Path] = []
+    seen: set[Path] = set()
 
     def scan_dir(current: Path) -> None:
-        if current != root and current.name in SOURCE4S_DISCOVER_SKIP_DIR_NAMES:
+        try:
+            key = current.resolve()
+        except OSError:
+            return
+        if key in seen:
+            return
+        seen.add(key)
+        if current != root and current.name.casefold() in _SOURCE4S_DISCOVER_SKIP_DIR_KEYS:
             return
         try:
             entries = sorted(current.iterdir())
@@ -62,7 +74,7 @@ def discover_source4s_files_in_folder(folder: Path, *, recursive: bool = True) -
             return
         for path in entries:
             if path.is_dir():
-                if recursive:
+                if recursive and not _is_reparse_dir(path):
                     scan_dir(path)
                 continue
             if path.suffix.lower() not in SOURCE4S_EXTENSIONS:
@@ -74,28 +86,29 @@ def discover_source4s_files_in_folder(folder: Path, *, recursive: bool = True) -
 
 
 def merge_source4s_selection(existing: list[Path], added: list[Path]) -> list[Path]:
-    """Append source paths while deduplicating by resolved path."""
+    """Append source paths while deduplicating by resolved path.
+
+    A file already selected under a newly added folder is dropped only when
+    that folder's scan would find it again. Scanned trees skip directories
+    such as tests, so an explicit file there must stay in the selection.
+    """
     merged = _unique_source_files([*existing, *added])
-    added_dirs = [path.resolve() for path in added if path.is_dir()]
+    added_dirs = [path for path in added if path.is_dir()]
     if not added_dirs:
         return merged
+    covered: set[Path] = set()
+    for root in added_dirs:
+        for found in discover_source4s_files_in_folder(root):
+            covered.add(found.resolve())
     trimmed: list[Path] = []
     for path in merged:
         if path.is_dir():
             trimmed.append(path)
             continue
-        resolved = path.resolve()
-        if any(_path_is_under(resolved, root) for root in added_dirs):
+        if path.resolve() in covered:
             continue
         trimmed.append(path)
     return _unique_source_files(trimmed)
-
-
-def _path_is_under(path: Path, root: Path) -> bool:
-    try:
-        return path.is_relative_to(root)
-    except ValueError:
-        return False
 
 
 def expand_source4s_inputs(source_files: list[Path]) -> list[Path]:
@@ -165,6 +178,17 @@ def pdf_ocr_quality_warnings(warnings: list[str]) -> list[str]:
         for w in warnings
         if w.startswith("PDF ") and ("OCR" in w or "Tesseract" in w)
     ]
+
+
+def _staged_rel(paths: RepoPaths, path: Path) -> str:
+    """Return the on-disk path relative to the repo.
+
+    Windows keeps the first filename's casing, so a later upload of ``notes.txt``
+    onto ``Notes.TXT`` still lives at ``Notes.TXT``. Reporting the upload's
+    casing makes ingest look indexed under a path that is not in the library.
+    """
+    actual = path.resolve()
+    return actual.relative_to(paths.root.resolve()).as_posix()
 
 
 def _unique_source_files(source_files: list[Path]) -> list[Path]:
@@ -254,15 +278,21 @@ def source4s_dir(paths: RepoPaths) -> Path:
     return paths.sources / SOURCE4S_DIR_NAME
 
 
+def _walk_files(root: Path) -> list[Path]:
+    """Files under root. A link, a junction, or a cloud placeholder folder is not entered."""
+    return walk_files(root, _is_reparse_dir)
+
+
 def list_source4s_files(paths: RepoPaths) -> list[str]:
     root = source4s_dir(paths)
     if not root.is_dir():
         return []
-    found: list[str] = []
-    for path in sorted(root.rglob("*")):
-        if path.is_file() and path.suffix.lower() in SOURCE4S_EXTENSIONS:
-            found.append(path.relative_to(paths.root).as_posix())
-    return found
+    found = [
+        path.relative_to(paths.root).as_posix()
+        for path in _walk_files(root)
+        if path.suffix.lower() in SOURCE4S_EXTENSIONS
+    ]
+    return sorted(found)
 
 
 def source4s_needs_pdf_support(paths: RepoPaths, source_files: list[Path]) -> bool:
@@ -274,14 +304,12 @@ def source4s_needs_pdf_support(paths: RepoPaths, source_files: list[Path]) -> bo
                 for item in discover_source4s_files_in_folder(path)
             ):
                 return True
-        elif path.suffix.lower() == ".pdf":
+        elif path.is_file() and path.suffix.lower() == ".pdf":
             return True
     sources_root = paths.sources
     if not sources_root.is_dir():
         return False
-    return any(
-        path.suffix.lower() == ".pdf" for path in sources_root.rglob("*") if path.is_file()
-    )
+    return any(path.suffix.lower() == ".pdf" for path in _walk_files(sources_root))
 
 
 def stage_source4s_files(paths: RepoPaths, source_files: list[Path]) -> tuple[list[str], list[str]]:
@@ -310,19 +338,27 @@ def stage_source4s_files(paths: RepoPaths, source_files: list[Path]) -> tuple[li
         except ValueError:
             rel_under_dest = None
         if rel_under_dest is not None:
-            rel = (dest_dir / rel_under_dest).relative_to(paths.root).as_posix()
+            rel = _staged_rel(paths, src)
+            prev = staged_from.get(rel)
+            if prev is not None and prev != src:
+                warnings.append(
+                    f"Replaced staged {Path(rel).name} — kept upload from {src} "
+                    f"(skipped duplicate basename from {prev})"
+                )
+            else:
+                staged_from[rel] = src
             if rel not in copied:
                 copied.append(rel)
             continue
         dest = dest_dir / src.name
-        rel = dest.relative_to(paths.root).as_posix()
+        shutil.copy2(src, dest)
+        rel = _staged_rel(paths, dest)
         prev = staged_from.get(rel)
         if prev is not None and prev != src:
             warnings.append(
-                f"Replaced staged {dest.name} — kept upload from {src} "
+                f"Replaced staged {Path(rel).name} — kept upload from {src} "
                 f"(skipped duplicate basename from {prev})"
             )
-        shutil.copy2(src, dest)
         staged_from[rel] = src
         if rel not in copied:
             copied.append(rel)
@@ -345,8 +381,8 @@ def staged_pdf_ocr_warnings(paths: RepoPaths, copied: list[str]) -> list[str]:
         if not meta_path.is_file():
             continue
         try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            meta = json.loads(_read_json_text(meta_path))
+        except (OSError, UnicodeError, json.JSONDecodeError):
             continue
         meta_hash = meta.get("content_hash")
         if not meta_hash or meta_hash != doc.content_hash:

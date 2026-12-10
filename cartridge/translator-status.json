@@ -1,23 +1,25 @@
 {
   "status": "ok",
-  "cartridge_id": "ctx-2026-07-14-hive-dev-1-shared-memory",
+  "cartridge_id": "ctx-2026-11-09-Voice_Bot",
   "files_written": [
     "holistic.md",
     "macro.md",
-    "micro/hive-dev-1-shared-memory.md",
-    "memory.md"
+    "micro/Voice_Bot.md",
+    "memory.md",
+    "specs/Voice_Bot.specseed.md"
   ],
+  "files_skipped": [],
   "promotions": {
-    "agents_md_candidates": 22,
+    "agents_md_candidates": 15,
     "cursor_rule_candidates": 0,
-    "spec_seed_created": false
+    "spec_seed_created": true
   },
-  "rejections": 121,
+  "rejections": 567,
   "classification_counts": {
-    "holistic": 5,
-    "macro": 3,
-    "micro": 0,
-    "memory": 22,
-    "reject": 121
+    "holistic": 29,
+    "macro": 72,
+    "micro": 16,
+    "memory": 15,
+    "reject": 567
   }
 }

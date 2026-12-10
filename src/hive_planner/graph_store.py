@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
 from hive_planner.config import RepoPaths
+from hive_planner.text_files import decode_text_flagged as _decode_store_bytes
 
 SCHEMA_VERSION = "shared-graph.v1"
 
@@ -127,6 +129,10 @@ def validate_edge(obj: dict[str, Any], *, default_status: str = "staging") -> di
     if not isinstance(confidence, (int, float)) or isinstance(confidence, bool):
         raise GraphStoreError(f"Edge {edge_id} confidence must be a number")
     confidence_f = float(confidence)
+    # float("nan") is not < 0 and not > 1, but json.dumps writes NaN, which the
+    # next status read skips. The edge would be reported written and then vanish.
+    if not math.isfinite(confidence_f):
+        raise GraphStoreError(f"Edge {edge_id} confidence must be a number")
     if confidence_f < 0.0 or confidence_f > 1.0:
         raise GraphStoreError(f"Edge {edge_id} confidence must be between 0 and 1")
     status = obj.get("status", default_status)
@@ -148,6 +154,16 @@ def _jsonl_path(paths: RepoPaths, tier: Tier, kind: Literal["nodes", "edges"]) -
     return base / f"{kind}.jsonl"
 
 
+def _read_json_text(path: Path) -> str:
+    """Read JSON/JSONL saved as UTF-8 (with or without BOM) or UTF-16.
+
+    UTF-16 includes a file with a byte-order mark and UTF-16 LE without one.
+    Any other undecodable file raises so a later append cannot hide new rows
+    inside it.
+    """
+    return _decode_store_bytes(path.read_bytes())[0]
+
+
 def _read_jsonl(
     path: Path,
     *,
@@ -157,7 +173,14 @@ def _read_jsonl(
         return [], []
     rows: list[dict[str, Any]] = []
     warnings: list[str] = []
-    text = path.read_text(encoding="utf-8")
+    try:
+        text = _read_json_text(path)
+    except UnicodeError as exc:
+        msg = f"Unreadable JSONL in {path.name}: {exc}"
+        if on_error == "skip":
+            warnings.append(msg)
+            return rows, warnings
+        raise GraphStoreError(msg) from exc
     for line_no, line in enumerate(text.splitlines(), start=1):
         stripped = line.strip()
         if not stripped:
@@ -182,6 +205,21 @@ def _read_jsonl(
 
 def _append_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    # A UTF-16 store is readable, but appending UTF-8 bytes onto it makes the
+    # next read drop or corrupt the rows already there. Rewrite it first.
+    if path.is_file():
+        raw = path.read_bytes()
+        try:
+            text, rewrite = _decode_store_bytes(raw)
+        except UnicodeDecodeError as exc:
+            raise GraphStoreError(
+                f"Cannot append to {path.name}: file is not UTF-8 or UTF-16"
+            ) from exc
+        if rewrite:
+            text = text.replace("\r\n", "\n").replace("\r", "\n")
+            if text and not text.endswith("\n"):
+                text += "\n"
+            path.write_bytes(text.encode("utf-8"))
     with path.open("a", encoding="utf-8") as handle:
         for row in rows:
             handle.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
@@ -198,20 +236,24 @@ def load_tier(
     return nodes, edges, node_warnings + edge_warnings
 
 
+def _empty_manifest() -> dict[str, Any]:
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "staging_nodes": 0,
+        "staging_edges": 0,
+        "permanent_nodes": 0,
+        "permanent_edges": 0,
+        "last_promote": None,
+    }
+
+
 def load_manifest(paths: RepoPaths) -> dict[str, Any]:
     path = paths.shared_memory_manifest
     if not path.is_file():
-        return {
-            "schema_version": SCHEMA_VERSION,
-            "staging_nodes": 0,
-            "staging_edges": 0,
-            "permanent_nodes": 0,
-            "permanent_edges": 0,
-            "last_promote": None,
-        }
+        return _empty_manifest()
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
+        data = json.loads(_read_json_text(path))
+    except (UnicodeError, json.JSONDecodeError) as exc:
         raise GraphStoreError(f"Invalid manifest JSON: {exc}") from exc
     if not isinstance(data, dict):
         raise GraphStoreError("Manifest must be a JSON object")
@@ -230,7 +272,11 @@ def refresh_manifest_counts(paths: RepoPaths, *, last_promote: str | None = None
     # Count valid rows only — corrupt JSONL must not block status/offload refresh.
     staging_nodes, staging_edges, _ = load_tier(paths, "staging", on_error="skip")
     permanent_nodes, permanent_edges, _ = load_tier(paths, "permanent", on_error="skip")
-    manifest = load_manifest(paths)
+    try:
+        manifest = load_manifest(paths)
+    except GraphStoreError:
+        # A truncated manifest must not block status or the next offload.
+        manifest = _empty_manifest()
     manifest["schema_version"] = SCHEMA_VERSION
     manifest["staging_nodes"] = len(staging_nodes)
     manifest["staging_edges"] = len(staging_edges)
@@ -245,7 +291,10 @@ def refresh_manifest_counts(paths: RepoPaths, *, last_promote: str | None = None
 def parse_offload_input(path: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     if not path.is_file():
         raise GraphStoreError(f"Input file not found: {path}")
-    text = path.read_text(encoding="utf-8").strip()
+    try:
+        text = _read_json_text(path).strip()
+    except UnicodeError as exc:
+        raise GraphStoreError(f"Input file is not valid text: {path}: {exc}") from exc
     if not text:
         return [], []
 
@@ -259,15 +308,30 @@ def parse_offload_input(path: Path) -> tuple[list[dict[str, Any]], list[dict[str
     edges: list[dict[str, Any]] = []
 
     if isinstance(data, dict) and ("nodes" in data or "edges" in data):
-        raw_nodes = data.get("nodes") or []
-        raw_edges = data.get("edges") or []
-        if not isinstance(raw_nodes, list) or not isinstance(raw_edges, list):
-            raise GraphStoreError("Bundle nodes/edges must be arrays")
-        for item in raw_nodes:
-            nodes.append(validate_node(item, default_status="staging"))
-        for item in raw_edges:
-            edges.append(validate_edge(item, default_status="staging"))
-        return nodes, edges
+        looks_like_node = (
+            "id" in data
+            and "from" not in data
+            and "to" not in data
+            and "rel" not in data
+        )
+        looks_like_edge = "from" in data and "to" in data and "rel" in data
+        kind = data.get("kind")
+        # A single node/edge may carry leftover "nodes"/"edges" keys. Those are
+        # not a {nodes,edges} bundle — treating them as one wrote zero rows.
+        if kind not in {"node", "edge"} and not looks_like_node and not looks_like_edge:
+            raw_nodes = data.get("nodes")
+            raw_edges = data.get("edges")
+            if raw_nodes is None:
+                raw_nodes = []
+            if raw_edges is None:
+                raw_edges = []
+            if not isinstance(raw_nodes, list) or not isinstance(raw_edges, list):
+                raise GraphStoreError("Bundle nodes/edges must be arrays")
+            for item in raw_nodes:
+                nodes.append(validate_node(item, default_status="staging"))
+            for item in raw_edges:
+                edges.append(validate_edge(item, default_status="staging"))
+            return nodes, edges
 
     # Pretty-printed or compact single record (not a bundle, not JSONL).
     if isinstance(data, dict):

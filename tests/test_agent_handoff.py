@@ -34,6 +34,15 @@ def _hive_source(tmp_path: Path) -> RepoPaths:
     return RepoPaths(root=root)
 
 
+def test_json_false_handoff_mode_stays_off() -> None:
+    from hive_planner.agent_handoff import normalize_agent_handoff_mode
+
+    assert normalize_agent_handoff_mode(False) == AGENT_HANDOFF_OFF
+    assert normalize_agent_handoff_mode(True) == AGENT_HANDOFF_UNIFIED
+    assert normalize_agent_handoff_mode("false") == AGENT_HANDOFF_OFF
+    assert normalize_agent_handoff_mode("", default=AGENT_HANDOFF_UNIFIED) == AGENT_HANDOFF_UNIFIED
+
+
 def test_integrations_from_mode_unified_pairs_both() -> None:
     spec, cl = integrations_from_mode(AGENT_HANDOFF_UNIFIED)
     assert spec is True
@@ -214,6 +223,34 @@ def test_scan_legacy_deployment_detects_starter_kit_without_pins(tmp_path: Path)
     assert "starter_kit_only_layout" in codes
 
 
+def test_scan_legacy_deployment_reads_utf16_learned_facts(tmp_path: Path) -> None:
+    project = tmp_path / "legacy"
+    project.mkdir()
+    (project / "AGENTS.md").write_text(
+        "# AGENTS\n\n## Learned Workspace Facts\n\n- Old fact.\n",
+        encoding="utf-16",
+    )
+
+    report = scan_legacy_deployment(project)
+
+    assert any(item.code == "learned_workspace_facts" for item in report.findings)
+
+
+def test_scan_legacy_deployment_leaves_an_undecodable_agents_file(tmp_path: Path) -> None:
+    project = tmp_path / "legacy"
+    project.mkdir()
+    agents = project / "AGENTS.md"
+    raw = bytearray(b"# AGENTS\n\n## Learned Workspace Facts\n")
+    raw[2] = 0xE9
+    agents.write_bytes(bytes(raw))
+    before = agents.read_bytes()
+
+    report = scan_legacy_deployment(project)
+
+    assert agents.read_bytes() == before
+    assert not any(item.code == "learned_workspace_facts" for item in report.findings)
+
+
 def test_scan_legacy_deployment_skips_hive_planner_source_repo(tmp_path: Path) -> None:
     repo = tmp_path / "hive-planner"
     repo.mkdir()
@@ -227,6 +264,37 @@ def test_scan_legacy_deployment_skips_hive_planner_source_repo(tmp_path: Path) -
 
     assert report.ok is True
     assert report.findings == []
+
+
+def test_scan_legacy_deployment_skips_a_utf16_hive_source_repo(tmp_path: Path) -> None:
+    repo = tmp_path / "hive-planner"
+    repo.mkdir()
+    pyproject = repo / "pyproject.toml"
+    pyproject.write_bytes('[project]\nname = "hive-planner"\n'.encode("utf-16"))
+    plugin = repo / MARKETPLACE_CL_REL / ".cursor-plugin"
+    plugin.mkdir(parents=True)
+    (plugin / "plugin.json").write_text('{"name":"continual-learning"}\n', encoding="utf-8")
+
+    report = scan_legacy_deployment(repo)
+
+    assert report.findings == []
+    assert pyproject.read_bytes().startswith(b"\xff\xfe")
+
+
+def test_scan_legacy_deployment_still_scans_an_undecodable_pyproject(tmp_path: Path) -> None:
+    project = tmp_path / "legacy-cl"
+    project.mkdir()
+    pyproject = project / "pyproject.toml"
+    original = b'name = "caf\xe9"\n'
+    pyproject.write_bytes(original)
+    plugin = project / MARKETPLACE_CL_REL / ".cursor-plugin"
+    plugin.mkdir(parents=True)
+    (plugin / "plugin.json").write_text('{"name":"continual-learning"}\n', encoding="utf-8")
+
+    report = scan_legacy_deployment(project)
+
+    assert "marketplace_cl_only" in {item.code for item in report.findings}
+    assert pyproject.read_bytes() == original
 
 
 def test_scan_legacy_deployment_clean_unified_project(tmp_path: Path) -> None:

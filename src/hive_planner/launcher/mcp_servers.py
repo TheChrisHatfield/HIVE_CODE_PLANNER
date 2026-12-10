@@ -48,15 +48,76 @@ def parse_mcp_args(raw: str) -> list[str]:
         raise McpConfigError(str(exc) or "Could not parse args.") from exc
 
 
+def _quote_cmd_part(part: str) -> str:
+    """Quote one cmd token. A trailing backslash must not escape the closing quote."""
+    slashes = 0
+    while part.endswith("\\"):
+        slashes += 1
+        part = part[:-1]
+    quoted = '"' + part.replace('"', '\\"') + '"'
+    if slashes:
+        quoted += "\\" * slashes
+    return quoted
+
+
+def format_mcp_token(text: str) -> str:
+    """Quote a token that the shell would split or treat as an operator.
+
+    cmd.exe expands ``%VAR%`` even inside double quotes, so each percent sign
+    is caret-escaped outside the quotes.
+    """
+    text = str(text or "")
+    needs_wrap = (
+        not text
+        or any(ch.isspace() for ch in text)
+        or any(ch in text for ch in "\"'&|<>^;()")
+    )
+    if "%" not in text:
+        if needs_wrap:
+            return _quote_cmd_part(text)
+        return text
+    if not needs_wrap:
+        return text.replace("%", "^%")
+    parts = text.split("%")
+    chunks: list[str] = []
+    for index, part in enumerate(parts):
+        if part:
+            chunks.append(_quote_cmd_part(part))
+        if index != len(parts) - 1:
+            chunks.append("^%")
+    return "".join(chunks)
+
+
 def format_mcp_args(args: list[str]) -> str:
+    return " ".join(format_mcp_token(str(item)) for item in args)
+
+
+def format_mcp_invocation(command: str, args: list[str] | None = None) -> str:
+    """One shell line. A path with spaces stays a single token."""
     parts: list[str] = []
-    for item in args:
-        text = str(item)
-        if not text or any(ch.isspace() for ch in text) or any(ch in text for ch in '"\''):
-            parts.append('"' + text.replace('"', '\\"') + '"')
-        else:
-            parts.append(text)
+    command = str(command or "").strip()
+    if command:
+        parts.append(format_mcp_token(command))
+    if args:
+        formatted = format_mcp_args([str(item) for item in args])
+        if formatted:
+            parts.append(formatted)
     return " ".join(parts)
+
+
+def _is_utf16_le_json(raw: bytes) -> bool:
+    """True when the file is UTF-16 LE JSON with no byte-order mark.
+
+    Those bytes are valid UTF-8 because the extra bytes are NULs, so the
+    JSON parse used to report the file as invalid JSON.
+    """
+    if b"\x00" not in raw:
+        return False
+    try:
+        json.loads(raw.decode("utf-16-le"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    return True
 
 
 def load_mcp_document(root: Path) -> dict[str, Any]:
@@ -64,13 +125,19 @@ def load_mcp_document(root: Path) -> dict[str, Any]:
     if not path.is_file():
         return {"mcpServers": {}}
     try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise McpConfigError(str(exc)) from exc
+    bom = raw.startswith(b"\xef\xbb\xbf")
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")) or _is_utf16_le_json(raw):
+        raise McpConfigError(".cursor/mcp.json is not UTF-8 (save it without UTF-16 encoding)")
+    try:
+        text = raw.decode("utf-8-sig")
+        data = json.loads(text)
     except json.JSONDecodeError as exc:
         raise McpConfigError(".cursor/mcp.json is not valid JSON") from exc
     except UnicodeDecodeError as exc:
         raise McpConfigError(".cursor/mcp.json is not UTF-8 (save it without UTF-16 encoding)") from exc
-    except OSError as exc:
-        raise McpConfigError(str(exc)) from exc
     if not isinstance(data, dict):
         raise McpConfigError(".cursor/mcp.json must be a JSON object")
     servers = data.get("mcpServers")
@@ -78,6 +145,15 @@ def load_mcp_document(root: Path) -> dict[str, Any]:
         data["mcpServers"] = {}
     elif not isinstance(servers, dict):
         raise McpConfigError("mcpServers must be an object")
+    if bom:
+        tmp = path.with_name(path.name + ".tmp")
+        try:
+            tmp.write_text(text, encoding="utf-8", newline="\n")
+            tmp.replace(path)
+        except OSError as exc:
+            raise McpConfigError(
+                f"Could not remove the UTF-8 BOM from .cursor/mcp.json: {exc}"
+            ) from exc
     return data
 
 
@@ -115,6 +191,18 @@ def list_mcp_servers(doc: dict[str, Any]) -> list[dict[str, Any]]:
         )
     rows.sort(key=lambda row: row["name"].lower())
     return rows
+
+
+def format_mcp_server_summary(rows: list[dict[str, Any]]) -> str:
+    """One status line: name, on/off, command or URL. Env values are never included."""
+    if not rows:
+        return "Servers: none"
+    parts: list[str] = []
+    for row in rows:
+        state = "on" if row.get("enabled") else "off"
+        target = str(row.get("url") or row.get("command") or "").strip() or "(no command)"
+        parts.append(f"{row.get('name')} ({state}) {target}")
+    return "Servers: " + "; ".join(parts)
 
 
 def upsert_mcp_server(
@@ -188,6 +276,20 @@ def set_hive_planner_mcp(
     command: str,
     args: list[str] | None = None,
 ) -> dict[str, Any]:
+    if not enabled:
+        servers = doc.setdefault("mcpServers", {})
+        if not isinstance(servers, dict):
+            servers = {}
+            doc["mcpServers"] = servers
+        existing = servers.get(HIVE_PLANNER_MCP_NAME)
+        if isinstance(existing, dict) and (
+            str(existing.get("command") or "").strip() or str(existing.get("url") or "").strip()
+        ):
+            existing["disabled"] = True
+            existing["enabled"] = False
+            return doc
+        # Nothing to turn off: do not invent a new hive-planner entry.
+        return doc
     return upsert_mcp_server(
         doc,
         HIVE_PLANNER_MCP_NAME,

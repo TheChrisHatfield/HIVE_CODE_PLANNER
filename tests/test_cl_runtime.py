@@ -10,26 +10,34 @@ from hive_planner.cl_migration import ci_cl_install_step
 from hive_planner.cl_runtime import (
     CL_RUNTIME_EXTERNAL,
     CL_RUNTIME_HEADLESS,
+    CL_RUNTIME_IDE,
     HEADLESS_CL_WORKFLOW_REL,
     cl_runtime_launcher_choice,
     deploy_headless_cl_artifacts,
     normalize_cl_runtime,
-    requires_cursor_plugin,
+    requires_ide_plugin,
     resolve_cl_runtime,
     set_project_cl_runtime,
+    write_cl_runtime_manifest,
 )
 from hive_planner.project_profile import read_project_profile, write_project_profile
 
 
 def test_normalize_cl_runtime_aliases() -> None:
     assert normalize_cl_runtime("cli") == CL_RUNTIME_HEADLESS
-    assert normalize_cl_runtime("cursor") == "cursor"
+    assert normalize_cl_runtime("cursor") == "ide"  # the old name still reads
+
+
+def test_ide_is_the_runtime_name_and_cursor_reads_as_ide() -> None:
+    assert CL_RUNTIME_IDE == "ide"
+    assert normalize_cl_runtime("ide") == CL_RUNTIME_IDE
+    assert normalize_cl_runtime("cursor") == CL_RUNTIME_IDE
 
 
 def test_cl_runtime_launcher_choice_maps_external_to_headless() -> None:
     assert cl_runtime_launcher_choice(CL_RUNTIME_EXTERNAL) == CL_RUNTIME_HEADLESS
     assert cl_runtime_launcher_choice(CL_RUNTIME_HEADLESS) == CL_RUNTIME_HEADLESS
-    assert cl_runtime_launcher_choice("cursor") == "cursor"
+    assert cl_runtime_launcher_choice("cursor") == "ide"
 
 
 def test_set_and_resolve_cl_runtime(tmp_path: Path) -> None:
@@ -45,6 +53,43 @@ def test_set_and_resolve_cl_runtime(tmp_path: Path) -> None:
     assert resolve_cl_runtime(project) == CL_RUNTIME_HEADLESS
 
 
+def test_utf16_manifest_still_resolves(tmp_path: Path) -> None:
+    project = tmp_path / "app"
+    project.mkdir()
+    path = project / ".hive" / "cl-runtime.json"
+    path.parent.mkdir()
+    path.write_bytes(json.dumps({"runtime": "headless"}).encode("utf-16"))
+
+    assert resolve_cl_runtime(project) == CL_RUNTIME_HEADLESS
+    assert path.read_bytes().startswith(b"\xff\xfe")
+
+
+def test_utf16_le_manifest_without_bom_still_resolves(tmp_path: Path) -> None:
+    project = tmp_path / "app"
+    project.mkdir()
+    path = project / ".hive" / "cl-runtime.json"
+    path.parent.mkdir()
+    path.write_bytes(json.dumps({"runtime": "headless"}).encode("utf-16-le"))
+    before = path.read_bytes()
+
+    assert resolve_cl_runtime(project) == CL_RUNTIME_HEADLESS
+    write_cl_runtime_manifest(project, CL_RUNTIME_HEADLESS)
+
+    assert path.read_bytes() == before
+
+
+def test_unreadable_manifest_uses_the_default_runtime(tmp_path: Path) -> None:
+    project = tmp_path / "app"
+    project.mkdir()
+    path = project / ".hive" / "cl-runtime.json"
+    path.parent.mkdir()
+    original = b'{"runtime": "h\xe9adless"}'
+    path.write_bytes(original)
+
+    assert resolve_cl_runtime(project) == "ide"
+    assert path.read_bytes() == original
+
+
 def test_headless_deploy_writes_workflow_and_manifest(tmp_path: Path) -> None:
     project = tmp_path / "headless"
     project.mkdir()
@@ -53,6 +98,28 @@ def test_headless_deploy_writes_workflow_and_manifest(tmp_path: Path) -> None:
 
     assert (project / HEADLESS_CL_WORKFLOW_REL).is_file()
     assert (project / ".hive" / "cl-runtime.json").is_file()
+    assert HEADLESS_CL_WORKFLOW_REL in written
+
+
+def test_headless_deploy_refresh_recopies_a_differing_workflow(tmp_path: Path) -> None:
+    project = tmp_path / "headless-refresh"
+    project.mkdir()
+    deploy_headless_cl_artifacts(project, CL_RUNTIME_HEADLESS, force=True)
+    workflow = project / HEADLESS_CL_WORKFLOW_REL
+    original = workflow.read_text(encoding="utf-8")
+    workflow.write_text("# stale workflow\n", encoding="utf-8")
+
+    written: list[str] = []
+    stats: dict = {"unchanged": 0}
+    deploy_headless_cl_artifacts(
+        project,
+        CL_RUNTIME_HEADLESS,
+        refresh_changed=True,
+        written=written,
+        refresh_stats=stats,
+    )
+
+    assert workflow.read_text(encoding="utf-8") == original
     assert HEADLESS_CL_WORKFLOW_REL in written
 
 
@@ -71,7 +138,24 @@ def test_unified_handoff_artifacts_runtime_aware(tmp_path: Path) -> None:
     artifacts = unified_handoff_artifacts(project)
     assert HEADLESS_CL_WORKFLOW_REL in artifacts
     assert ".cursor/plugins/hive-continual-learning/WORKFLOW.md" not in artifacts
-    assert requires_cursor_plugin(resolve_cl_runtime(project)) is False
+    assert requires_ide_plugin(resolve_cl_runtime(project)) is False
+
+
+def test_unified_handoff_artifacts_follow_active_feature(tmp_path: Path) -> None:
+    project = tmp_path / "renamed"
+    project.mkdir()
+    (project / "START_HERE.md").write_text("# start\n", encoding="utf-8")
+    (project / "AGENTS.md").write_text(
+        "# AGENTS\n\n## Active feature\n\n**my-feature**\n",
+        encoding="utf-8",
+    )
+    write_project_profile(project, profile="minimal", project_name="renamed", agent_handoff_mode=AGENT_HANDOFF_UNIFIED)
+    artifacts = unified_handoff_artifacts(project)
+    assert "docs/specs/my-feature/spec.md" in artifacts
+    assert "docs/specs/example-feature/spec.md" not in artifacts
+    status = validate_unified_handoff(project)
+    assert "docs/specs/example-feature/spec.md" not in status.missing
+    assert "docs/specs/my-feature/spec.md" in status.missing
 
 
 def test_overlay_issues_as_missing_skips_cursor_cl_for_headless(tmp_path: Path) -> None:
@@ -163,7 +247,7 @@ def test_headless_deploy_warns_when_cursor_plugins_remain(tmp_path: Path) -> Non
         cl_runtime=CL_RUNTIME_HEADLESS,
     )
 
-    assert any("Cursor CL plugin tree still present" in item for item in warnings)
+    assert any("IDE CL plugin tree still present" in item for item in warnings)
     assert any("hive-continual-learning overlay still present" in item for item in warnings)
 
 

@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from hive_planner.config import RepoPaths
+from hive_planner.text_files import read_text_lf as _read_text
 
 AGENT_HANDOFF_OFF = "off"
 AGENT_HANDOFF_UNIFIED = "unified"
@@ -22,6 +23,10 @@ class AgentHandoffStatus:
 
 
 def normalize_agent_handoff_mode(value: str | None, *, default: str = AGENT_HANDOFF_UNIFIED) -> str:
+    # JSON false is a boolean. `value or default` would treat it as missing and
+    # turn a saved Off into unified.
+    if isinstance(value, bool):
+        value = "true" if value else "false"
     mode = str(value or default).strip().lower()
     if mode in AGENT_HANDOFF_MODES:
         return mode
@@ -60,9 +65,11 @@ def resolve_agent_handoff_mode(project_root: Path) -> str:
 
 def unified_handoff_artifacts(project_root: Path) -> list[str]:
     from hive_planner.cl_runtime import continual_learning_artifact_paths, resolve_cl_runtime
+    from hive_planner.config import RepoPaths
+    from hive_planner.spec_drift import BOOTSTRAP_DEFAULT_FEATURE, parse_active_feature
 
     runtime = resolve_cl_runtime(project_root)
-    feature = "example-feature"
+    feature = parse_active_feature(RepoPaths(root=project_root.resolve())) or BOOTSTRAP_DEFAULT_FEATURE
     base = [
         f"docs/specs/{feature}/spec.md",
         f"docs/specs/{feature}/plan.md",
@@ -178,8 +185,8 @@ def _is_hive_planner_source(root: Path) -> bool:
     if not pyproject.is_file():
         return False
     try:
-        text = pyproject.read_text(encoding="utf-8")
-    except OSError:
+        text = _read_text(pyproject)
+    except (OSError, UnicodeError):
         return False
     return 'name = "hive-planner"' in text
 
@@ -195,10 +202,10 @@ def scan_legacy_deployment(project_root: Path) -> LegacyDeploymentReport:
 
     findings: list[LegacyDeploymentFinding] = []
 
-    from hive_planner.cl_runtime import requires_cursor_plugin, resolve_cl_runtime
+    from hive_planner.cl_runtime import requires_ide_plugin, resolve_cl_runtime
 
     runtime = resolve_cl_runtime(root)
-    cursor_runtime = requires_cursor_plugin(runtime)
+    cursor_runtime = requires_ide_plugin(runtime)
 
     marketplace_cl = root / MARKETPLACE_CL_REL
     hive_cl = root / CL_OVERLAY_REL
@@ -230,10 +237,10 @@ def scan_legacy_deployment(project_root: Path) -> LegacyDeploymentReport:
                 code="stale_cursor_cl_on_headless",
                 severity="info",
                 detail=(
-                    f"Cursor CL plugin tree still present ({MARKETPLACE_CL_REL}/ or {CL_OVERLAY_REL}/) "
+                    f"IDE CL plugin tree still present ({MARKETPLACE_CL_REL}/ or {CL_OVERLAY_REL}/) "
                     f"but cl_runtime is {runtime!r}."
                 ),
-                repair="Remove stale Cursor plugin directories or run: py -3.11 -m hive_planner cl-runtime set cursor",
+                repair="Remove stale IDE plugin directories or run: py -3.11 -m hive_planner cl-runtime set ide",
             )
         )
 
@@ -275,8 +282,8 @@ def scan_legacy_deployment(project_root: Path) -> LegacyDeploymentReport:
     agents_path = root / "AGENTS.md"
     if agents_path.is_file():
         try:
-            agents_text = agents_path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+            agents_text = _read_text(agents_path)
+        except (OSError, UnicodeError):
             agents_text = ""
         if "## Learned Workspace Facts" in agents_text:
             findings.append(

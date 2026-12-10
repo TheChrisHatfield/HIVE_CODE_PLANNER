@@ -110,6 +110,19 @@ def test_force_init_installs_bug_hunt_after_replacing_broken_hooks_json(tmp_path
     assert not any("Bug-hunt install skipped" in item for item in result.warnings)
 
 
+def test_init_without_force_fails_when_hooks_json_is_invalid(tmp_path: Path) -> None:
+    source = _hive_source(tmp_path)
+    target = tmp_path / "broken-hooks"
+    init_project(source, target, name="Broken Hooks")
+    hooks = target / ".cursor" / "hooks.json"
+    hooks.write_text("{", encoding="utf-8")
+
+    with pytest.raises(BootstrapError, match="Bug-hunt install failed"):
+        init_project(source, target, force=False)
+
+    assert hooks.read_text(encoding="utf-8") == "{"
+
+
 def test_deploy_agent_handoff_scaffold_includes_rosetta_navigation(tmp_path: Path) -> None:
     from hive_planner.bootstrap import deploy_agent_handoff_scaffold
 
@@ -349,6 +362,17 @@ def test_init_full_profile_generates_valid_python_and_toml(tmp_path: Path) -> No
     tomllib.loads((target / "pyproject.toml").read_text(encoding="utf-8"))
 
 
+def test_init_full_profile_package_doc_survives_a_windows_path_name(tmp_path: Path) -> None:
+    source = _hive_source(tmp_path)
+    target = tmp_path / "path_app"
+    init_project(source, target, name="C:\\Users\\demo", profile="full")
+
+    init_src = (target / "src" / "path_app" / "__init__.py").read_text(encoding="utf-8")
+    namespace: dict[str, object] = {}
+    exec(compile(init_src, "init", "exec"), namespace)
+    assert namespace["__doc__"] == "C:\\Users\\demo application package."
+
+
 def test_init_full_profile_avoids_python_keyword_package_slug(tmp_path: Path) -> None:
     source = _hive_source(tmp_path)
     target = tmp_path / "class"
@@ -358,6 +382,18 @@ def test_init_full_profile_avoids_python_keyword_package_slug(tmp_path: Path) ->
     assert (target / "src" / "class_pkg" / "__init__.py").exists()
     test_src = (target / "tests" / "test_placeholder.py").read_text(encoding="utf-8")
     assert "import class_pkg" in test_src
+    compile(test_src, "test", "exec")
+
+
+def test_init_full_profile_avoids_windows_device_package_slug(tmp_path: Path) -> None:
+    source = _hive_source(tmp_path)
+    target = tmp_path / "nul_"
+
+    init_project(source, target, profile="full")
+
+    assert (target / "src" / "nul_pkg" / "__init__.py").is_file()
+    test_src = (target / "tests" / "test_placeholder.py").read_text(encoding="utf-8")
+    assert "import nul_pkg" in test_src
     compile(test_src, "test", "exec")
 
 
