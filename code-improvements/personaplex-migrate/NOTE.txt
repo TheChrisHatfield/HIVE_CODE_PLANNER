@@ -1,0 +1,19 @@
+Working copy of NVIDIA PersonaPlex (PP-T2, 2026-11-21). Edits for Hive live here only.
+Do not edit `code-improvements/personaplex` (snapshot) or `moshi-rag-src`.
+Upstream: https://github.com/NVIDIA/personaplex
+
+PersonaPlex is a Moshi speech-to-speech fork (7B, HF nvidia/personaplex-7b-v1), not Moshi-RAG.
+Same port 8998 and binary WS kinds (0x00 handshake, 0x01 audio, 0x02 text).
+Ready rule in their server: load Mimi + LM, warmup 4 silent frames, cuda.synchronize, then bind.
+Handshake 0x00 is sent only after system-prompt prefill under an asyncio.Lock (one session).
+Docker sets NO_TORCH_COMPILE=1. --cpu-offload is for 7B VRAM, not Hive q8 / llama.cpp 1.5B.
+HTTPS/mkcert is for a browser UI; Hive stays ws://127.0.0.1.
+The README “Service example” is a customer-service role prompt, not a Windows service.
+
+Architecture (one process vs Hive three):
+  PersonaPlex: load Mimi+LM → warmup → bind 8998 → lock → prefill → 0x00.
+  Hive q8: spawn child → poll is_ready (0x00) → advertise. Already matches.
+  Hive LLM :8002 and encoder :8011: operator scripts; Started only after HTTP (2026-11-17 tweak).
+  Do not merge the three Hive processes. Do not copy 7B cpu-offload, dual Mimi, or HTTPS.
+  Pipeline write-up: docs/specs/Voice_Bot/research/personaplex-pipeline.md
+  Reject their 10 s idle WS close (Hive 1011 / 60 s ping). Keep connecting≠connected and warmup-before-bind.

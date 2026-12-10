@@ -266,9 +266,9 @@ def embed_text(request: ConditionEncodeRequest) -> Response:
     Request body (JSON): ``{"text": "<string>"}`` — the same value is supplied to every
     text conditioner listed in GET /spec ``text_conditioners``.
 
-    Response (JSON object): keys are fuse methods ``sum``, ``prepend``, ``cross``,
-    ``streaming_sum``. Each value is either ``null`` or an object
-    ``{"format": "safetensors", "encoding": "base64", "payload": "<one tensor saved as safetensors key tensor>"}``.
+    Response (binary, ``application/octet-stream``): the raw safetensors bytes of one dict with a
+    single key ``tensor`` (shape ``[1, T, dim]``). The client parses it with ``safetensors.torch.load``
+    (``inference_utils/utils.py::get_conditioning_remote_async``). No JSON envelope.
     """
     service = get_service()
 
