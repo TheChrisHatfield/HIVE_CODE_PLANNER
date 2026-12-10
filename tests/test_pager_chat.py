@@ -411,11 +411,11 @@ def test_a_failed_read_is_tried_again_on_the_next_tick(tk_root, repo: Path, monk
     real = pager_chat.conversations
     calls = {"n": 0}
 
-    def flaky(root):
+    def flaky(root, *args):
         calls["n"] += 1
         if calls["n"] == 1:
             raise pager.PagerError("config half written")
-        return real(root)
+        return real(root, *args)
 
     monkeypatch.setattr(pager_chat, "conversations", flaky)
     win = mw.MessagesWindow(tk_root, lambda: repo)
@@ -439,5 +439,36 @@ def test_the_not_delivered_note_survives_the_send(tk_root, repo: Path, monkeypat
         win._draft.set("hello")
         win.on_send()
         assert win._error.get() == "Not delivered to: qa"
+    finally:
+        win.win.destroy()
+
+
+def test_a_nest_chat_in_the_window_can_be_written_to(tk_root, tmp_path: Path):
+    """R114: a linked, switched-on Nest's chat shows the compose bar, and New message offers its clusters."""
+    from hive_planner import pager_nests as nests
+
+    a, b = tmp_path / "planner", tmp_path / "voice"
+    for root, name in ((a, "planner"), (b, "voice")):
+        root.mkdir()
+        (root / pager.CONFIG_NAME).write_text(f'[nest]\nname = "{name}"\nenabled = true\n[slots.main]\n',
+                                              encoding="utf-8")
+    clusters.create(b, "bots", members=["main"])
+    nests.configure(b, gateway="bots")
+    nests.link(a, "voice", b, both=True)
+    win = mw.MessagesWindow(tk_root, lambda: a)
+    try:
+        assert "voice:bots" in win.new_combo.cget("values")
+        win.select("nest:voice")
+        win.win.update()
+        assert win.pill.winfo_ismapped() and not win.readonly_label.winfo_ismapped()
+        win._draft.set("hello voice")
+        win.on_send()
+        assert [m["body"] for m in win.chat["messages"]] == ["hello voice"] and win.chat["messages"][0]["mine"]
+        # an answer from one of that repo's agents says who wrote it, as in a group chat
+        nests.send(b, "planner:operator", "main", "hi back", reply_to=win.chat["messages"][0]["recipients"][0]["id"])
+        win.reload(force=True)
+        texts = [win.chat_canvas.itemcget(i, "text") for i in win.chat_canvas.find_all()
+                 if win.chat_canvas.type(i) == "text"]
+        assert "main@voice" in texts and "hi back" in texts
     finally:
         win.win.destroy()

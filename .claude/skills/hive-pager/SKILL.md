@@ -71,7 +71,8 @@ switch it only when asked).
 - `PAGER page <nest>:<cluster> --from <your slot> --body "..."` reaches that cluster through its gateway; a bare
   `<nest>` reaches that Nest's gateway cluster. Add `--as <your cluster>` to speak for your cluster.
 - You cannot page one agent in another Nest. A card that shows `from_nest=` has a `reply:` line that
-  answers across on the same thread; use it as written.
+  answers across on the same thread; use it as written. A card `from=operator` with `from_nest=` is the person
+  at that repo's launcher writing to you: treat it as theirs, and its `reply:` line reaches their Messages.
 - Link or unlink Nests (`PAGER nest link <name> <folder> --both`, `PAGER nest unlink <name>`) only when asked.
 
 ## Leave and clean up

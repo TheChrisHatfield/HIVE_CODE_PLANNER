@@ -530,6 +530,38 @@ def test_cached_mailbox_read_always_equals_a_full_read(tmp_path):
     assert full[1] < mailbox.stat().st_size  # the torn tail is reported, not parsed
 
 
+def test_a_settled_unchanged_mailbox_is_served_without_opening_it(tmp_path, monkeypatch):
+    """A page write reads every mailbox; an unchanged one written long ago costs one stat(), no open()."""
+    import os
+
+    root = _cfg(tmp_path)
+    mailbox = pager.slot_mailbox(root, "w5")
+    pager.page(root, "w5", "b9", "one")
+    old = mailbox.stat().st_mtime_ns - 10_000_000_000
+    os.utime(mailbox, ns=(old, old))  # last written ten seconds ago: settled
+    first = pager.read_slot(mailbox)
+
+    def no_open(*_a, **_k):
+        raise AssertionError("an unchanged settled mailbox must not be opened")
+
+    monkeypatch.setattr(pager.Path, "open", no_open)
+    assert pager.read_slot(mailbox) == first
+    monkeypatch.undo()
+    first[0][0]["body"] = "changed by the caller"  # callers get copies: the cache is untouched
+    assert pager.read_slot(mailbox)[0][0]["body"] == "one"
+
+
+def test_a_same_size_rewrite_is_never_hidden_by_the_settled_stamp(tmp_path):
+    """The stamp is trusted only for a file last written well before the read (git's racy-clean rule), so an
+    edit of the same size, in the same clock tick as the read, is still seen."""
+    root = _cfg(tmp_path)
+    mailbox = pager.slot_mailbox(root, "w5")
+    pager.page(root, "w5", "b9", "aaaa")
+    assert pager.read_slot(mailbox)[0][0]["body"] == "aaaa"  # cached right after the write: not settled
+    mailbox.write_bytes(mailbox.read_bytes().replace(b'"aaaa"', b'"bbbb"'))
+    assert pager.read_slot(mailbox)[0][0]["body"] == "bbbb"
+
+
 def test_a_replaced_mailbox_is_read_fresh_not_from_the_cache(tmp_path):
     root = _cfg(tmp_path)
     mailbox = pager.slot_mailbox(root, "w5")

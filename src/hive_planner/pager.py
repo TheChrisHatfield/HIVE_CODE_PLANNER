@@ -266,6 +266,11 @@ def _parse_nests(own: object, peers: object) -> tuple[dict, dict]:
             _check_slot_name(name)
             if not isinstance(body, dict) or set(body) - {"root"} or not isinstance(body.get("root"), str):
                 raise PagerError(f"nests.{name} must be a table with one key, root (the other repo's folder)")
+            # Absolute only: a blank or relative root would be read from whatever folder the reader runs in (the
+            # CLI's, the MCP server's, the launcher's), each a different repo. `nest link` always writes it whole.
+            if not body["root"].strip() or not Path(body["root"]).is_absolute():
+                raise PagerError(f"nests.{name}.root must be the other repo's full folder path, not "
+                                 f"{body['root']!r}; link it again with `nest link`")
             linked[name] = {"root": body["root"]}
     return nest, linked
 
@@ -519,19 +524,37 @@ _RECORD_KEYS = frozenset({"v", "seq", "id", "ts_utc", "from", "to", "kind", "sta
 # lines, so bytes before a cached valid_length are reused. The cache is an optimisation only: it is used when
 # the file still ends with the bytes it ended with at the last read (tail), and any parse error or mismatch
 # falls back to a full re-read, so a replaced or edited file is always read correctly (D17).
-_SLOT_CACHE: dict[str, tuple[int, list[dict], bytes]] = {}
+#
+# A fourth field, the file's (size, mtime_ns, file id) when that stamp can be trusted, lets an unchanged mailbox
+# be served from one stat() with no open() at all: opening a file is the slow part on Windows, and a page write
+# reads every mailbox (the thread checks). As in git's "racy clean" rule, the stamp is kept only when the file
+# was last written well before the cache entry was made, so a same-size rewrite inside one clock tick cannot hide
+# behind an equal mtime; a recently written file still goes through the tail check.
+_SLOT_CACHE: dict[str, tuple[int, list[dict], bytes, tuple | None]] = {}
 _SLOT_CACHE_LOCK = threading.Lock()
 _TAIL_BYTES = 256
+_STAMP_SETTLE_NS = 2_000_000_000  # older than this (well past any file-time granularity): the stamp is trusted
 
 
-def _parse_mailbox(path: Path, start: int, base: list[dict], size: int) -> tuple[list[dict], int]:
-    """Parse the bytes from start to the last newline, appending to base. Raises PagerError on a corrupt record."""
+def _stamp(st: os.stat_result) -> tuple:
+    return (st.st_size, st.st_mtime_ns, st.st_ino, st.st_dev)
+
+
+def _read_span(path: Path, start: int, end: int) -> bytes:
+    """The file's bytes from start up to end, in one open."""
+    if end <= start:
+        return b""
+    with path.open("rb") as fh:
+        fh.seek(start)
+        return fh.read(end - start)
+
+
+def _parse_bytes(path: Path, new_raw: bytes, start: int, base: list[dict]) -> tuple[list[dict], int]:
+    """Parse new_raw (the file's bytes from start) to its last newline, appending to base. Raises PagerError on a
+    corrupt record."""
     fresh: list[dict] = []
     valid_length = start
-    if size > start:
-        with path.open("rb") as fh:
-            fh.seek(start)
-            new_raw = fh.read(size - start)
+    if new_raw:
         last_newline = new_raw.rfind(b"\n")
         if last_newline >= 0:  # everything up to and including the last newline is complete lines
             complete = new_raw[:last_newline + 1]
@@ -547,10 +570,10 @@ def _parse_mailbox(path: Path, start: int, base: list[dict], size: int) -> tuple
     return base + fresh, valid_length
 
 
-def _tail_at(path: Path, end: int) -> bytes:
-    with path.open("rb") as fh:
-        fh.seek(max(0, end - _TAIL_BYTES))
-        return fh.read(end - max(0, end - _TAIL_BYTES))
+def _tail_of(raw: bytes, lead: int, end: int) -> bytes:
+    """The last _TAIL_BYTES before `end`, from raw (the file's bytes from `lead`); end - _TAIL_BYTES >= lead or
+    lead == 0, which every caller guarantees."""
+    return raw[max(0, end - _TAIL_BYTES) - lead:end - lead]
 
 
 def read_slot(path: Path) -> tuple[list[dict], int]:
@@ -560,30 +583,42 @@ def read_slot(path: Path) -> tuple[list[dict], int]:
     valid_length < file size. A corrupt line before the last one refuses the slot (R61).
     Only bytes appended since the last read are parsed (D17); the caller gets its own copies.
     """
-    if not path.exists():
+    try:
+        st = path.stat()
+    except FileNotFoundError:
         return [], 0
     key = str(path)
-    size = path.stat().st_size
+    size = st.st_size
     with _SLOT_CACHE_LOCK:
         cached = _SLOT_CACHE.get(key)
     if cached is not None:
-        cached_len, cached_records, cached_tail = cached
-        if size >= cached_len and _tail_at(path, cached_len) == cached_tail:
-            try:
-                records, valid = _parse_mailbox(path, cached_len, cached_records, size)
-                return _remember(key, path, records, valid)
-            except PagerError:
-                pass  # the file changed under the cache: fall through to a full read
+        cached_len, cached_records, cached_tail, cached_stamp = cached
+        if cached_stamp is not None and cached_stamp == _stamp(st):
+            return [dict(r) for r in cached_records], cached_len  # unchanged since a settled read: no open()
+        if size >= cached_len:
+            # One read covers the cached tail (still the same bytes?) and everything appended after it.
+            lead = max(0, cached_len - _TAIL_BYTES)
+            raw = _read_span(path, lead, size)
+            if raw[:cached_len - lead] == cached_tail:
+                try:
+                    records, valid = _parse_bytes(path, raw[cached_len - lead:], cached_len, cached_records)
+                    return _remember(key, records, valid, st, _tail_of(raw, lead, valid))
+                except PagerError:
+                    pass  # the file changed under the cache: fall through to a full read
         with _SLOT_CACHE_LOCK:
             _SLOT_CACHE.pop(key, None)
-    records, valid = _parse_mailbox(path, 0, [], size)
-    return _remember(key, path, records, valid)
+    raw = _read_span(path, 0, size)
+    records, valid = _parse_bytes(path, raw, 0, [])
+    return _remember(key, records, valid, st, _tail_of(raw, 0, valid))
 
 
-def _remember(key: str, path: Path, records: list[dict], valid: int) -> tuple[list[dict], int]:
-    tail = _tail_at(path, valid) if valid else b""
+def _remember(key: str, records: list[dict], valid: int, st: os.stat_result,
+              tail: bytes) -> tuple[list[dict], int]:
+    # The stamp is trusted only for a whole, settled file: no torn tail, and last written long enough ago that a
+    # later write must carry a different mtime.
+    settled = valid == st.st_size and time.time_ns() - st.st_mtime_ns > _STAMP_SETTLE_NS
     with _SLOT_CACHE_LOCK:
-        _SLOT_CACHE[key] = (valid, records, tail)
+        _SLOT_CACHE[key] = (valid, records, tail, _stamp(st) if settled else None)
     return [dict(r) for r in records], valid
 
 
@@ -666,7 +701,8 @@ def _all_records(root: Path) -> list[tuple[str, dict]]:
             records, _ = read_slot(mailbox)
         except PagerError:
             continue  # a corrupt slot refuses writes to itself only; it must not block every other slot (R61)
-        out.extend((mailbox.stem, rec) for rec in records)
+        slot = mailbox.stem  # once per mailbox, not once per record
+        out.extend((slot, rec) for rec in records)
     return out
 
 
@@ -1013,10 +1049,25 @@ def _closed(root: Path, thread: str, everything: list[tuple[str, dict]] | None =
     return any(r.get("kind") == "close" and r.get("thread") == thread for _, r in records)
 
 
-def _hops(root: Path, thread: str, everything: list[tuple[str, dict]] | None = None) -> int:
+def _hops(root: Path, thread: str, everything: list[tuple[str, dict]] | None = None,
+          batch: str | None = None) -> int:
+    """Hops on a thread before this send. `batch` is the group send being written: its copies already on the
+    thread are this same hop, not an earlier one, so they are not counted."""
     records = _all_records(root) if everything is None else everything
     # R106: one group send is one hop, however many members it reached (its copies share "<name>/<batch>")
-    return len({r.get("cluster") or r["id"] for _, r in records if r.get("thread") == thread})
+    return len({r.get("cluster") or r["id"] for _, r in records if r.get("thread") == thread} - {batch})
+
+
+def _thread_gate(root: Path, thread: str, timing: dict, everything: list[tuple[str, dict]] | None = None,
+                 batch: str | None = None) -> None:
+    """Refuse a page on a closed thread, or one past its hop limit (escalated once to the operator)."""
+    everything = _all_records(root) if everything is None else everything
+    if _closed(root, thread, everything):
+        raise PagerError(f"thread {thread} is closed")
+    if _hops(root, thread, everything, batch) >= timing["hop_limit"]:
+        _escalate(root, f"thread {thread} reached its hop limit; thread paused", thread=thread)
+        _log(root, "hop_limit", thread=thread)
+        raise PagerError(f"thread {thread} reached its hop limit ({timing['hop_limit']}); escalated to operator")
 
 
 def _escalate(root: Path, text: str, *, thread: str | None = None) -> dict:
@@ -1083,13 +1134,7 @@ def page(root: Path, to: str, sender: str, body: str, *, kind: str = "page",
         answering = parent.get("to") == from_slot and parent.get("from") == to_slot
     if cluster is None and not answering:
         silo_check(config, from_slot, to_slot)
-    everything = _all_records(root)  # one store scan serves both thread checks (was two)
-    if _closed(root, thread, everything):
-        raise PagerError(f"thread {thread} is closed")
-    if _hops(root, thread, everything) >= timing["hop_limit"]:
-        _escalate(root, f"thread {thread} reached its hop limit; thread paused", thread=thread)
-        _log(root, "hop_limit", thread=thread)
-        raise PagerError(f"thread {thread} reached its hop limit ({timing['hop_limit']}); escalated to operator")
+    _thread_gate(root, thread, timing, batch=cluster)  # one store scan serves both thread checks
     dependency_ready = False
     dependency_dead = False
     if after:
@@ -1824,7 +1869,7 @@ def main(argv: list[str] | None = None) -> int:
     nsub.add_parser("show", help="this Nest's name, gateway and linked Nests")
     n_link = nsub.add_parser("link", help="link another repo's Nest by its folder")
     n_link.add_argument("peer", help="the other Nest's name")
-    n_link.add_argument("folder", help="the other repo's folder")
+    n_link.add_argument("folder", help="the other repo's folder (a relative one is read from this repo's root)")
     n_link.add_argument("--both", action="store_true", help="also write the link back in the other repo")
     nsub.add_parser("unlink", help="remove a link").add_argument("peer")
     n_set = nsub.add_parser("set", help="set this Nest's name or gateway")

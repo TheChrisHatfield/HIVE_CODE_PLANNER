@@ -376,3 +376,46 @@ def test_nest_map_keeps_peers_inside_a_narrow_canvas():
                     assert x1 >= 0 and x2 <= 320
     finally:
         root.destroy()
+
+
+def test_settings_alone_follows_a_project_switch(tk_root, repo: Path, tmp_path: Path):
+    """Known limit fixed: with the Controls tab never built, the Settings card has its own timer and reads the
+    new project's settings after a switch."""
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / pager.CONFIG_NAME).write_text('[onboard]\nself_join = "off"\n[slots.ops]\n', encoding="utf-8")
+    roots = [repo]
+    host = tk.Frame(tk_root)
+    host.pack()
+    panel = pp.PagerPanel(lambda: roots[0])
+    try:
+        card = panel.build_settings(host)
+        deadline = time.time() + 5
+        while panel.snap.get("settings") is None and time.time() < deadline:
+            tk_root.update()
+        assert panel.self_join.get() == "request"
+        roots[0] = other
+        panel._tick(card, "settings")  # what the card's timer does every REFRESH_MS
+        deadline = time.time() + 5
+        while panel.self_join.get() != "off" and time.time() < deadline:
+            tk_root.update()
+        assert panel.self_join.get() == "off"
+    finally:
+        host.destroy()
+
+
+def test_tapping_a_linked_nest_opens_its_chat(panel, repo: Path, tmp_path: Path, monkeypatch):
+    """R114: the Nest map's peer hex opens that Nest's chat in Messages."""
+    other = tmp_path / "voice"
+    other.mkdir()
+    (other / pager.CONFIG_NAME).write_text('[nest]\nname = "voice"\nenabled = true\n[slots.bot]\n',
+                                           encoding="utf-8")
+    nests.link(repo, "voice", other, both=True)
+    opened: list = []
+    panel.open_messages = opened.append
+    panel.refresh(force=True)
+    hexes = panel.nest_canvas.find_withtag("peer:voice")
+    assert hexes
+    monkeypatch.setattr(panel.nest_canvas, "gettags", lambda item: ("nestpick", "peer:voice", "current"))
+    panel._on_nest_pick()
+    assert opened == ["nest:voice"] and panel.peer_pick.get() == "voice"

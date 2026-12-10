@@ -88,7 +88,7 @@ def _write_peer(root: Path, peer: str, peer_root: Path | None) -> None:
             if peer not in config["nests"]:
                 raise pager.PagerError(f"no linked Nest {peer!r}")
             return pager_onboard.remove_table_text(text, peer, "nests")
-        return pager_onboard.set_key_text(text, "nests", peer, "root", json.dumps(peer_root.as_posix()))
+        return pager_onboard.set_key_text(text, "nests", peer, "root", pager_onboard.toml_str(peer_root.as_posix()))
 
     with pager._slot_lock(root, pager_onboard._CONFIG_LOCK):
         config = pager.load_config(root)
@@ -98,7 +98,11 @@ def _write_peer(root: Path, peer: str, peer_root: Path | None) -> None:
 def link(root: Path, peer: str, peer_root: str | Path, *, both: bool = False) -> dict:
     """Link this Nest to the Nest in another repo folder. With `both`, the other repo links back too."""
     pager._check_slot_name(peer)
-    peer_root = Path(peer_root).resolve()
+    if not str(peer_root).strip():
+        raise pager.PagerError("name the other repo's folder (a blank folder would mean wherever this runs)")
+    # A relative folder is taken from this repo, not from the process's working folder (an MCP server's may be
+    # any repo, and `both` writes into the folder found).
+    peer_root = (Path(root) / Path(peer_root)).resolve()
     if not (peer_root / pager.CONFIG_NAME).is_file():
         raise pager.PagerError(f"{peer_root} holds no {pager.CONFIG_NAME}; it is not a Nest yet")
     if _same_folder(peer_root, root):
@@ -129,11 +133,11 @@ def configure(root: Path, *, name: str | None = None, gateway: str | None = None
         if enabled is not None:
             text = pager_onboard.set_key_text(text, "nest", "", "enabled", "true" if enabled else "false")
         if name is not None:
-            text = pager_onboard.set_key_text(text, "nest", "", "name", json.dumps(pager._check_slot_name(name)))
+            text = pager_onboard.set_key_text(text, "nest", "", "name", pager_onboard.toml_str(pager._check_slot_name(name)))
         if clear_gateway:
             text = pager_onboard.set_key_text(text, "nest", "", "gateway", None)
         elif gateway is not None:
-            text = pager_onboard.set_key_text(text, "nest", "", "gateway", json.dumps(gateway))
+            text = pager_onboard.set_key_text(text, "nest", "", "gateway", pager_onboard.toml_str(gateway))
         return text
 
     with pager._slot_lock(root, pager_onboard._CONFIG_LOCK):
@@ -193,13 +197,20 @@ def _target(remote_root: Path, remote: dict, me: str, target: str | None, reply_
     if target in remote["clusters"]:
         return "cluster", target
     slot = remote["_names"].get(target)
-    if slot is None or slot in pager.RESERVED:
+    if slot is None:
+        raise pager.PagerError(f"the other Nest has no cluster or slot {target!r}")
+    sent = _sent_by(remote_root, reply_to) if reply_to else None
+    if sent and sent.get("from") == slot and sent.get("to_nest") == me:
+        # an answer to the slot that paged this Nest; that may be the person there (its operator slot, R114),
+        # which the other Nest's own outbox proves wrote the page
+        return "slot", slot
+    if slot == pager.OPERATOR_SLOT:
+        raise pager.PagerError("the person at the other Nest can only be answered (reply to their own page), "
+                               "not paged first")
+    if slot in pager.RESERVED:
         raise pager.PagerError(f"the other Nest has no cluster or slot {target!r}")
     if gateway and remote["_names"].get(gateway) == slot:
         return "slot", slot
-    sent = _sent_by(remote_root, reply_to) if reply_to else None
-    if sent and sent.get("from") == slot and sent.get("to_nest") == me:
-        return "slot", slot  # an answer to the slot that paged this Nest
     raise pager.PagerError("Nests reach each other's clusters or gateway, not single agents: page "
                            "<nest>:<cluster> (a single agent only as the answer to its own page)")
 
@@ -279,5 +290,11 @@ def prune_outbox(root: Path, cutoff: dt.datetime, dry_run: bool = False) -> int:
         if gone and not dry_run:
             tmp = path.with_name(path.name + ".tmp")
             tmp.write_bytes("".join(line + "\n" for line in keep).encode("utf-8"))
-            os.replace(tmp, path)
+            try:
+                os.replace(tmp, path)
+            except OSError:
+                # a reader holds it this instant (Windows; Messages reads the outbox on every refresh): the
+                # next prune trims it, and the rest of this prune still runs
+                tmp.unlink(missing_ok=True)
+                return 0
     return gone

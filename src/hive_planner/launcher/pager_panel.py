@@ -249,10 +249,11 @@ def draw_nests(canvas: tk.Canvas, snap: dict, width: int) -> int:
     canvas.create_text(cx, cy + NEST_HEX_R + 12, text=snap["nest"]["name"], font=FONT_BOLD, fill=COLORS["fg"])
     for peer, (x, y) in zip(peers, spots):
         lit = peer["handshake"]
+        tags = ("nestpick", f"peer:{peer['nest']}")  # a tap opens that Nest's chat in Messages (R114)
         canvas.create_polygon(hexagon_points(x, y, NEST_HEX_R * 0.85), fill=COLORS["primary"] if lit
                               else COLORS["secondary"], outline=COLORS["primary"] if lit else COLORS["border"],
-                              width=2)
-        canvas.create_text(x, y + NEST_HEX_R + 8, text=peer["nest"], font=FONT_BOLD, fill=COLORS["fg"])
+                              width=2, tags=tags)
+        canvas.create_text(x, y + NEST_HEX_R + 8, text=peer["nest"], font=FONT_BOLD, fill=COLORS["fg"], tags=tags)
     if not peers:
         canvas.create_text(cx, cy + NEST_HEX_R + 30, text="No linked Nests. Link another repo in Settings.",
                            font=FONT, fill=COLORS["muted"])
@@ -278,6 +279,7 @@ class PagerPanel:
         self._again = ""  # "", "yes" or "force": another read was asked for while one was in flight
         self._result: dict | None = None
         self.controls_card: ttk.Frame | None = None
+        self.settings_card: ttk.Frame | None = None
         self.canvas: tk.Canvas | None = None
         self.agents_canvas: tk.Canvas | None = None
         self.nest_canvas: tk.Canvas | None = None
@@ -354,9 +356,11 @@ class PagerPanel:
         tk.Label(panel, text="Clusters", bg=COLORS["card"], fg=COLORS["fg"], font=FONT_BOLD,
                  anchor="w").pack(fill="x", padx=12, pady=(6, 0))
         self.canvas = self._canvas(panel, 180)
-        tk.Label(panel, text="Nests  (solid green = handshake: linked both ways and switched on)",
+        tk.Label(panel, text="Nests  (solid green = handshake: linked both ways and switched on; tap one to message it)",
                  bg=COLORS["card"], fg=COLORS["fg"], font=FONT_BOLD, anchor="w").pack(fill="x", padx=12, pady=(6, 0))
         self.nest_canvas = self._canvas(panel, 120)
+        self.nest_canvas.tag_bind("nestpick", "<ButtonRelease-1>",
+                                  lambda e: None if touch_dragging() else self._on_nest_pick())
         self.refresh(force=True)
         panel.after(REFRESH_MS, lambda: self._tick(panel))
         return panel
@@ -378,6 +382,15 @@ class PagerPanel:
             elif tag.startswith("cluster:"):
                 self.into.set(tag[8:])
 
+    def _on_nest_pick(self) -> None:
+        """A linked Nest's hex was tapped: open its chat in Messages (R114), and pick it for Unlink in Settings."""
+        peer = next((t[5:] for t in self.nest_canvas.gettags("current") if t.startswith("peer:")), None)
+        if not peer:
+            return
+        self.peer_pick.set(peer)
+        if self.open_messages is not None:
+            self.open_messages(f"nest:{peer}")
+
     def on_messages(self) -> None:
         cluster = self.into.get().strip()
         known = {c["name"] for c in self.snap.get("clusters", [])}
@@ -389,13 +402,18 @@ class PagerPanel:
             self._width = width
             self.draw()
 
-    def _tick(self, card_: ttk.Frame) -> None:
-        """One timer per Controls card: a rebuilt tab starts its own, and the old one stops here."""
-        if card_ is not self.controls_card or not card_.winfo_exists():
+    def _tick(self, card_: ttk.Frame, kind: str = "controls") -> None:
+        """One timer per card (Controls, Settings): a rebuilt tab starts its own, and the old one stops here. The
+        Settings card reads only while Controls is not showing, so the two never read twice."""
+        current = self.controls_card if kind == "controls" else self.settings_card
+        if card_ is not current or not card_.winfo_exists():
             return
         if card_.winfo_ismapped():
-            self.refresh()
-        card_.after(REFRESH_MS, lambda: self._tick(card_))
+            controls_showing = (self.controls_card is not None and self.controls_card.winfo_exists()
+                                and self.controls_card.winfo_ismapped())
+            if kind == "controls" or not controls_showing:
+                self.refresh()
+        card_.after(REFRESH_MS, lambda: self._tick(card_, kind))
 
     # -- reading ----------------------------------------------------------------------------------------
 
@@ -426,7 +444,8 @@ class PagerPanel:
         self._poll(force)
 
     def _poll(self, force: bool) -> None:
-        host = self.controls_card or self._peers_label
+        host = next((w for w in (self.controls_card, self.settings_card)
+                     if w is not None and w.winfo_exists()), None)
         if self._result is None:
             if host is not None and host.winfo_exists():
                 host.after(POLL_MS, lambda: self._poll(force))
@@ -612,10 +631,13 @@ class PagerPanel:
         self._peers_label = tk.Label(panel, text="", bg=COLORS["card"], fg=COLORS["muted"], font=FONT,
                                      anchor="w", justify="left")
         self._peers_label.pack(fill="x", padx=12, pady=(0, 12))
+        self.settings_card = panel
         if self.controls_card is None:
             self.refresh(force=True)
         else:
             self._load_settings(self.snap)
+        # Its own timer: with the Controls tab never opened, Settings still follows a project switch.
+        panel.after(REFRESH_MS, lambda: self._tick(panel, "settings"))
         return panel
 
     def _combo_row(self, parent: tk.Misc, label: str, var: tk.StringVar, values: list[str], tip: str) -> None:

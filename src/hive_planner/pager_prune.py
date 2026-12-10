@@ -274,7 +274,7 @@ def apply(root: Path, *, now: float | None = None, **kwargs) -> dict:
             for name, cluster in parsed["clusters"].items():
                 if cluster["dangling"]:
                     kept = cluster["members"] + cluster["children"]  # R107: member clusters stay
-                    literal = "[" + ", ".join(json.dumps(m) for m in kept) + "]"
+                    literal = "[" + ", ".join(pager_onboard.toml_str(m) for m in kept) + "]"
                     text = pager_onboard.set_key_text(text, "clusters", name, "members", literal)
                     if any(d.startswith("gateway:") for d in cluster["dangling"]):
                         text = pager_onboard.set_key_text(text, "clusters", name, "gateway", None)

@@ -312,3 +312,36 @@ def test_roster_shows_silos_and_cli_set(hive: Path, capsys):
     assert "backend          all  qa, dev\n" in out and "frontend         all  ui, web silo gateway=ui" in out
     assert pager.main(["--root", str(hive), "--json", "page", "solo", "--from", "qa", "--body", "x", "--as",
                        "backend"]) == 1
+
+
+def _hop_repo(tmp_path):
+    from hive_planner import pager_clusters as clusters
+
+    (tmp_path / pager.CONFIG_NAME).write_text(
+        "[timing]\nhop_limit = 3\n[slots.a]\n[slots.b]\n[slots.c]\n[slots.d]\n", encoding="utf-8")
+    clusters.create(tmp_path, "crew", members=["b", "c", "d"])
+    first = pager.page(tmp_path, "b", "a", "one")
+    second = pager.page(tmp_path, "a", "b", "two", reply_to=first["id"])
+    return clusters, first, second
+
+
+def _escalations(root):
+    records, _ = pager.read_slot(pager.slot_mailbox(root, pager.OPERATOR_SLOT))
+    return sum(1 for r in records if r["kind"] == "escalation")
+
+
+def test_a_group_send_on_the_last_allowed_hop_reaches_every_member(tmp_path):
+    """Review: one group send is one hop (R106); its later copies must not count the first copy as a hop."""
+    clusters, first, _ = _hop_repo(tmp_path)
+    out = clusters.page_cluster(tmp_path, "crew", "a", "to all", thread=first["thread"])
+    assert sorted(r["to"] for r in out["records"]) == ["b", "c", "d"] and not out["skipped"]
+    assert _escalations(tmp_path) == 0
+
+
+def test_a_group_send_past_the_hop_limit_escalates_once(tmp_path):
+    """Review: refused once for the whole send, with one escalation, not one per member."""
+    clusters, first, second = _hop_repo(tmp_path)
+    pager.page(tmp_path, "b", "a", "three", reply_to=second["id"])
+    with pytest.raises(pager.PagerError, match="hop limit"):
+        clusters.page_cluster(tmp_path, "crew", "a", "to all", thread=first["thread"])
+    assert _escalations(tmp_path) == 1

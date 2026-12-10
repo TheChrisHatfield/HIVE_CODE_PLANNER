@@ -18,6 +18,7 @@ import json
 import os
 import re
 import sys
+import time
 import tomllib
 from pathlib import Path
 
@@ -31,6 +32,19 @@ HOOK_SCRIPTS = {
 }
 HOOK_HINT = "auto"  # the slot argument; each hook serves the slot bound to its session (R75)
 _CONFIG_LOCK = "_config"
+_REPLACE_TRIES = 20  # x 50 ms: about a second for a reader to let go of the config
+
+
+def toml_str(value: str) -> str:
+    """A TOML basic string for `value`. json.dumps is close but not the same: by default it writes a character
+    beyond the BMP (an emoji in a folder name) as a surrogate pair, which TOML refuses, so non-ASCII stays as
+    written; DEL, which TOML forbids raw, is escaped. JSON's other escapes (\\" \\\\ \\n \\uXXXX) are TOML's too."""
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
+def _literal(value: object) -> str:
+    """A TOML literal for a setting: a string through toml_str; a bool or number as JSON writes it (true, 24)."""
+    return toml_str(value) if isinstance(value, str) else json.dumps(value)
 
 
 def current_session(given: str | None = None) -> str:
@@ -113,7 +127,11 @@ def set_key_text(text: str, table: str, name: str, key: str, literal: str | None
 
 
 def set_session_text(text: str, name: str, session: str | None) -> str:
-    """slots.<name>.session set, or removed when session is None (R101)."""
+    """slots.<name>.session set, or removed when session is None (R101). The id is checked here, where it is
+    written into the config, not only by the callers: a quote or newline in it could add config lines (a slot's
+    `wake` command among them), so no caller can skip the check."""
+    if session is not None and not SESSION_RE.match(session):
+        raise pager.PagerError(f"session id {session!r} has characters a binding cannot hold")
     return set_key_text(text, "slots", name, "session", None if session is None else f'"{session}"')
 
 
@@ -122,12 +140,33 @@ def _write_config(root: Path, text: str) -> dict:
     try:
         config = pager.parse_config(tomllib.loads(text))
     except tomllib.TOMLDecodeError as exc:
-        raise pager.PagerError(f"the edited {pager.CONFIG_NAME} would not parse: {exc}") from exc
-    path = root / pager.CONFIG_NAME
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_bytes(text.encode("utf-8"))
-    os.replace(tmp, path)
+        raise pager.PagerError(
+            f"the edited {pager.CONFIG_NAME} would not parse, so nothing was changed ({exc}). Settings are edited "
+            "inside their own [section]: write e.g. `nest.enabled = ...` or `nest = {...}` as a `[nest]` section "
+            "with `enabled = ...` under it") from exc
+    _replace_whole(root / pager.CONFIG_NAME, text.encode("utf-8"))
     return config
+
+
+def _replace_whole(path: Path, data: bytes) -> None:
+    """Write `data` to `path` through a temp file and one atomic replace. Windows refuses a replace while any
+    reader holds the file open, and the pager config is read all the time (the launcher panel every few
+    seconds, listeners, the daemon). Reads are brief, so wait them out; the file is only ever replaced whole
+    (no in-place fallback as pager._write_small has: a half-written config is worse than none)."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_bytes(data)
+    try:
+        for attempt in range(_REPLACE_TRIES):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                if attempt == _REPLACE_TRIES - 1:
+                    raise pager.PagerError(f"{path.name} is held open by another program; nothing was changed, "
+                                           "try again") from None
+                time.sleep(0.05)
+    finally:
+        tmp.unlink(missing_ok=True)  # replaced (gone already) or refused: no temp file is left behind
 
 
 def set_options(root: Path, table: str, values: dict) -> dict:
@@ -136,7 +175,7 @@ def set_options(root: Path, table: str, values: dict) -> dict:
     with pager._slot_lock(root, _CONFIG_LOCK):
         text = _read_text(root)
         for key, value in values.items():
-            text = set_key_text(text, table, "", key, None if value is None else json.dumps(value))
+            text = set_key_text(text, table, "", key, None if value is None else _literal(value))
         return _write_config(root, text)
 
 
@@ -148,11 +187,11 @@ def save_settings(root: Path, *, self_join: str, prune_auto: str, nest_enabled: 
         pager._check_slot_name(nest_name)
     with pager._slot_lock(root, _CONFIG_LOCK):
         text = _read_text(root)
-        text = set_key_text(text, "onboard", "", "self_join", json.dumps(self_join))
-        text = set_key_text(text, "prune", "", "auto", json.dumps(prune_auto))
+        text = set_key_text(text, "onboard", "", "self_join", toml_str(self_join))
+        text = set_key_text(text, "prune", "", "auto", toml_str(prune_auto))
         text = set_key_text(text, "nest", "", "enabled", "true" if nest_enabled else "false")
         if nest_name is not None:
-            text = set_key_text(text, "nest", "", "name", json.dumps(nest_name) if nest_name else None)
+            text = set_key_text(text, "nest", "", "name", toml_str(nest_name) if nest_name else None)
         return _write_config(root, text)  # checked whole before the file is replaced
 
 
@@ -376,9 +415,7 @@ def install_hooks(root: Path, *, shared: bool = False) -> dict:
         added.append(event)
     if added:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(path.name + ".tmp")
-        tmp.write_bytes((json.dumps(data, indent=2) + "\n").encode("utf-8"))
-        os.replace(tmp, path)
+        _replace_whole(path, (json.dumps(data, indent=2) + "\n").encode("utf-8"))  # Claude Code reads it
     return {"settings": str(path), "added": added, "kept": kept}
 
 

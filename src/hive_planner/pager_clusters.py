@@ -19,7 +19,6 @@ The copies of one send share a new thread and a "<name>/<batch>" tag, so the who
 
 from __future__ import annotations
 
-import json
 import tomllib
 import uuid
 from pathlib import Path
@@ -41,7 +40,7 @@ def is_cluster(root: Path, name: str) -> bool:
 
 
 def _members_literal(members: list[str]) -> str:
-    return "[" + ", ".join(json.dumps(m) for m in members) + "]"
+    return "[" + ", ".join(pager_onboard.toml_str(m) for m in members) + "]"
 
 
 def _edit(root: Path, change) -> dict:
@@ -83,12 +82,12 @@ def create(root: Path, name: str, *, mode: str = "all", members: list[str] | Non
         if name in config["clusters"]:
             raise pager.PagerError(f"cluster {name!r} already exists")
         listed = _canonical(config, members or [], name)
-        text = pager_onboard.set_key_text(text, _TABLE, name, "mode", json.dumps(mode))
+        text = pager_onboard.set_key_text(text, _TABLE, name, "mode", pager_onboard.toml_str(mode))
         text = pager_onboard.set_key_text(text, _TABLE, name, "members", _members_literal(listed))
         if silo:
             text = pager_onboard.set_key_text(text, _TABLE, name, "silo", "true")
         if gateway:
-            text = pager_onboard.set_key_text(text, _TABLE, name, "gateway", json.dumps(gateway))
+            text = pager_onboard.set_key_text(text, _TABLE, name, "gateway", pager_onboard.toml_str(gateway))
         return text
 
     config = _edit(root, change)
@@ -113,13 +112,13 @@ def configure(root: Path, name: str, *, mode: str | None = None, silo: bool | No
         if name not in config["clusters"]:
             raise pager.PagerError(f"no cluster {name!r}")
         if mode is not None:
-            text = pager_onboard.set_key_text(text, _TABLE, name, "mode", json.dumps(mode))
+            text = pager_onboard.set_key_text(text, _TABLE, name, "mode", pager_onboard.toml_str(mode))
         if silo is not None:
             text = pager_onboard.set_key_text(text, _TABLE, name, "silo", "true" if silo else None)
         if clear_gateway:
             text = pager_onboard.set_key_text(text, _TABLE, name, "gateway", None)
         elif gateway is not None:
-            text = pager_onboard.set_key_text(text, _TABLE, name, "gateway", json.dumps(gateway))
+            text = pager_onboard.set_key_text(text, _TABLE, name, "gateway", pager_onboard.toml_str(gateway))
         return text
 
     with pager._slot_lock(root, pager_onboard._CONFIG_LOCK):
@@ -155,7 +154,7 @@ def _set_members(root: Path, name: str, update, *, create_mode: str | None = Non
             if create_mode is None:
                 raise pager.PagerError(f"no cluster {name!r}; create it first")
             pager._check_slot_name(name)
-            text = pager_onboard.set_key_text(text, _TABLE, name, "mode", json.dumps(create_mode))
+            text = pager_onboard.set_key_text(text, _TABLE, name, "mode", pager_onboard.toml_str(create_mode))
             cluster = {"members": [], "children": []}
         listed = update(_listed(cluster), config)
         return pager_onboard.set_key_text(text, _TABLE, name, "members", _members_literal(listed))
@@ -294,6 +293,13 @@ def page_cluster(root: Path, name: str, sender: str, body: str, *, as_cluster: s
     batch = uuid.uuid4().hex[:6]
     thread = kwargs.pop("thread", None) or (None if kwargs.get("reply_to") and not from_nest
                                             else uuid.uuid4().hex[:12])
+    # The thread is checked once for the whole send, before any copy: a closed or spent thread refuses it with
+    # one escalation, not one per member. Each copy's own check then counts this send as the one hop it is.
+    on_thread = thread
+    if on_thread is None:  # a reply joins its parent's thread
+        parent = pager._lookup(root, kwargs["reply_to"])[1]
+        on_thread = parent.get("thread") or parent["id"]
+    pager._thread_gate(root, on_thread, config["timing"])
     records, skipped = [], []
     for slot in targets:
         try:

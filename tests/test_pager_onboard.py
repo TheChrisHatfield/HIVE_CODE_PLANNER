@@ -194,3 +194,42 @@ def test_module_entry_point_refuses_cleanly_without_a_traceback(root: Path):
                           env=env, capture_output=True, text=True, timeout=60)
     assert done.returncode == 1 and "Traceback" not in done.stderr
     assert "bound to another chat" in done.stdout + done.stderr
+
+
+def test_join_itself_refuses_a_session_id_that_could_add_config_lines(tmp_path):
+    """Review: the check sits where the id is written, so a caller that skips current_session cannot inject."""
+    (tmp_path / pager.CONFIG_NAME).write_text("[slots.a]\n", encoding="utf-8")
+    before = (tmp_path / pager.CONFIG_NAME).read_bytes()
+    evil = 'x"\n[slots.evil]\nwake = "calc.exe'
+    with pytest.raises(pager.PagerError, match="cannot hold"):
+        onboard.join(tmp_path, "a", evil)
+    assert (tmp_path / pager.CONFIG_NAME).read_bytes() == before
+
+
+def test_a_config_write_waits_out_a_reader_holding_the_file(tmp_path, monkeypatch):
+    """Review: Windows refuses os.replace while a reader holds the config; the panel, listeners and the daemon
+    read it all the time, so a Settings save failed now and then. It now waits briefly, and if the file stays
+    held it refuses cleanly with nothing changed and no temp file left."""
+    import os as os_mod
+
+    (tmp_path / pager.CONFIG_NAME).write_text("[slots.a]\n", encoding="utf-8")
+    real = os_mod.replace
+    calls = {"n": 0}
+
+    def busy_twice(src, dst):
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            raise PermissionError(5, "Access is denied")
+        return real(src, dst)
+
+    monkeypatch.setattr(onboard.os, "replace", busy_twice)
+    onboard.set_options(tmp_path, "onboard", {"self_join": "auto"})
+    assert pager.load_config(tmp_path)["onboard"]["self_join"] == "auto" and calls["n"] == 3
+
+    before = (tmp_path / pager.CONFIG_NAME).read_bytes()
+    monkeypatch.setattr(onboard.os, "replace", lambda s, d: (_ for _ in ()).throw(PermissionError(5, "denied")))
+    monkeypatch.setattr(onboard.time, "sleep", lambda s: None)
+    with pytest.raises(pager.PagerError, match="held open"):
+        onboard.set_options(tmp_path, "onboard", {"self_join": "off"})
+    assert (tmp_path / pager.CONFIG_NAME).read_bytes() == before
+    assert not list(tmp_path.glob("*.tmp"))

@@ -173,7 +173,8 @@ def draw_chat(canvas: tk.Canvas, chat: dict, width: int, now: dt.datetime | None
     """The whole conversation onto `canvas`; returns the height used."""
     canvas.delete("all")
     rows = chat["messages"]
-    group = chat["kind"] == "cluster" or len({m["from"] for m in rows if not m["mine"]}) > 1
+    # a Nest chat is a group too: any of that repo's agents may write, so each message says who (R114)
+    group = chat["kind"] in ("cluster", "nest") or len({m["from"] for m in rows if not m["mine"]}) > 1
     max_w = max(160, min(420, int(width * 0.66)))
     avatar_r = 18 if touch_mode() else 14  # R112: a finger-sized avatar to tap (R113)
     left = 14 + ((2 * avatar_r + 6) if group else 0)
@@ -339,13 +340,14 @@ class MessagesWindow:
                 return
             if self._sig is not None and self._sig[0] != sig[0]:
                 self.current, self.member = None, None  # another project: its own chats, not the last one's
-            self.convs = pager_chat.conversations(root)
             config = pager.load_config(root)
+            msgs = pager_chat.all_messages(root, config)  # read once: the list and the open chat share it
+            self.convs = pager_chat.conversations(root, msgs)
             names = [a for a in sorted(config["slots"]) if a not in pager.RESERVED]
-            self.new_combo.configure(values=sorted(config["clusters"]) + names)
+            self.new_combo.configure(values=sorted(config["clusters"]) + names + _nest_targets(config))
             if self.current is None and self.convs:
                 self.current = self.convs[0]["key"]
-            self.chat = pager_chat.conversation(root, self.current) if self.current else None
+            self.chat = pager_chat.conversation(root, self.current, msgs) if self.current else None
             self._sig = sig  # only once read: a failed read is tried again on the next tick
         except (pager.PagerError, OSError) as exc:
             self._error.set(str(exc))
@@ -383,7 +385,8 @@ class MessagesWindow:
         now = dt.datetime.now().astimezone()
         current = self.chat["key"] if self.chat else self.current
         for conv in self.convs:
-            chosen = conv["key"] == current
+            # a Nest chat opened at one of its clusters (nest:<peer>:<cluster>) is still that Nest's row
+            chosen = conv["key"] == current or (current or "").startswith(conv["key"] + ":")
             if chosen:
                 c.create_polygon(rounded_rect(8, y, width - 8, y + 64, 10), smooth=True, fill=MINE, outline="")
             ink, sub = (ON_MINE, ON_MINE) if chosen else (INK, SUBTLE)
@@ -570,6 +573,21 @@ class MessagesWindow:
         self.select(out["conv"])  # clears the old error, so the note on this send is set after it
         if out["skipped"]:
             self._error.set(f"Not delivered to: {', '.join(s['slot'] for s in out['skipped'])}")
+
+
+def _nest_targets(config: dict) -> list[str]:
+    """New message targets in linked Nests (R114): each Nest (its gateway), then each of its clusters."""
+    from hive_planner import pager
+
+    out = []
+    for peer, row in sorted(config["nests"].items()):
+        out.append(peer)
+        try:
+            remote = pager.load_config(Path(row["root"]))
+        except (pager.PagerError, OSError):
+            continue  # unreachable: its name still opens the chat, which says why it cannot be written to
+        out += [f"{peer}:{name}" for name in sorted(remote["clusters"])]
+    return out
 
 
 def open_messages(app, key: str | None = None) -> MessagesWindow:
