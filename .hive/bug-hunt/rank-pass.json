@@ -1,197 +1,49 @@
 {
   "opened": [
-    "src/hive_planner/vendor_templates/continual-learning/hooks/hive_notify.py",
-    "src/hive_planner/implementation_loop.py",
-    "dist/HivePlannerPortable/_internal/hive_planner/vendor_templates/continual-learning/hooks/hive_notify.py",
-    "dist/HivePlannerPortable/_internal/pymupdf/__main__.py"
+    "code-improvements/personaplex-migrate/moshi/moshi/modules/seanet.py",
+    "code-improvements/personaplex-migrate/moshi/moshi/models/lm.py"
   ],
   "queue": [
     {
-      "file": "vendor/spec-kit/src/specify_cli/_console.py",
+      "file": "src/hive_planner/implementation_loop.py",
       "signals": {
-        "recent_fix_commits": 0.0,
+        "recent_fix_commits": 1.0,
         "thin_test": 0.0,
         "wiring_hop": 1.0,
         "dead_setting": 0.0,
         "reverted": 0.0,
         "split_stores": 0.0
       },
-      "score": 20.4359,
-      "findings": 1,
-      "lines": 248,
-      "likelihood": 17.664681973035314,
-      "attribution": {
-        "attribution_version": 1,
-        "mode": "rank",
-        "six_signal": {
-          "recent_fix_commits": -0.0,
-          "thin_test": 0.0,
-          "wiring_hop": 1.503941352231641,
-          "dead_setting": 0.0,
-          "reverted": 0.0,
-          "split_stores": 0.0,
-          "total": 1.503941352231641
-        },
-        "detector_trust": 1.2732537858706885,
-        "place": 0.1904902828573942,
-        "likelihood": 17.664681973035314,
-        "exploration": 0.25,
-        "raw_activity_total": 2.9676854209597234,
-        "raw_surface_total": 20.63236739399504,
-        "exploit_score": 20.185900356540017,
-        "final_score": 20.435900356540017,
-        "top": [
-          "likelihood",
-          "wiring_hop",
-          "detector_trust",
-          "exploration",
-          "place",
-          "dead_setting",
-          "recent_fix_commits",
-          "reverted",
-          "split_stores",
-          "thin_test"
-        ],
-        "file": "vendor/spec-kit/src/specify_cli/_console.py"
-      }
-    },
-    {
-      "file": "vendor/spec-kit/src/specify_cli/_assets.py",
-      "signals": {
-        "recent_fix_commits": 0.0,
-        "thin_test": 0.0,
-        "wiring_hop": 1.0,
-        "dead_setting": 0.0,
-        "reverted": 0.0,
-        "split_stores": 0.0
-      },
-      "score": 20.390468,
-      "findings": 1,
-      "lines": 122,
-      "likelihood": 17.61924964872823,
-      "attribution": {
-        "attribution_version": 1,
-        "mode": "rank",
-        "six_signal": {
-          "recent_fix_commits": -0.0,
-          "thin_test": 0.0,
-          "wiring_hop": 1.503941352231641,
-          "dead_setting": 0.0,
-          "reverted": 0.0,
-          "split_stores": 0.0,
-          "total": 1.503941352231641
-        },
-        "detector_trust": 1.2732537858706885,
-        "place": 0.1904902828573942,
-        "likelihood": 17.61924964872823,
-        "exploration": 0.25,
-        "raw_activity_total": 2.9676854209597234,
-        "raw_surface_total": 20.586935069687954,
-        "exploit_score": 20.14046803223293,
-        "final_score": 20.39046803223293,
-        "top": [
-          "likelihood",
-          "wiring_hop",
-          "detector_trust",
-          "exploration",
-          "place",
-          "dead_setting",
-          "recent_fix_commits",
-          "reverted",
-          "split_stores",
-          "thin_test"
-        ],
-        "file": "vendor/spec-kit/src/specify_cli/_assets.py"
-      }
-    },
-    {
-      "file": "vendor/spec-kit/src/specify_cli/presets/__init__.py",
-      "signals": {
-        "recent_fix_commits": 0.0,
-        "thin_test": 0.0,
-        "wiring_hop": 0.0,
-        "dead_setting": 0.0,
-        "reverted": 0.0,
-        "split_stores": 0.0
-      },
-      "score": 20.036875,
+      "score": 20.82668,
       "findings": 3,
-      "lines": 3309,
-      "likelihood": 18.38514697855439,
+      "lines": 2977,
+      "recovery_lens": "ui-event",
+      "likelihood": 18.384999067644046,
       "attribution": {
         "attribution_version": 1,
         "mode": "rank",
         "six_signal": {
-          "recent_fix_commits": -0.0,
+          "recent_fix_commits": 0.7342553406070739,
           "thin_test": 0.0,
-          "wiring_hop": 0.0,
+          "wiring_hop": 1.292334644696277,
           "dead_setting": 0.0,
           "reverted": 0.0,
           "split_stores": 0.0,
-          "total": 0.0
+          "total": 2.026589985303351
         },
-        "detector_trust": 1.2732537858706885,
-        "place": 0.1904902828573942,
-        "likelihood": 18.38514697855439,
-        "exploration": 0.25,
-        "raw_activity_total": 1.4637440687280827,
-        "raw_surface_total": 19.84889104728247,
-        "exploit_score": 19.786874523588917,
-        "final_score": 20.036874523588917,
+        "detector_trust": 0.7846905392438985,
+        "place": 0.01926459828967947,
+        "likelihood": 18.384999067644046,
+        "exploration": 0.004911161161161161,
+        "raw_activity_total": 2.8305451228369285,
+        "raw_surface_total": 21.215544190480973,
+        "exploit_score": 20.821768933617925,
+        "final_score": 20.826680094779086,
         "top": [
           "likelihood",
-          "detector_trust",
-          "exploration",
-          "place",
-          "dead_setting",
-          "recent_fix_commits",
-          "reverted",
-          "split_stores",
-          "thin_test",
-          "wiring_hop"
-        ],
-        "file": "vendor/spec-kit/src/specify_cli/presets/__init__.py"
-      }
-    },
-    {
-      "file": "src/hive_planner/launcher/app.py",
-      "signals": {
-        "recent_fix_commits": 5.0,
-        "thin_test": 0.0,
-        "wiring_hop": 1.0,
-        "dead_setting": 0.0,
-        "reverted": 0.0,
-        "split_stores": 0.0
-      },
-      "score": 19.889714,
-      "findings": 2,
-      "lines": 8019,
-      "likelihood": 18.09824485348768,
-      "attribution": {
-        "attribution_version": 1,
-        "mode": "rank",
-        "six_signal": {
-          "recent_fix_commits": -1.744038329709483,
-          "thin_test": 0.0,
-          "wiring_hop": 1.503941352231641,
-          "dead_setting": 0.0,
-          "reverted": 0.0,
-          "split_stores": 0.0,
-          "total": -0.2400969774778421
-        },
-        "detector_trust": 1.2732537858706885,
-        "place": 0.8903189202933081,
-        "likelihood": 18.09824485348768,
-        "exploration": 0.003711711711711712,
-        "raw_activity_total": 1.9234757286861544,
-        "raw_surface_total": 20.021720582173835,
-        "exploit_score": 19.88600181000251,
-        "final_score": 19.889713521714224,
-        "top": [
-          "likelihood",
-          "recent_fix_commits",
           "wiring_hop",
           "detector_trust",
+          "recent_fix_commits",
           "place",
           "exploration",
           "dead_setting",
@@ -199,43 +51,94 @@
           "split_stores",
           "thin_test"
         ],
-        "file": "src/hive_planner/launcher/app.py"
+        "file": "src/hive_planner/implementation_loop.py"
+      }
+    },
+    {
+      "file": "src/hive_planner/voice_moshi.py",
+      "signals": {
+        "recent_fix_commits": 0.0,
+        "thin_test": 0.0,
+        "wiring_hop": 1.0,
+        "dead_setting": 1.0,
+        "reverted": 0.0,
+        "split_stores": 0.0
+      },
+      "score": 20.69921,
+      "findings": 3,
+      "lines": 1792,
+      "recovery_lens": "ui-event",
+      "likelihood": 18.384013959596757,
+      "attribution": {
+        "attribution_version": 1,
+        "mode": "rank",
+        "six_signal": {
+          "recent_fix_commits": 0.0,
+          "thin_test": 0.0,
+          "wiring_hop": 1.292334644696277,
+          "dead_setting": 0.48381464406346825,
+          "reverted": 0.0,
+          "split_stores": 0.0,
+          "total": 1.7761492887597452
+        },
+        "detector_trust": 0.7846905392438985,
+        "place": 0.01926459828967947,
+        "likelihood": 18.384013959596757,
+        "exploration": 0.04194819819819819,
+        "raw_activity_total": 2.5801044262933233,
+        "raw_surface_total": 20.96411838589008,
+        "exploit_score": 20.657262172901927,
+        "final_score": 20.699210371100126,
+        "top": [
+          "likelihood",
+          "wiring_hop",
+          "detector_trust",
+          "dead_setting",
+          "exploration",
+          "place",
+          "recent_fix_commits",
+          "reverted",
+          "split_stores",
+          "thin_test"
+        ],
+        "file": "src/hive_planner/voice_moshi.py"
       }
     },
     {
       "file": "src/hive_planner/bug_hunt.py",
       "signals": {
-        "recent_fix_commits": 7.0,
+        "recent_fix_commits": 4.0,
         "thin_test": 0.0,
         "wiring_hop": 1.0,
         "dead_setting": 0.0,
         "reverted": 0.0,
         "split_stores": 0.0
       },
-      "score": 19.259007,
+      "score": 20.659202,
       "findings": 1,
-      "lines": 3582,
-      "likelihood": 17.692234015636288,
+      "lines": 3831,
+      "recovery_lens": "ui-event",
+      "likelihood": 17.692310953731614,
       "attribution": {
         "attribution_version": 1,
         "mode": "rank",
         "six_signal": {
-          "recent_fix_commits": -2.0240583713182634,
+          "recent_fix_commits": 1.7048881041766544,
           "thin_test": 0.0,
-          "wiring_hop": 1.503941352231641,
+          "wiring_hop": 1.292334644696277,
           "dead_setting": 0.0,
           "reverted": 0.0,
           "split_stores": 0.0,
-          "total": -0.5201170190866224
+          "total": 2.9972227488729315
         },
-        "detector_trust": 1.2732537858706885,
-        "place": 0.8903189202933081,
-        "likelihood": 17.692234015636288,
-        "exploration": 0.009948717948717949,
-        "raw_activity_total": 1.643455687077374,
-        "raw_surface_total": 19.335689702713662,
-        "exploit_score": 19.249057937163712,
-        "final_score": 19.25900665511243,
+        "detector_trust": 0.7846905392438985,
+        "place": 0.01926459828967947,
+        "likelihood": 17.692310953731614,
+        "exploration": 0.007225975975975975,
+        "raw_activity_total": 3.8011778864065096,
+        "raw_surface_total": 21.493488840138124,
+        "exploit_score": 20.651976296626245,
+        "final_score": 20.659202272602222,
         "top": [
           "likelihood",
           "recent_fix_commits",
@@ -252,1669 +155,353 @@
       }
     },
     {
-      "file": "src/hive_planner/launcher/__main__.py",
+      "file": "src/hive_planner/launcher/app.py",
       "signals": {
-        "recent_fix_commits": 0.0,
-        "thin_test": 1.0,
-        "wiring_hop": 0.0,
+        "recent_fix_commits": 1.0,
+        "thin_test": 0.0,
+        "wiring_hop": 1.0,
         "dead_setting": 0.0,
         "reverted": 0.0,
         "split_stores": 0.0
       },
-      "score": 7.849653,
-      "findings": 0,
-      "lines": 119,
-      "likelihood": 4.9221217748116946,
+      "score": 20.53832,
+      "findings": 2,
+      "lines": 8956,
+      "recovery_lens": "ui-event",
+      "likelihood": 18.098292161791814,
       "attribution": {
         "attribution_version": 1,
         "mode": "rank",
         "six_signal": {
-          "recent_fix_commits": -0.0,
-          "thin_test": 2.751770082693268,
-          "wiring_hop": 0.0,
+          "recent_fix_commits": 0.7342553406070739,
+          "thin_test": 0.0,
+          "wiring_hop": 1.292334644696277,
           "dead_setting": 0.0,
           "reverted": 0.0,
           "split_stores": 0.0,
-          "total": 2.751770082693268
+          "total": 2.026589985303351
         },
-        "detector_trust": 0.0,
-        "place": 0.8903189202933081,
-        "likelihood": 4.9221217748116946,
-        "exploration": 0.041999999999999996,
-        "raw_activity_total": 3.642089002986576,
-        "raw_surface_total": 8.56421077779827,
-        "exploit_score": 7.807653068711686,
-        "final_score": 7.849653068711686,
+        "detector_trust": 0.7846905392438985,
+        "place": 0.01926459828967947,
+        "likelihood": 18.098292161791814,
+        "exploration": 0.0032577220077220077,
+        "raw_activity_total": 2.8305451228369285,
+        "raw_surface_total": 20.92883728462874,
+        "exploit_score": 20.535062027765694,
+        "final_score": 20.538319749773414,
         "top": [
           "likelihood",
-          "thin_test",
+          "wiring_hop",
+          "detector_trust",
+          "recent_fix_commits",
           "place",
           "exploration",
           "dead_setting",
-          "detector_trust",
-          "recent_fix_commits",
           "reverted",
           "split_stores",
-          "wiring_hop"
+          "thin_test"
         ],
-        "file": "src/hive_planner/launcher/__main__.py"
+        "file": "src/hive_planner/launcher/app.py"
       }
     },
     {
-      "file": "vendor/spec-kit/src/specify_cli/workflows/catalog.py",
+      "file": "src/hive_planner/launcher/agent_control.py",
       "signals": {
         "recent_fix_commits": 0.0,
-        "thin_test": 1.0,
-        "wiring_hop": 0.0,
+        "thin_test": 0.0,
+        "wiring_hop": 1.0,
         "dead_setting": 0.0,
         "reverted": 0.0,
         "split_stores": 0.0
       },
-      "score": 7.751799,
-      "findings": 0,
-      "lines": 1200,
-      "likelihood": 4.9959662706258285,
+      "score": 20.059162,
+      "findings": 2,
+      "lines": 897,
+      "recovery_lens": "ui-event",
+      "likelihood": 18.093866186420776,
       "attribution": {
         "attribution_version": 1,
         "mode": "rank",
         "six_signal": {
-          "recent_fix_commits": -0.0,
-          "thin_test": 2.751770082693268,
-          "wiring_hop": 0.0,
+          "recent_fix_commits": 0.0,
+          "thin_test": 0.0,
+          "wiring_hop": 1.292334644696277,
           "dead_setting": 0.0,
           "reverted": 0.0,
           "split_stores": 0.0,
-          "total": 2.751770082693268
+          "total": 1.292334644696277
         },
-        "detector_trust": 0.0,
-        "place": 0.1904902828573942,
-        "likelihood": 4.9959662706258285,
-        "exploration": 0.25,
-        "raw_activity_total": 2.942260365550662,
-        "raw_surface_total": 7.93822663617649,
-        "exploit_score": 7.501799130386274,
-        "final_score": 7.751799130386274,
+        "detector_trust": 0.7846905392438985,
+        "place": 0.01926459828967947,
+        "likelihood": 18.093866186420776,
+        "exploration": 0.04194819819819819,
+        "raw_activity_total": 2.0962897822298547,
+        "raw_surface_total": 20.19015596865063,
+        "exploit_score": 20.01721425260217,
+        "final_score": 20.05916245080037,
         "top": [
           "likelihood",
-          "thin_test",
+          "wiring_hop",
+          "detector_trust",
           "exploration",
           "place",
           "dead_setting",
-          "detector_trust",
           "recent_fix_commits",
           "reverted",
           "split_stores",
-          "wiring_hop"
+          "thin_test"
         ],
-        "file": "vendor/spec-kit/src/specify_cli/workflows/catalog.py"
+        "file": "src/hive_planner/launcher/agent_control.py"
       }
     },
     {
-      "file": "vendor/spec-kit/src/specify_cli/agents.py",
+      "file": "src/hive_planner/voice_personaplex_prefill_abort.py",
       "signals": {
         "recent_fix_commits": 0.0,
-        "thin_test": 1.0,
-        "wiring_hop": 0.0,
+        "thin_test": 0.0,
+        "wiring_hop": 1.0,
         "dead_setting": 0.0,
         "reverted": 0.0,
         "split_stores": 0.0
       },
-      "score": 7.751075,
-      "findings": 0,
-      "lines": 1186,
-      "likelihood": 4.995242197020758,
+      "score": 19.904208,
+      "findings": 2,
+      "lines": 64,
+      "recovery_lens": "ui-event",
+      "likelihood": 17.918078222744807,
       "attribution": {
         "attribution_version": 1,
         "mode": "rank",
         "six_signal": {
-          "recent_fix_commits": -0.0,
-          "thin_test": 2.751770082693268,
-          "wiring_hop": 0.0,
+          "recent_fix_commits": 0.0,
+          "thin_test": 0.0,
+          "wiring_hop": 1.292334644696277,
           "dead_setting": 0.0,
           "reverted": 0.0,
           "split_stores": 0.0,
-          "total": 2.751770082693268
+          "total": 1.292334644696277
         },
-        "detector_trust": 0.0,
-        "place": 0.1904902828573942,
-        "likelihood": 4.995242197020758,
-        "exploration": 0.25,
-        "raw_activity_total": 2.942260365550662,
-        "raw_surface_total": 7.93750256257142,
-        "exploit_score": 7.501075056781204,
-        "final_score": 7.751075056781204,
+        "detector_trust": 0.7846905392438985,
+        "place": 0.01926459828967947,
+        "likelihood": 17.918078222744807,
+        "exploration": 0.06278153153153153,
+        "raw_activity_total": 2.0962897822298547,
+        "raw_surface_total": 20.014368004974664,
+        "exploit_score": 19.8414262889262,
+        "final_score": 19.90420782045773,
         "top": [
           "likelihood",
-          "thin_test",
+          "wiring_hop",
+          "detector_trust",
           "exploration",
           "place",
           "dead_setting",
-          "detector_trust",
           "recent_fix_commits",
           "reverted",
           "split_stores",
-          "wiring_hop"
+          "thin_test"
         ],
-        "file": "vendor/spec-kit/src/specify_cli/agents.py"
+        "file": "src/hive_planner/voice_personaplex_prefill_abort.py"
       }
     },
     {
-      "file": "vendor/spec-kit/src/specify_cli/workflows/engine.py",
+      "file": "src/hive_planner/voice_audio_inspect.py",
       "signals": {
         "recent_fix_commits": 0.0,
-        "thin_test": 1.0,
-        "wiring_hop": 0.0,
+        "thin_test": 0.0,
+        "wiring_hop": 1.0,
         "dead_setting": 0.0,
         "reverted": 0.0,
         "split_stores": 0.0
       },
-      "score": 7.750548,
-      "findings": 0,
-      "lines": 1066,
-      "likelihood": 4.994714941219956,
+      "score": 19.726177,
+      "findings": 1,
+      "lines": 336,
+      "recovery_lens": "ui-event",
+      "likelihood": 17.67754764397914,
       "attribution": {
         "attribution_version": 1,
         "mode": "rank",
         "six_signal": {
-          "recent_fix_commits": -0.0,
-          "thin_test": 2.751770082693268,
-          "wiring_hop": 0.0,
+          "recent_fix_commits": 0.0,
+          "thin_test": 0.0,
+          "wiring_hop": 1.292334644696277,
           "dead_setting": 0.0,
           "reverted": 0.0,
           "split_stores": 0.0,
-          "total": 2.751770082693268
+          "total": 1.292334644696277
         },
-        "detector_trust": 0.0,
-        "place": 0.1904902828573942,
-        "likelihood": 4.994714941219956,
-        "exploration": 0.25,
-        "raw_activity_total": 2.942260365550662,
-        "raw_surface_total": 7.936975306770618,
-        "exploit_score": 7.500547800980401,
-        "final_score": 7.750547800980401,
+        "detector_trust": 0.7846905392438985,
+        "place": 0.01926459828967947,
+        "likelihood": 17.67754764397914,
+        "exploration": 0.12528153153153154,
+        "raw_activity_total": 2.0962897822298547,
+        "raw_surface_total": 19.773837426208992,
+        "exploit_score": 19.600895710160533,
+        "final_score": 19.726177241692064,
         "top": [
           "likelihood",
-          "thin_test",
+          "wiring_hop",
+          "detector_trust",
           "exploration",
           "place",
           "dead_setting",
-          "detector_trust",
           "recent_fix_commits",
           "reverted",
           "split_stores",
-          "wiring_hop"
+          "thin_test"
         ],
-        "file": "vendor/spec-kit/src/specify_cli/workflows/engine.py"
+        "file": "src/hive_planner/voice_audio_inspect.py"
       }
     },
     {
-      "file": "vendor/spec-kit/src/specify_cli/integrations/catalog.py",
+      "file": "src/hive_planner/voice_tts.py",
       "signals": {
         "recent_fix_commits": 0.0,
-        "thin_test": 1.0,
-        "wiring_hop": 0.0,
+        "thin_test": 0.0,
+        "wiring_hop": 1.0,
         "dead_setting": 0.0,
         "reverted": 0.0,
         "split_stores": 0.0
       },
-      "score": 7.749363,
-      "findings": 0,
-      "lines": 816,
-      "likelihood": 4.993530069600501,
+      "score": 19.647358,
+      "findings": 1,
+      "lines": 223,
+      "recovery_lens": "ui-event",
+      "likelihood": 17.661228530892974,
       "attribution": {
         "attribution_version": 1,
         "mode": "rank",
         "six_signal": {
-          "recent_fix_commits": -0.0,
-          "thin_test": 2.751770082693268,
-          "wiring_hop": 0.0,
+          "recent_fix_commits": 0.0,
+          "thin_test": 0.0,
+          "wiring_hop": 1.292334644696277,
           "dead_setting": 0.0,
           "reverted": 0.0,
           "split_stores": 0.0,
-          "total": 2.751770082693268
+          "total": 1.292334644696277
         },
-        "detector_trust": 0.0,
-        "place": 0.1904902828573942,
-        "likelihood": 4.993530069600501,
-        "exploration": 0.25,
-        "raw_activity_total": 2.942260365550662,
-        "raw_surface_total": 7.935790435151163,
-        "exploit_score": 7.499362929360947,
-        "final_score": 7.749362929360947,
+        "detector_trust": 0.7846905392438985,
+        "place": 0.01926459828967947,
+        "likelihood": 17.661228530892974,
+        "exploration": 0.06278153153153153,
+        "raw_activity_total": 2.0962897822298547,
+        "raw_surface_total": 19.75751831312283,
+        "exploit_score": 19.584576597074367,
+        "final_score": 19.647358128605898,
         "top": [
           "likelihood",
-          "thin_test",
+          "wiring_hop",
+          "detector_trust",
           "exploration",
           "place",
           "dead_setting",
-          "detector_trust",
           "recent_fix_commits",
           "reverted",
           "split_stores",
-          "wiring_hop"
+          "thin_test"
         ],
-        "file": "vendor/spec-kit/src/specify_cli/integrations/catalog.py"
+        "file": "src/hive_planner/voice_tts.py"
       }
     },
     {
-      "file": "src/hive_planner/frozen_entry.py",
+      "file": "src/hive_planner/vendor_templates/continual-learning/hooks/hive_notify.py",
       "signals": {
         "recent_fix_commits": 0.0,
-        "thin_test": 1.0,
-        "wiring_hop": 0.0,
+        "thin_test": 0.0,
+        "wiring_hop": 1.0,
         "dead_setting": 0.0,
         "reverted": 0.0,
         "split_stores": 0.0
       },
-      "score": 7.735299,
-      "findings": 0,
-      "lines": 34,
-      "likelihood": 4.724434380916389,
+      "score": 19.599821,
+      "findings": 1,
+      "lines": 286,
+      "recovery_lens": "ui-event",
+      "likelihood": 17.66785807564264,
       "attribution": {
         "attribution_version": 1,
         "mode": "rank",
         "six_signal": {
-          "recent_fix_commits": -0.0,
-          "thin_test": 2.751770082693268,
-          "wiring_hop": 0.0,
+          "recent_fix_commits": 0.0,
+          "thin_test": 0.0,
+          "wiring_hop": 1.292334644696277,
           "dead_setting": 0.0,
           "reverted": 0.0,
           "split_stores": 0.0,
-          "total": 2.751770082693268
+          "total": 1.292334644696277
         },
-        "detector_trust": 0.0,
-        "place": 0.8903189202933081,
-        "likelihood": 4.724434380916389,
-        "exploration": 0.12533333333333332,
-        "raw_activity_total": 3.642089002986576,
-        "raw_surface_total": 8.366523383902965,
-        "exploit_score": 7.60996567481638,
-        "final_score": 7.735299008149714,
+        "detector_trust": 0.7846905392438985,
+        "place": 0.01926459828967947,
+        "likelihood": 17.66785807564264,
+        "exploration": 0.008614864864864865,
+        "raw_activity_total": 2.0962897822298547,
+        "raw_surface_total": 19.764147857872494,
+        "exploit_score": 19.591206141824035,
+        "final_score": 19.5998210066889,
         "top": [
           "likelihood",
-          "thin_test",
+          "wiring_hop",
+          "detector_trust",
           "place",
           "exploration",
           "dead_setting",
-          "detector_trust",
           "recent_fix_commits",
           "reverted",
           "split_stores",
-          "wiring_hop"
+          "thin_test"
         ],
-        "file": "src/hive_planner/frozen_entry.py"
+        "file": "src/hive_planner/vendor_templates/continual-learning/hooks/hive_notify.py"
       }
     },
     {
-      "file": "vendor/cursor-plugins/continual-learning/hooks/continual-learning-stop.py",
+      "file": "src/hive_planner/launcher/voice_panel_controller.py",
       "signals": {
         "recent_fix_commits": 0.0,
-        "thin_test": 1.0,
+        "thin_test": 0.0,
         "wiring_hop": 0.0,
         "dead_setting": 0.0,
         "reverted": 0.0,
         "split_stores": 0.0
       },
-      "score": 7.71954,
-      "findings": 0,
-      "lines": 213,
-      "likelihood": 4.963707477609102,
+      "score": 18.607884,
+      "findings": 1,
+      "lines": 1236,
+      "recovery_lens": "ui-event",
+      "likelihood": 17.68930042019484,
       "attribution": {
         "attribution_version": 1,
         "mode": "rank",
         "six_signal": {
-          "recent_fix_commits": -0.0,
-          "thin_test": 2.751770082693268,
+          "recent_fix_commits": 0.0,
+          "thin_test": 0.0,
           "wiring_hop": 0.0,
           "dead_setting": 0.0,
           "reverted": 0.0,
           "split_stores": 0.0,
-          "total": 2.751770082693268
+          "total": 0.0
         },
-        "detector_trust": 0.0,
-        "place": 0.1904902828573942,
-        "likelihood": 4.963707477609102,
-        "exploration": 0.25,
-        "raw_activity_total": 2.942260365550662,
-        "raw_surface_total": 7.905967843159764,
-        "exploit_score": 7.469540337369548,
-        "final_score": 7.719540337369548,
+        "detector_trust": 0.7846905392438985,
+        "place": 0.01926459828967947,
+        "likelihood": 17.68930042019484,
+        "exploration": 0.12528153153153154,
+        "raw_activity_total": 0.8039551375335781,
+        "raw_surface_total": 18.493255557728418,
+        "exploit_score": 18.48260201535371,
+        "final_score": 18.60788354688524,
         "top": [
           "likelihood",
-          "thin_test",
+          "detector_trust",
           "exploration",
           "place",
           "dead_setting",
-          "detector_trust",
           "recent_fix_commits",
           "reverted",
           "split_stores",
-          "wiring_hop"
-        ],
-        "file": "vendor/cursor-plugins/continual-learning/hooks/continual-learning-stop.py"
-      }
-    },
-    {
-      "file": "vendor/spec-kit/src/specify_cli/catalogs.py",
-      "signals": {
-        "recent_fix_commits": 0.0,
-        "thin_test": 1.0,
-        "wiring_hop": 0.0,
-        "dead_setting": 0.0,
-        "reverted": 0.0,
-        "split_stores": 0.0
-      },
-      "score": 7.705728,
-      "findings": 0,
-      "lines": 181,
-      "likelihood": 4.94989513020408,
-      "attribution": {
-        "attribution_version": 1,
-        "mode": "rank",
-        "six_signal": {
-          "recent_fix_commits": -0.0,
-          "thin_test": 2.751770082693268,
-          "wiring_hop": 0.0,
-          "dead_setting": 0.0,
-          "reverted": 0.0,
-          "split_stores": 0.0,
-          "total": 2.751770082693268
-        },
-        "detector_trust": 0.0,
-        "place": 0.1904902828573942,
-        "likelihood": 4.94989513020408,
-        "exploration": 0.25,
-        "raw_activity_total": 2.942260365550662,
-        "raw_surface_total": 7.892155495754742,
-        "exploit_score": 7.455727989964526,
-        "final_score": 7.705727989964526,
-        "top": [
-          "likelihood",
           "thin_test",
-          "exploration",
-          "place",
-          "dead_setting",
-          "detector_trust",
-          "recent_fix_commits",
-          "reverted",
-          "split_stores",
           "wiring_hop"
         ],
-        "file": "vendor/spec-kit/src/specify_cli/catalogs.py"
-      }
-    },
-    {
-      "file": "scripts/sandbox_rank_weights.py",
-      "signals": {
-        "recent_fix_commits": 0.0,
-        "thin_test": 1.0,
-        "wiring_hop": 0.0,
-        "dead_setting": 0.0,
-        "reverted": 0.0,
-        "split_stores": 0.0
-      },
-      "score": 7.676431,
-      "findings": 0,
-      "lines": 567,
-      "likelihood": 4.991224453044513,
-      "attribution": {
-        "attribution_version": 1,
-        "mode": "rank",
-        "six_signal": {
-          "recent_fix_commits": -0.0,
-          "thin_test": 2.751770082693268,
-          "wiring_hop": 0.0,
-          "dead_setting": 0.0,
-          "reverted": 0.0,
-          "split_stores": 0.0,
-          "total": 2.751770082693268
-        },
-        "detector_trust": 0.0,
-        "place": 0.17878382922696617,
-        "likelihood": 4.991224453044513,
-        "exploration": 0.18649893172778523,
-        "raw_activity_total": 2.930553911920234,
-        "raw_surface_total": 7.921778364964747,
-        "exploit_score": 7.48993201248345,
-        "final_score": 7.676430944211235,
-        "top": [
-          "likelihood",
-          "thin_test",
-          "exploration",
-          "place",
-          "dead_setting",
-          "detector_trust",
-          "recent_fix_commits",
-          "reverted",
-          "split_stores",
-          "wiring_hop"
-        ],
-        "file": "scripts/sandbox_rank_weights.py"
-      }
-    },
-    {
-      "file": "scripts/gan-loop/_flagged_line_fix.py",
-      "signals": {
-        "recent_fix_commits": 0.0,
-        "thin_test": 1.0,
-        "wiring_hop": 0.0,
-        "dead_setting": 0.0,
-        "reverted": 0.0,
-        "split_stores": 0.0
-      },
-      "score": 7.665551,
-      "findings": 0,
-      "lines": 270,
-      "likelihood": 4.9803443886116625,
-      "attribution": {
-        "attribution_version": 1,
-        "mode": "rank",
-        "six_signal": {
-          "recent_fix_commits": -0.0,
-          "thin_test": 2.751770082693268,
-          "wiring_hop": 0.0,
-          "dead_setting": 0.0,
-          "reverted": 0.0,
-          "split_stores": 0.0,
-          "total": 2.751770082693268
-        },
-        "detector_trust": 0.0,
-        "place": 0.17878382922696617,
-        "likelihood": 4.9803443886116625,
-        "exploration": 0.18649893172778523,
-        "raw_activity_total": 2.930553911920234,
-        "raw_surface_total": 7.910898300531897,
-        "exploit_score": 7.4790519480506,
-        "final_score": 7.665550879778385,
-        "top": [
-          "likelihood",
-          "thin_test",
-          "exploration",
-          "place",
-          "dead_setting",
-          "detector_trust",
-          "recent_fix_commits",
-          "reverted",
-          "split_stores",
-          "wiring_hop"
-        ],
-        "file": "scripts/gan-loop/_flagged_line_fix.py"
-      }
-    },
-    {
-      "file": "vendor/spec-kit/src/specify_cli/authentication/azure_devops.py",
-      "signals": {
-        "recent_fix_commits": 0.0,
-        "thin_test": 1.0,
-        "wiring_hop": 0.0,
-        "dead_setting": 0.0,
-        "reverted": 0.0,
-        "split_stores": 0.0
-      },
-      "score": 7.661316,
-      "findings": 0,
-      "lines": 118,
-      "likelihood": 4.905482663122308,
-      "attribution": {
-        "attribution_version": 1,
-        "mode": "rank",
-        "six_signal": {
-          "recent_fix_commits": -0.0,
-          "thin_test": 2.751770082693268,
-          "wiring_hop": 0.0,
-          "dead_setting": 0.0,
-          "reverted": 0.0,
-          "split_stores": 0.0,
-          "total": 2.751770082693268
-        },
-        "detector_trust": 0.0,
-        "place": 0.1904902828573942,
-        "likelihood": 4.905482663122308,
-        "exploration": 0.25,
-        "raw_activity_total": 2.942260365550662,
-        "raw_surface_total": 7.84774302867297,
-        "exploit_score": 7.411315522882754,
-        "final_score": 7.661315522882754,
-        "top": [
-          "likelihood",
-          "thin_test",
-          "exploration",
-          "place",
-          "dead_setting",
-          "detector_trust",
-          "recent_fix_commits",
-          "reverted",
-          "split_stores",
-          "wiring_hop"
-        ],
-        "file": "vendor/spec-kit/src/specify_cli/authentication/azure_devops.py"
-      }
-    },
-    {
-      "file": "vendor/spec-kit/src/specify_cli/bundler/services/catalog_stack.py",
-      "signals": {
-        "recent_fix_commits": 0.0,
-        "thin_test": 1.0,
-        "wiring_hop": 0.0,
-        "dead_setting": 0.0,
-        "reverted": 0.0,
-        "split_stores": 0.0
-      },
-      "score": 7.655009,
-      "findings": 0,
-      "lines": 115,
-      "likelihood": 4.899176145637593,
-      "attribution": {
-        "attribution_version": 1,
-        "mode": "rank",
-        "six_signal": {
-          "recent_fix_commits": -0.0,
-          "thin_test": 2.751770082693268,
-          "wiring_hop": 0.0,
-          "dead_setting": 0.0,
-          "reverted": 0.0,
-          "split_stores": 0.0,
-          "total": 2.751770082693268
-        },
-        "detector_trust": 0.0,
-        "place": 0.1904902828573942,
-        "likelihood": 4.899176145637593,
-        "exploration": 0.25,
-        "raw_activity_total": 2.942260365550662,
-        "raw_surface_total": 7.841436511188255,
-        "exploit_score": 7.405009005398039,
-        "final_score": 7.655009005398039,
-        "top": [
-          "likelihood",
-          "thin_test",
-          "exploration",
-          "place",
-          "dead_setting",
-          "detector_trust",
-          "recent_fix_commits",
-          "reverted",
-          "split_stores",
-          "wiring_hop"
-        ],
-        "file": "vendor/spec-kit/src/specify_cli/bundler/services/catalog_stack.py"
-      }
-    },
-    {
-      "file": "scripts/sandbox_rank_emit_unlabeled.py",
-      "signals": {
-        "recent_fix_commits": 0.0,
-        "thin_test": 1.0,
-        "wiring_hop": 0.0,
-        "dead_setting": 0.0,
-        "reverted": 0.0,
-        "split_stores": 0.0
-      },
-      "score": 7.64964,
-      "findings": 0,
-      "lines": 182,
-      "likelihood": 4.9644337423314475,
-      "attribution": {
-        "attribution_version": 1,
-        "mode": "rank",
-        "six_signal": {
-          "recent_fix_commits": -0.0,
-          "thin_test": 2.751770082693268,
-          "wiring_hop": 0.0,
-          "dead_setting": 0.0,
-          "reverted": 0.0,
-          "split_stores": 0.0,
-          "total": 2.751770082693268
-        },
-        "detector_trust": 0.0,
-        "place": 0.17878382922696617,
-        "likelihood": 4.9644337423314475,
-        "exploration": 0.18649893172778523,
-        "raw_activity_total": 2.930553911920234,
-        "raw_surface_total": 7.894987654251682,
-        "exploit_score": 7.463141301770385,
-        "final_score": 7.64964023349817,
-        "top": [
-          "likelihood",
-          "thin_test",
-          "exploration",
-          "place",
-          "dead_setting",
-          "detector_trust",
-          "recent_fix_commits",
-          "reverted",
-          "split_stores",
-          "wiring_hop"
-        ],
-        "file": "scripts/sandbox_rank_emit_unlabeled.py"
-      }
-    },
-    {
-      "file": "scripts/sandbox_rank_gd.py",
-      "signals": {
-        "recent_fix_commits": 0.0,
-        "thin_test": 1.0,
-        "wiring_hop": 0.0,
-        "dead_setting": 0.0,
-        "reverted": 0.0,
-        "split_stores": 0.0
-      },
-      "score": 7.647782,
-      "findings": 0,
-      "lines": 197,
-      "likelihood": 4.962575698806678,
-      "attribution": {
-        "attribution_version": 1,
-        "mode": "rank",
-        "six_signal": {
-          "recent_fix_commits": -0.0,
-          "thin_test": 2.751770082693268,
-          "wiring_hop": 0.0,
-          "dead_setting": 0.0,
-          "reverted": 0.0,
-          "split_stores": 0.0,
-          "total": 2.751770082693268
-        },
-        "detector_trust": 0.0,
-        "place": 0.17878382922696617,
-        "likelihood": 4.962575698806678,
-        "exploration": 0.18649893172778523,
-        "raw_activity_total": 2.930553911920234,
-        "raw_surface_total": 7.893129610726912,
-        "exploit_score": 7.461283258245615,
-        "final_score": 7.6477821899734,
-        "top": [
-          "likelihood",
-          "thin_test",
-          "exploration",
-          "place",
-          "dead_setting",
-          "detector_trust",
-          "recent_fix_commits",
-          "reverted",
-          "split_stores",
-          "wiring_hop"
-        ],
-        "file": "scripts/sandbox_rank_gd.py"
-      }
-    },
-    {
-      "file": "scripts/gan-loop/_split_mlp.py",
-      "signals": {
-        "recent_fix_commits": 0.0,
-        "thin_test": 1.0,
-        "wiring_hop": 0.0,
-        "dead_setting": 0.0,
-        "reverted": 0.0,
-        "split_stores": 0.0
-      },
-      "score": 7.633298,
-      "findings": 0,
-      "lines": 175,
-      "likelihood": 4.948091613514776,
-      "attribution": {
-        "attribution_version": 1,
-        "mode": "rank",
-        "six_signal": {
-          "recent_fix_commits": -0.0,
-          "thin_test": 2.751770082693268,
-          "wiring_hop": 0.0,
-          "dead_setting": 0.0,
-          "reverted": 0.0,
-          "split_stores": 0.0,
-          "total": 2.751770082693268
-        },
-        "detector_trust": 0.0,
-        "place": 0.17878382922696617,
-        "likelihood": 4.948091613514776,
-        "exploration": 0.18649893172778523,
-        "raw_activity_total": 2.930553911920234,
-        "raw_surface_total": 7.87864552543501,
-        "exploit_score": 7.446799172953712,
-        "final_score": 7.633298104681497,
-        "top": [
-          "likelihood",
-          "thin_test",
-          "exploration",
-          "place",
-          "dead_setting",
-          "detector_trust",
-          "recent_fix_commits",
-          "reverted",
-          "split_stores",
-          "wiring_hop"
-        ],
-        "file": "scripts/gan-loop/_split_mlp.py"
-      }
-    },
-    {
-      "file": "scripts/sandbox_rank_hard_negatives.py",
-      "signals": {
-        "recent_fix_commits": 0.0,
-        "thin_test": 1.0,
-        "wiring_hop": 0.0,
-        "dead_setting": 0.0,
-        "reverted": 0.0,
-        "split_stores": 0.0
-      },
-      "score": 7.631323,
-      "findings": 0,
-      "lines": 118,
-      "likelihood": 4.946116249001493,
-      "attribution": {
-        "attribution_version": 1,
-        "mode": "rank",
-        "six_signal": {
-          "recent_fix_commits": -0.0,
-          "thin_test": 2.751770082693268,
-          "wiring_hop": 0.0,
-          "dead_setting": 0.0,
-          "reverted": 0.0,
-          "split_stores": 0.0,
-          "total": 2.751770082693268
-        },
-        "detector_trust": 0.0,
-        "place": 0.17878382922696617,
-        "likelihood": 4.946116249001493,
-        "exploration": 0.18649893172778523,
-        "raw_activity_total": 2.930553911920234,
-        "raw_surface_total": 7.876670160921727,
-        "exploit_score": 7.444823808440431,
-        "final_score": 7.6313227401682155,
-        "top": [
-          "likelihood",
-          "thin_test",
-          "exploration",
-          "place",
-          "dead_setting",
-          "detector_trust",
-          "recent_fix_commits",
-          "reverted",
-          "split_stores",
-          "wiring_hop"
-        ],
-        "file": "scripts/sandbox_rank_hard_negatives.py"
-      }
-    },
-    {
-      "file": "code-improvements/LEITNER/src/leitner_learning/acp_agent/router.py",
-      "signals": {
-        "recent_fix_commits": 0.0,
-        "thin_test": 1.0,
-        "wiring_hop": 0.0,
-        "dead_setting": 0.0,
-        "reverted": 0.0,
-        "split_stores": 0.0
-      },
-      "score": 7.618936,
-      "findings": 0,
-      "lines": 341,
-      "likelihood": 4.982301142203397,
-      "attribution": {
-        "attribution_version": 1,
-        "mode": "rank",
-        "six_signal": {
-          "recent_fix_commits": -0.0,
-          "thin_test": 2.751770082693268,
-          "wiring_hop": 0.0,
-          "dead_setting": 0.0,
-          "reverted": 0.0,
-          "split_stores": 0.0,
-          "total": 2.751770082693268
-        },
-        "detector_trust": 0.0,
-        "place": 0.0,
-        "likelihood": 4.982301142203397,
-        "exploration": 0.25,
-        "raw_activity_total": 2.751770082693268,
-        "raw_surface_total": 7.734071224896665,
-        "exploit_score": 7.368935595703305,
-        "final_score": 7.618935595703305,
-        "top": [
-          "likelihood",
-          "thin_test",
-          "exploration",
-          "dead_setting",
-          "detector_trust",
-          "place",
-          "recent_fix_commits",
-          "reverted",
-          "split_stores",
-          "wiring_hop"
-        ],
-        "file": "code-improvements/LEITNER/src/leitner_learning/acp_agent/router.py"
-      }
-    },
-    {
-      "file": "scripts/gan-loop/_fold_families.py",
-      "signals": {
-        "recent_fix_commits": 0.0,
-        "thin_test": 1.0,
-        "wiring_hop": 0.0,
-        "dead_setting": 0.0,
-        "reverted": 0.0,
-        "split_stores": 0.0
-      },
-      "score": 7.613957,
-      "findings": 0,
-      "lines": 95,
-      "likelihood": 4.928750665231581,
-      "attribution": {
-        "attribution_version": 1,
-        "mode": "rank",
-        "six_signal": {
-          "recent_fix_commits": -0.0,
-          "thin_test": 2.751770082693268,
-          "wiring_hop": 0.0,
-          "dead_setting": 0.0,
-          "reverted": 0.0,
-          "split_stores": 0.0,
-          "total": 2.751770082693268
-        },
-        "detector_trust": 0.0,
-        "place": 0.17878382922696617,
-        "likelihood": 4.928750665231581,
-        "exploration": 0.18649893172778523,
-        "raw_activity_total": 2.930553911920234,
-        "raw_surface_total": 7.859304577151815,
-        "exploit_score": 7.427458224670518,
-        "final_score": 7.613957156398303,
-        "top": [
-          "likelihood",
-          "thin_test",
-          "exploration",
-          "place",
-          "dead_setting",
-          "detector_trust",
-          "recent_fix_commits",
-          "reverted",
-          "split_stores",
-          "wiring_hop"
-        ],
-        "file": "scripts/gan-loop/_fold_families.py"
-      }
-    },
-    {
-      "file": "code-improvements/continuous-thought-machines/data/custom_datasets.py",
-      "signals": {
-        "recent_fix_commits": 0.0,
-        "thin_test": 1.0,
-        "wiring_hop": 0.0,
-        "dead_setting": 0.0,
-        "reverted": 0.0,
-        "split_stores": 0.0
-      },
-      "score": 7.613748,
-      "findings": 0,
-      "lines": 327,
-      "likelihood": 4.9771139760786,
-      "attribution": {
-        "attribution_version": 1,
-        "mode": "rank",
-        "six_signal": {
-          "recent_fix_commits": -0.0,
-          "thin_test": 2.751770082693268,
-          "wiring_hop": 0.0,
-          "dead_setting": 0.0,
-          "reverted": 0.0,
-          "split_stores": 0.0,
-          "total": 2.751770082693268
-        },
-        "detector_trust": 0.0,
-        "place": 0.0,
-        "likelihood": 4.9771139760786,
-        "exploration": 0.25,
-        "raw_activity_total": 2.751770082693268,
-        "raw_surface_total": 7.728884058771868,
-        "exploit_score": 7.363748429578508,
-        "final_score": 7.613748429578508,
-        "top": [
-          "likelihood",
-          "thin_test",
-          "exploration",
-          "dead_setting",
-          "detector_trust",
-          "place",
-          "recent_fix_commits",
-          "reverted",
-          "split_stores",
-          "wiring_hop"
-        ],
-        "file": "code-improvements/continuous-thought-machines/data/custom_datasets.py"
-      }
-    },
-    {
-      "file": "code-improvements/moshi/moshi/moshi/server.py",
-      "signals": {
-        "recent_fix_commits": 0.0,
-        "thin_test": 1.0,
-        "wiring_hop": 0.0,
-        "dead_setting": 0.0,
-        "reverted": 0.0,
-        "split_stores": 0.0
-      },
-      "score": 7.613379,
-      "findings": 0,
-      "lines": 289,
-      "likelihood": 4.97674456297169,
-      "attribution": {
-        "attribution_version": 1,
-        "mode": "rank",
-        "six_signal": {
-          "recent_fix_commits": -0.0,
-          "thin_test": 2.751770082693268,
-          "wiring_hop": 0.0,
-          "dead_setting": 0.0,
-          "reverted": 0.0,
-          "split_stores": 0.0,
-          "total": 2.751770082693268
-        },
-        "detector_trust": 0.0,
-        "place": 0.0,
-        "likelihood": 4.97674456297169,
-        "exploration": 0.25,
-        "raw_activity_total": 2.751770082693268,
-        "raw_surface_total": 7.728514645664958,
-        "exploit_score": 7.3633790164715975,
-        "final_score": 7.6133790164715975,
-        "top": [
-          "likelihood",
-          "thin_test",
-          "exploration",
-          "dead_setting",
-          "detector_trust",
-          "place",
-          "recent_fix_commits",
-          "reverted",
-          "split_stores",
-          "wiring_hop"
-        ],
-        "file": "code-improvements/moshi/moshi/moshi/server.py"
-      }
-    },
-    {
-      "file": "scripts/gan-loop/_split7.py",
-      "signals": {
-        "recent_fix_commits": 0.0,
-        "thin_test": 1.0,
-        "wiring_hop": 0.0,
-        "dead_setting": 0.0,
-        "reverted": 0.0,
-        "split_stores": 0.0
-      },
-      "score": 7.612745,
-      "findings": 0,
-      "lines": 123,
-      "likelihood": 4.927538305988028,
-      "attribution": {
-        "attribution_version": 1,
-        "mode": "rank",
-        "six_signal": {
-          "recent_fix_commits": -0.0,
-          "thin_test": 2.751770082693268,
-          "wiring_hop": 0.0,
-          "dead_setting": 0.0,
-          "reverted": 0.0,
-          "split_stores": 0.0,
-          "total": 2.751770082693268
-        },
-        "detector_trust": 0.0,
-        "place": 0.17878382922696617,
-        "likelihood": 4.927538305988028,
-        "exploration": 0.18649893172778523,
-        "raw_activity_total": 2.930553911920234,
-        "raw_surface_total": 7.858092217908262,
-        "exploit_score": 7.426245865426965,
-        "final_score": 7.61274479715475,
-        "top": [
-          "likelihood",
-          "thin_test",
-          "exploration",
-          "place",
-          "dead_setting",
-          "detector_trust",
-          "recent_fix_commits",
-          "reverted",
-          "split_stores",
-          "wiring_hop"
-        ],
-        "file": "scripts/gan-loop/_split7.py"
-      }
-    },
-    {
-      "file": "code-improvements/moshi-finetune/finetune/data/interleaver.py",
-      "signals": {
-        "recent_fix_commits": 0.0,
-        "thin_test": 1.0,
-        "wiring_hop": 0.0,
-        "dead_setting": 0.0,
-        "reverted": 0.0,
-        "split_stores": 0.0
-      },
-      "score": 7.609604,
-      "findings": 0,
-      "lines": 294,
-      "likelihood": 4.972969102622068,
-      "attribution": {
-        "attribution_version": 1,
-        "mode": "rank",
-        "six_signal": {
-          "recent_fix_commits": -0.0,
-          "thin_test": 2.751770082693268,
-          "wiring_hop": 0.0,
-          "dead_setting": 0.0,
-          "reverted": 0.0,
-          "split_stores": 0.0,
-          "total": 2.751770082693268
-        },
-        "detector_trust": 0.0,
-        "place": 0.0,
-        "likelihood": 4.972969102622068,
-        "exploration": 0.25,
-        "raw_activity_total": 2.751770082693268,
-        "raw_surface_total": 7.724739185315336,
-        "exploit_score": 7.359603556121976,
-        "final_score": 7.609603556121976,
-        "top": [
-          "likelihood",
-          "thin_test",
-          "exploration",
-          "dead_setting",
-          "detector_trust",
-          "place",
-          "recent_fix_commits",
-          "reverted",
-          "split_stores",
-          "wiring_hop"
-        ],
-        "file": "code-improvements/moshi-finetune/finetune/data/interleaver.py"
-      }
-    },
-    {
-      "file": "scripts/gan-loop/_emit_r3.py",
-      "signals": {
-        "recent_fix_commits": 0.0,
-        "thin_test": 1.0,
-        "wiring_hop": 0.0,
-        "dead_setting": 0.0,
-        "reverted": 0.0,
-        "split_stores": 0.0
-      },
-      "score": 7.600056,
-      "findings": 0,
-      "lines": 134,
-      "likelihood": 4.914849773993307,
-      "attribution": {
-        "attribution_version": 1,
-        "mode": "rank",
-        "six_signal": {
-          "recent_fix_commits": -0.0,
-          "thin_test": 2.751770082693268,
-          "wiring_hop": 0.0,
-          "dead_setting": 0.0,
-          "reverted": 0.0,
-          "split_stores": 0.0,
-          "total": 2.751770082693268
-        },
-        "detector_trust": 0.0,
-        "place": 0.17878382922696617,
-        "likelihood": 4.914849773993307,
-        "exploration": 0.18649893172778523,
-        "raw_activity_total": 2.930553911920234,
-        "raw_surface_total": 7.845403685913541,
-        "exploit_score": 7.413557333432244,
-        "final_score": 7.600056265160029,
-        "top": [
-          "likelihood",
-          "thin_test",
-          "exploration",
-          "place",
-          "dead_setting",
-          "detector_trust",
-          "recent_fix_commits",
-          "reverted",
-          "split_stores",
-          "wiring_hop"
-        ],
-        "file": "scripts/gan-loop/_emit_r3.py"
-      }
-    },
-    {
-      "file": "scripts/gan-loop/_scale_909.py",
-      "signals": {
-        "recent_fix_commits": 0.0,
-        "thin_test": 1.0,
-        "wiring_hop": 0.0,
-        "dead_setting": 0.0,
-        "reverted": 0.0,
-        "split_stores": 0.0
-      },
-      "score": 7.569273,
-      "findings": 0,
-      "lines": 102,
-      "likelihood": 4.884066477061313,
-      "attribution": {
-        "attribution_version": 1,
-        "mode": "rank",
-        "six_signal": {
-          "recent_fix_commits": -0.0,
-          "thin_test": 2.751770082693268,
-          "wiring_hop": 0.0,
-          "dead_setting": 0.0,
-          "reverted": 0.0,
-          "split_stores": 0.0,
-          "total": 2.751770082693268
-        },
-        "detector_trust": 0.0,
-        "place": 0.17878382922696617,
-        "likelihood": 4.884066477061313,
-        "exploration": 0.18649893172778523,
-        "raw_activity_total": 2.930553911920234,
-        "raw_surface_total": 7.814620388981547,
-        "exploit_score": 7.382774036500249,
-        "final_score": 7.569272968228034,
-        "top": [
-          "likelihood",
-          "thin_test",
-          "exploration",
-          "place",
-          "dead_setting",
-          "detector_trust",
-          "recent_fix_commits",
-          "reverted",
-          "split_stores",
-          "wiring_hop"
-        ],
-        "file": "scripts/gan-loop/_scale_909.py"
-      }
-    },
-    {
-      "file": "scripts/gan-loop/_add_weak.py",
-      "signals": {
-        "recent_fix_commits": 0.0,
-        "thin_test": 1.0,
-        "wiring_hop": 0.0,
-        "dead_setting": 0.0,
-        "reverted": 0.0,
-        "split_stores": 0.0
-      },
-      "score": 7.568822,
-      "findings": 0,
-      "lines": 75,
-      "likelihood": 4.88361573497353,
-      "attribution": {
-        "attribution_version": 1,
-        "mode": "rank",
-        "six_signal": {
-          "recent_fix_commits": -0.0,
-          "thin_test": 2.751770082693268,
-          "wiring_hop": 0.0,
-          "dead_setting": 0.0,
-          "reverted": 0.0,
-          "split_stores": 0.0,
-          "total": 2.751770082693268
-        },
-        "detector_trust": 0.0,
-        "place": 0.17878382922696617,
-        "likelihood": 4.88361573497353,
-        "exploration": 0.18649893172778523,
-        "raw_activity_total": 2.930553911920234,
-        "raw_surface_total": 7.814169646893764,
-        "exploit_score": 7.382323294412467,
-        "final_score": 7.568822226140252,
-        "top": [
-          "likelihood",
-          "thin_test",
-          "exploration",
-          "place",
-          "dead_setting",
-          "detector_trust",
-          "recent_fix_commits",
-          "reverted",
-          "split_stores",
-          "wiring_hop"
-        ],
-        "file": "scripts/gan-loop/_add_weak.py"
-      }
-    },
-    {
-      "file": "code-improvements/HIVE_CODE_DEV_1/src/hive_code_dev_1/dataset/compile.py",
-      "signals": {
-        "recent_fix_commits": 0.0,
-        "thin_test": 1.0,
-        "wiring_hop": 0.0,
-        "dead_setting": 0.0,
-        "reverted": 0.0,
-        "split_stores": 0.0
-      },
-      "score": 7.567143,
-      "findings": 0,
-      "lines": 147,
-      "likelihood": 4.930508951276051,
-      "attribution": {
-        "attribution_version": 1,
-        "mode": "rank",
-        "six_signal": {
-          "recent_fix_commits": -0.0,
-          "thin_test": 2.751770082693268,
-          "wiring_hop": 0.0,
-          "dead_setting": 0.0,
-          "reverted": 0.0,
-          "split_stores": 0.0,
-          "total": 2.751770082693268
-        },
-        "detector_trust": 0.0,
-        "place": 0.0,
-        "likelihood": 4.930508951276051,
-        "exploration": 0.25,
-        "raw_activity_total": 2.751770082693268,
-        "raw_surface_total": 7.682279033969319,
-        "exploit_score": 7.317143404775959,
-        "final_score": 7.567143404775959,
-        "top": [
-          "likelihood",
-          "thin_test",
-          "exploration",
-          "dead_setting",
-          "detector_trust",
-          "place",
-          "recent_fix_commits",
-          "reverted",
-          "split_stores",
-          "wiring_hop"
-        ],
-        "file": "code-improvements/HIVE_CODE_DEV_1/src/hive_code_dev_1/dataset/compile.py"
-      }
-    },
-    {
-      "file": "scripts/gan-loop/_full_split.py",
-      "signals": {
-        "recent_fix_commits": 0.0,
-        "thin_test": 1.0,
-        "wiring_hop": 0.0,
-        "dead_setting": 0.0,
-        "reverted": 0.0,
-        "split_stores": 0.0
-      },
-      "score": 7.543043,
-      "findings": 0,
-      "lines": 96,
-      "likelihood": 4.857836147650486,
-      "attribution": {
-        "attribution_version": 1,
-        "mode": "rank",
-        "six_signal": {
-          "recent_fix_commits": -0.0,
-          "thin_test": 2.751770082693268,
-          "wiring_hop": 0.0,
-          "dead_setting": 0.0,
-          "reverted": 0.0,
-          "split_stores": 0.0,
-          "total": 2.751770082693268
-        },
-        "detector_trust": 0.0,
-        "place": 0.17878382922696617,
-        "likelihood": 4.857836147650486,
-        "exploration": 0.18649893172778523,
-        "raw_activity_total": 2.930553911920234,
-        "raw_surface_total": 7.7883900595707205,
-        "exploit_score": 7.356543707089424,
-        "final_score": 7.543042638817209,
-        "top": [
-          "likelihood",
-          "thin_test",
-          "exploration",
-          "place",
-          "dead_setting",
-          "detector_trust",
-          "recent_fix_commits",
-          "reverted",
-          "split_stores",
-          "wiring_hop"
-        ],
-        "file": "scripts/gan-loop/_full_split.py"
-      }
-    },
-    {
-      "file": "scripts/assets/build_icon.py",
-      "signals": {
-        "recent_fix_commits": 0.0,
-        "thin_test": 1.0,
-        "wiring_hop": 0.0,
-        "dead_setting": 0.0,
-        "reverted": 0.0,
-        "split_stores": 0.0
-      },
-      "score": 7.538278,
-      "findings": 0,
-      "lines": 100,
-      "likelihood": 4.853071392706712,
-      "attribution": {
-        "attribution_version": 1,
-        "mode": "rank",
-        "six_signal": {
-          "recent_fix_commits": -0.0,
-          "thin_test": 2.751770082693268,
-          "wiring_hop": 0.0,
-          "dead_setting": 0.0,
-          "reverted": 0.0,
-          "split_stores": 0.0,
-          "total": 2.751770082693268
-        },
-        "detector_trust": 0.0,
-        "place": 0.17878382922696617,
-        "likelihood": 4.853071392706712,
-        "exploration": 0.18649893172778523,
-        "raw_activity_total": 2.930553911920234,
-        "raw_surface_total": 7.783625304626947,
-        "exploit_score": 7.351778952145649,
-        "final_score": 7.538277883873434,
-        "top": [
-          "likelihood",
-          "thin_test",
-          "exploration",
-          "place",
-          "dead_setting",
-          "detector_trust",
-          "recent_fix_commits",
-          "reverted",
-          "split_stores",
-          "wiring_hop"
-        ],
-        "file": "scripts/assets/build_icon.py"
-      }
-    },
-    {
-      "file": "scripts/gan-loop/_fold_best.py",
-      "signals": {
-        "recent_fix_commits": 0.0,
-        "thin_test": 1.0,
-        "wiring_hop": 0.0,
-        "dead_setting": 0.0,
-        "reverted": 0.0,
-        "split_stores": 0.0
-      },
-      "score": 7.525005,
-      "findings": 0,
-      "lines": 50,
-      "likelihood": 4.839798107474362,
-      "attribution": {
-        "attribution_version": 1,
-        "mode": "rank",
-        "six_signal": {
-          "recent_fix_commits": -0.0,
-          "thin_test": 2.751770082693268,
-          "wiring_hop": 0.0,
-          "dead_setting": 0.0,
-          "reverted": 0.0,
-          "split_stores": 0.0,
-          "total": 2.751770082693268
-        },
-        "detector_trust": 0.0,
-        "place": 0.17878382922696617,
-        "likelihood": 4.839798107474362,
-        "exploration": 0.18649893172778523,
-        "raw_activity_total": 2.930553911920234,
-        "raw_surface_total": 7.770352019394596,
-        "exploit_score": 7.338505666913299,
-        "final_score": 7.525004598641084,
-        "top": [
-          "likelihood",
-          "thin_test",
-          "exploration",
-          "place",
-          "dead_setting",
-          "detector_trust",
-          "recent_fix_commits",
-          "reverted",
-          "split_stores",
-          "wiring_hop"
-        ],
-        "file": "scripts/gan-loop/_fold_best.py"
-      }
-    },
-    {
-      "file": "dist/HivePlannerPortable/_internal/hive_planner/bug_hunt_continue.py",
-      "signals": {
-        "recent_fix_commits": 0.0,
-        "thin_test": 1.0,
-        "wiring_hop": 0.0,
-        "dead_setting": 0.0,
-        "reverted": 0.0,
-        "split_stores": 0.0
-      },
-      "score": 7.524543,
-      "findings": 0,
-      "lines": 486,
-      "likelihood": 4.990343313606298,
-      "attribution": {
-        "attribution_version": 1,
-        "mode": "rank",
-        "six_signal": {
-          "recent_fix_commits": -0.0,
-          "thin_test": 2.751770082693268,
-          "wiring_hop": 0.0,
-          "dead_setting": 0.0,
-          "reverted": 0.0,
-          "split_stores": 0.0,
-          "total": 2.751770082693268
-        },
-        "detector_trust": 0.0,
-        "place": 0.0,
-        "likelihood": 4.990343313606298,
-        "exploration": 0.14756551548759084,
-        "raw_activity_total": 2.751770082693268,
-        "raw_surface_total": 7.742113396299565,
-        "exploit_score": 7.376977767106205,
-        "final_score": 7.524543282593796,
-        "top": [
-          "likelihood",
-          "thin_test",
-          "exploration",
-          "dead_setting",
-          "detector_trust",
-          "place",
-          "recent_fix_commits",
-          "reverted",
-          "split_stores",
-          "wiring_hop"
-        ],
-        "file": "dist/HivePlannerPortable/_internal/hive_planner/bug_hunt_continue.py"
-      }
-    },
-    {
-      "file": "dist/HivePlannerPortable/_internal/hive_planner/vendor_templates/continual-learning/hooks/continual-learning-stop.py",
-      "signals": {
-        "recent_fix_commits": 0.0,
-        "thin_test": 1.0,
-        "wiring_hop": 0.0,
-        "dead_setting": 0.0,
-        "reverted": 0.0,
-        "split_stores": 0.0
-      },
-      "score": 7.518416,
-      "findings": 0,
-      "lines": 368,
-      "likelihood": 4.984216030266966,
-      "attribution": {
-        "attribution_version": 1,
-        "mode": "rank",
-        "six_signal": {
-          "recent_fix_commits": -0.0,
-          "thin_test": 2.751770082693268,
-          "wiring_hop": 0.0,
-          "dead_setting": 0.0,
-          "reverted": 0.0,
-          "split_stores": 0.0,
-          "total": 2.751770082693268
-        },
-        "detector_trust": 0.0,
-        "place": 0.0,
-        "likelihood": 4.984216030266966,
-        "exploration": 0.14756551548759084,
-        "raw_activity_total": 2.751770082693268,
-        "raw_surface_total": 7.735986112960234,
-        "exploit_score": 7.370850483766874,
-        "final_score": 7.518415999254464,
-        "top": [
-          "likelihood",
-          "thin_test",
-          "exploration",
-          "dead_setting",
-          "detector_trust",
-          "place",
-          "recent_fix_commits",
-          "reverted",
-          "split_stores",
-          "wiring_hop"
-        ],
-        "file": "dist/HivePlannerPortable/_internal/hive_planner/vendor_templates/continual-learning/hooks/continual-learning-stop.py"
-      }
-    },
-    {
-      "file": "scripts/gan-loop/_restore_603.py",
-      "signals": {
-        "recent_fix_commits": 0.0,
-        "thin_test": 1.0,
-        "wiring_hop": 0.0,
-        "dead_setting": 0.0,
-        "reverted": 0.0,
-        "split_stores": 0.0
-      },
-      "score": 7.507249,
-      "findings": 0,
-      "lines": 45,
-      "likelihood": 4.8220423740997544,
-      "attribution": {
-        "attribution_version": 1,
-        "mode": "rank",
-        "six_signal": {
-          "recent_fix_commits": -0.0,
-          "thin_test": 2.751770082693268,
-          "wiring_hop": 0.0,
-          "dead_setting": 0.0,
-          "reverted": 0.0,
-          "split_stores": 0.0,
-          "total": 2.751770082693268
-        },
-        "detector_trust": 0.0,
-        "place": 0.17878382922696617,
-        "likelihood": 4.8220423740997544,
-        "exploration": 0.18649893172778523,
-        "raw_activity_total": 2.930553911920234,
-        "raw_surface_total": 7.752596286019989,
-        "exploit_score": 7.320749933538691,
-        "final_score": 7.507248865266476,
-        "top": [
-          "likelihood",
-          "thin_test",
-          "exploration",
-          "place",
-          "dead_setting",
-          "detector_trust",
-          "recent_fix_commits",
-          "reverted",
-          "split_stores",
-          "wiring_hop"
-        ],
-        "file": "scripts/gan-loop/_restore_603.py"
-      }
-    },
-    {
-      "file": "code-improvements/continuous-thought-machines/tasks/rl/envs.py",
-      "signals": {
-        "recent_fix_commits": 0.0,
-        "thin_test": 1.0,
-        "wiring_hop": 0.0,
-        "dead_setting": 0.0,
-        "reverted": 0.0,
-        "split_stores": 0.0
-      },
-      "score": 7.343825,
-      "findings": 0,
-      "lines": 39,
-      "likelihood": 4.707190096431539,
-      "attribution": {
-        "attribution_version": 1,
-        "mode": "rank",
-        "six_signal": {
-          "recent_fix_commits": -0.0,
-          "thin_test": 2.751770082693268,
-          "wiring_hop": 0.0,
-          "dead_setting": 0.0,
-          "reverted": 0.0,
-          "split_stores": 0.0,
-          "total": 2.751770082693268
-        },
-        "detector_trust": 0.0,
-        "place": 0.0,
-        "likelihood": 4.707190096431539,
-        "exploration": 0.25,
-        "raw_activity_total": 2.751770082693268,
-        "raw_surface_total": 7.458960179124807,
-        "exploit_score": 7.093824549931447,
-        "final_score": 7.343824549931447,
-        "top": [
-          "likelihood",
-          "thin_test",
-          "exploration",
-          "dead_setting",
-          "detector_trust",
-          "place",
-          "recent_fix_commits",
-          "reverted",
-          "split_stores",
-          "wiring_hop"
-        ],
-        "file": "code-improvements/continuous-thought-machines/tasks/rl/envs.py"
-      }
-    },
-    {
-      "file": "src/hive_planner/vendor_templates/continual-learning/hooks/continual-learning-stop.py",
-      "signals": {
-        "recent_fix_commits": 2.0,
-        "thin_test": 1.0,
-        "wiring_hop": 0.0,
-        "dead_setting": 0.0,
-        "reverted": 0.0,
-        "split_stores": 0.0
-      },
-      "score": 7.294471,
-      "findings": 0,
-      "lines": 368,
-      "likelihood": 4.984216030266966,
-      "attribution": {
-        "attribution_version": 1,
-        "mode": "rank",
-        "six_signal": {
-          "recent_fix_commits": -1.0693522059367286,
-          "thin_test": 2.751770082693268,
-          "wiring_hop": 0.0,
-          "dead_setting": 0.0,
-          "reverted": 0.0,
-          "split_stores": 0.0,
-          "total": 1.6824178767565392
-        },
-        "detector_trust": 0.0,
-        "place": 0.8903189202933081,
-        "likelihood": 4.984216030266966,
-        "exploration": 0.041999999999999996,
-        "raw_activity_total": 2.5727367970498474,
-        "raw_surface_total": 7.556952827316813,
-        "exploit_score": 7.252470979640328,
-        "final_score": 7.2944709796403275,
-        "top": [
-          "likelihood",
-          "thin_test",
-          "recent_fix_commits",
-          "place",
-          "exploration",
-          "dead_setting",
-          "detector_trust",
-          "reverted",
-          "split_stores",
-          "wiring_hop"
-        ],
-        "file": "src/hive_planner/vendor_templates/continual-learning/hooks/continual-learning-stop.py"
+        "file": "src/hive_planner/launcher/voice_panel_controller.py"
       }
     },
     {
@@ -1927,30 +514,31 @@
         "reverted": 0.0,
         "split_stores": 0.0
       },
-      "score": 7.290182,
+      "score": 8.298346,
       "findings": 0,
-      "lines": 486,
-      "likelihood": 4.990343313606298,
+      "lines": 707,
+      "recovery_lens": "ui-event",
+      "likelihood": 4.994129952123263,
       "attribution": {
         "attribution_version": 1,
         "mode": "rank",
         "six_signal": {
-          "recent_fix_commits": -1.0693522059367286,
-          "thin_test": 2.751770082693268,
+          "recent_fix_commits": 1.1637671808164523,
+          "thin_test": 3.462860447493626,
           "wiring_hop": 0.0,
           "dead_setting": 0.0,
           "reverted": 0.0,
           "split_stores": 0.0,
-          "total": 1.6824178767565392
+          "total": 4.626627628310079
         },
         "detector_trust": 0.0,
-        "place": 0.8903189202933081,
-        "likelihood": 4.990343313606298,
-        "exploration": 0.03158333333333333,
-        "raw_activity_total": 2.5727367970498474,
-        "raw_surface_total": 7.563080110656145,
-        "exploit_score": 7.2585982629796595,
-        "final_score": 7.290181596312993,
+        "place": 0.01926459828967947,
+        "likelihood": 4.994129952123263,
+        "exploration": 0.01813867438867439,
+        "raw_activity_total": 4.645892226599758,
+        "raw_surface_total": 9.640022178723022,
+        "exploit_score": 8.280207394892347,
+        "final_score": 8.298346069281022,
         "top": [
           "likelihood",
           "thin_test",
@@ -1967,105 +555,257 @@
       }
     },
     {
-      "file": "src/hive_planner/models.py",
+      "file": "src/hive_planner/vendor_templates/continual-learning/hooks/continual-learning-stop.py",
       "signals": {
-        "recent_fix_commits": 0.0,
+        "recent_fix_commits": 2.0,
         "thin_test": 1.0,
         "wiring_hop": 0.0,
         "dead_setting": 0.0,
         "reverted": 0.0,
         "split_stores": 0.0
       },
-      "score": 7.278198,
+      "score": 8.292932,
       "findings": 0,
-      "lines": 43,
-      "likelihood": 4.267333627741957,
+      "lines": 395,
+      "recovery_lens": "ui-event",
+      "likelihood": 4.985739557467726,
       "attribution": {
         "attribution_version": 1,
         "mode": "rank",
         "six_signal": {
-          "recent_fix_commits": -0.0,
-          "thin_test": 2.751770082693268,
+          "recent_fix_commits": 1.1637671808164523,
+          "thin_test": 3.462860447493626,
           "wiring_hop": 0.0,
           "dead_setting": 0.0,
           "reverted": 0.0,
           "split_stores": 0.0,
-          "total": 2.751770082693268
+          "total": 4.626627628310079
         },
         "detector_trust": 0.0,
-        "place": 0.8903189202933081,
-        "likelihood": 4.267333627741957,
-        "exploration": 0.12533333333333332,
-        "raw_activity_total": 3.642089002986576,
-        "raw_surface_total": 7.909422630728533,
-        "exploit_score": 7.152864921641949,
-        "final_score": 7.278198254975282,
+        "place": 0.01926459828967947,
+        "likelihood": 4.985739557467726,
+        "exploration": 0.021114864864864864,
+        "raw_activity_total": 4.645892226599758,
+        "raw_surface_total": 9.631631784067483,
+        "exploit_score": 8.271817000236808,
+        "final_score": 8.292931865101673,
         "top": [
           "likelihood",
           "thin_test",
-          "place",
+          "recent_fix_commits",
           "exploration",
+          "place",
           "dead_setting",
           "detector_trust",
-          "recent_fix_commits",
           "reverted",
           "split_stores",
           "wiring_hop"
         ],
-        "file": "src/hive_planner/models.py"
+        "file": "src/hive_planner/vendor_templates/continual-learning/hooks/continual-learning-stop.py"
       }
     },
     {
-      "file": "dist/HivePlannerPortable/_internal/pymupdf/_wxcolors.py",
+      "file": "scripts/sandbox_rank_detect.py",
       "signals": {
-        "recent_fix_commits": 0.0,
+        "recent_fix_commits": 1.0,
         "thin_test": 1.0,
         "wiring_hop": 0.0,
         "dead_setting": 0.0,
         "reverted": 0.0,
         "split_stores": 0.0
       },
-      "score": 7.21095,
+      "score": 8.285709,
       "findings": 0,
-      "lines": 563,
-      "likelihood": 4.6767504913097575,
+      "lines": 969,
+      "recovery_lens": "ui-event",
+      "likelihood": 4.996087547636996,
       "attribution": {
         "attribution_version": 1,
         "mode": "rank",
         "six_signal": {
-          "recent_fix_commits": -0.0,
-          "thin_test": 2.751770082693268,
+          "recent_fix_commits": 0.7342553406070739,
+          "thin_test": 3.462860447493626,
           "wiring_hop": 0.0,
           "dead_setting": 0.0,
           "reverted": 0.0,
           "split_stores": 0.0,
-          "total": 2.751770082693268
+          "total": 4.1971157881007
         },
         "detector_trust": 0.0,
-        "place": 0.0,
-        "likelihood": 4.6767504913097575,
-        "exploration": 0.14756551548759084,
-        "raw_activity_total": 2.751770082693268,
-        "raw_surface_total": 7.428520574003025,
-        "exploit_score": 7.063384944809665,
-        "final_score": 7.210950460297256,
+        "place": 0.35676613947407204,
+        "likelihood": 4.996087547636996,
+        "exploration": 0.034027777777777775,
+        "raw_activity_total": 4.553881927574772,
+        "raw_surface_total": 9.549969475211768,
+        "exploit_score": 8.251681218283922,
+        "final_score": 8.2857089960617,
         "top": [
           "likelihood",
           "thin_test",
+          "recent_fix_commits",
+          "place",
           "exploration",
           "dead_setting",
           "detector_trust",
-          "place",
-          "recent_fix_commits",
           "reverted",
           "split_stores",
           "wiring_hop"
         ],
-        "file": "dist/HivePlannerPortable/_internal/pymupdf/_wxcolors.py"
+        "file": "scripts/sandbox_rank_detect.py"
       }
     },
     {
-      "file": "src/hive_planner/launcher/cursor_submitter/__main__.py",
+      "file": "scripts/gan-loop/_flagged_line_fix.py",
+      "signals": {
+        "recent_fix_commits": 1.0,
+        "thin_test": 1.0,
+        "wiring_hop": 0.0,
+        "dead_setting": 0.0,
+        "reverted": 0.0,
+        "split_stores": 0.0
+      },
+      "score": 8.269966,
+      "findings": 0,
+      "lines": 270,
+      "recovery_lens": "ui-event",
+      "likelihood": 4.9803443886116625,
+      "attribution": {
+        "attribution_version": 1,
+        "mode": "rank",
+        "six_signal": {
+          "recent_fix_commits": 0.7342553406070739,
+          "thin_test": 3.462860447493626,
+          "wiring_hop": 0.0,
+          "dead_setting": 0.0,
+          "reverted": 0.0,
+          "split_stores": 0.0,
+          "total": 4.1971157881007
+        },
+        "detector_trust": 0.0,
+        "place": 0.35676613947407204,
+        "likelihood": 4.9803443886116625,
+        "exploration": 0.034027777777777775,
+        "raw_activity_total": 4.553881927574772,
+        "raw_surface_total": 9.534226316186434,
+        "exploit_score": 8.235938059258588,
+        "final_score": 8.269965837036366,
+        "top": [
+          "likelihood",
+          "thin_test",
+          "recent_fix_commits",
+          "place",
+          "exploration",
+          "dead_setting",
+          "detector_trust",
+          "reverted",
+          "split_stores",
+          "wiring_hop"
+        ],
+        "file": "scripts/gan-loop/_flagged_line_fix.py"
+      }
+    },
+    {
+      "file": "src/hive_planner/sandbox_rank_detect.py",
+      "signals": {
+        "recent_fix_commits": 1.0,
+        "thin_test": 1.0,
+        "wiring_hop": 0.0,
+        "dead_setting": 0.0,
+        "reverted": 0.0,
+        "split_stores": 0.0
+      },
+      "score": 8.192442,
+      "findings": 0,
+      "lines": 969,
+      "recovery_lens": "ui-event",
+      "likelihood": 4.996087547636996,
+      "attribution": {
+        "attribution_version": 1,
+        "mode": "rank",
+        "six_signal": {
+          "recent_fix_commits": 0.7342553406070739,
+          "thin_test": 3.462860447493626,
+          "wiring_hop": 0.0,
+          "dead_setting": 0.0,
+          "reverted": 0.0,
+          "split_stores": 0.0,
+          "total": 4.1971157881007
+        },
+        "detector_trust": 0.0,
+        "place": 0.01926459828967947,
+        "likelihood": 4.996087547636996,
+        "exploration": 0.06278153153153153,
+        "raw_activity_total": 4.21638038639038,
+        "raw_surface_total": 9.212467934027377,
+        "exploit_score": 8.129660966321243,
+        "final_score": 8.192442497852774,
+        "top": [
+          "likelihood",
+          "thin_test",
+          "recent_fix_commits",
+          "exploration",
+          "place",
+          "dead_setting",
+          "detector_trust",
+          "reverted",
+          "split_stores",
+          "wiring_hop"
+        ],
+        "file": "src/hive_planner/sandbox_rank_detect.py"
+      }
+    },
+    {
+      "file": "src/hive_planner/launcher/__main__.py",
+      "signals": {
+        "recent_fix_commits": 1.0,
+        "thin_test": 1.0,
+        "wiring_hop": 0.0,
+        "dead_setting": 0.0,
+        "reverted": 0.0,
+        "split_stores": 0.0
+      },
+      "score": 8.093036,
+      "findings": 0,
+      "lines": 136,
+      "recovery_lens": "ui-event",
+      "likelihood": 4.934180637790481,
+      "attribution": {
+        "attribution_version": 1,
+        "mode": "rank",
+        "six_signal": {
+          "recent_fix_commits": 0.7342553406070739,
+          "thin_test": 3.462860447493626,
+          "wiring_hop": 0.0,
+          "dead_setting": 0.0,
+          "reverted": 0.0,
+          "split_stores": 0.0,
+          "total": 4.1971157881007
+        },
+        "detector_trust": 0.0,
+        "place": 0.01926459828967947,
+        "likelihood": 4.934180637790481,
+        "exploration": 0.025281531531531534,
+        "raw_activity_total": 4.21638038639038,
+        "raw_surface_total": 9.150561024180861,
+        "exploit_score": 8.067754056474726,
+        "final_score": 8.093035588006257,
+        "top": [
+          "likelihood",
+          "thin_test",
+          "recent_fix_commits",
+          "exploration",
+          "place",
+          "dead_setting",
+          "detector_trust",
+          "reverted",
+          "split_stores",
+          "wiring_hop"
+        ],
+        "file": "src/hive_planner/launcher/__main__.py"
+      }
+    },
+    {
+      "file": "scripts/q8_vs_bf16_scan.py",
       "signals": {
         "recent_fix_commits": 0.0,
         "thin_test": 1.0,
@@ -2074,30 +814,31 @@
         "reverted": 0.0,
         "split_stores": 0.0
       },
-      "score": 7.186651,
+      "score": 8.03817,
       "findings": 0,
-      "lines": 23,
-      "likelihood": 4.259119244536192,
+      "lines": 121,
+      "recovery_lens": "ui-event",
+      "likelihood": 4.942406874511743,
       "attribution": {
         "attribution_version": 1,
         "mode": "rank",
         "six_signal": {
-          "recent_fix_commits": -0.0,
-          "thin_test": 2.751770082693268,
+          "recent_fix_commits": 0.0,
+          "thin_test": 3.462860447493626,
           "wiring_hop": 0.0,
           "dead_setting": 0.0,
           "reverted": 0.0,
           "split_stores": 0.0,
-          "total": 2.751770082693268
+          "total": 3.462860447493626
         },
         "detector_trust": 0.0,
-        "place": 0.8903189202933081,
-        "likelihood": 4.259119244536192,
-        "exploration": 0.041999999999999996,
-        "raw_activity_total": 3.642089002986576,
-        "raw_surface_total": 7.901208247522768,
-        "exploit_score": 7.144650538436184,
-        "final_score": 7.186650538436184,
+        "place": 0.35676613947407204,
+        "likelihood": 4.942406874511743,
+        "exploration": 0.12777777777777777,
+        "raw_activity_total": 3.8196265869676984,
+        "raw_surface_total": 8.762033461479442,
+        "exploit_score": 7.910392241679805,
+        "final_score": 8.038170019457583,
         "top": [
           "likelihood",
           "thin_test",
@@ -2110,7 +851,1207 @@
           "split_stores",
           "wiring_hop"
         ],
-        "file": "src/hive_planner/launcher/cursor_submitter/__main__.py"
+        "file": "scripts/q8_vs_bf16_scan.py"
+      }
+    },
+    {
+      "file": "scripts/moshi_q8_server.py",
+      "signals": {
+        "recent_fix_commits": 0.0,
+        "thin_test": 1.0,
+        "wiring_hop": 0.0,
+        "dead_setting": 0.0,
+        "reverted": 0.0,
+        "split_stores": 0.0
+      },
+      "score": 8.005274,
+      "findings": 0,
+      "lines": 294,
+      "recovery_lens": "ui-event",
+      "likelihood": 4.972010797557071,
+      "attribution": {
+        "attribution_version": 1,
+        "mode": "rank",
+        "six_signal": {
+          "recent_fix_commits": 0.0,
+          "thin_test": 3.462860447493626,
+          "wiring_hop": 0.0,
+          "dead_setting": 0.0,
+          "reverted": 0.0,
+          "split_stores": 0.0,
+          "total": 3.462860447493626
+        },
+        "detector_trust": 0.0,
+        "place": 0.35676613947407204,
+        "likelihood": 4.972010797557071,
+        "exploration": 0.06527777777777778,
+        "raw_activity_total": 3.8196265869676984,
+        "raw_surface_total": 8.791637384524769,
+        "exploit_score": 7.939996164725133,
+        "final_score": 8.00527394250291,
+        "top": [
+          "likelihood",
+          "thin_test",
+          "place",
+          "exploration",
+          "dead_setting",
+          "detector_trust",
+          "recent_fix_commits",
+          "reverted",
+          "split_stores",
+          "wiring_hop"
+        ],
+        "file": "scripts/moshi_q8_server.py"
+      }
+    },
+    {
+      "file": "scripts/live_voice_ruleout.py",
+      "signals": {
+        "recent_fix_commits": 0.0,
+        "thin_test": 1.0,
+        "wiring_hop": 0.0,
+        "dead_setting": 0.0,
+        "reverted": 0.0,
+        "split_stores": 0.0
+      },
+      "score": 8.004256,
+      "findings": 0,
+      "lines": 258,
+      "recovery_lens": "ui-event",
+      "likelihood": 4.970992667298891,
+      "attribution": {
+        "attribution_version": 1,
+        "mode": "rank",
+        "six_signal": {
+          "recent_fix_commits": 0.0,
+          "thin_test": 3.462860447493626,
+          "wiring_hop": 0.0,
+          "dead_setting": 0.0,
+          "reverted": 0.0,
+          "split_stores": 0.0,
+          "total": 3.462860447493626
+        },
+        "detector_trust": 0.0,
+        "place": 0.35676613947407204,
+        "likelihood": 4.970992667298891,
+        "exploration": 0.06527777777777778,
+        "raw_activity_total": 3.8196265869676984,
+        "raw_surface_total": 8.79061925426659,
+        "exploit_score": 7.9389780344669525,
+        "final_score": 8.00425581224473,
+        "top": [
+          "likelihood",
+          "thin_test",
+          "place",
+          "exploration",
+          "dead_setting",
+          "detector_trust",
+          "recent_fix_commits",
+          "reverted",
+          "split_stores",
+          "wiring_hop"
+        ],
+        "file": "scripts/live_voice_ruleout.py"
+      }
+    },
+    {
+      "file": "scripts/personaplex_server.py",
+      "signals": {
+        "recent_fix_commits": 0.0,
+        "thin_test": 1.0,
+        "wiring_hop": 0.0,
+        "dead_setting": 0.0,
+        "reverted": 0.0,
+        "split_stores": 0.0
+      },
+      "score": 7.999396,
+      "findings": 0,
+      "lines": 231,
+      "recovery_lens": "ui-event",
+      "likelihood": 4.966133273304761,
+      "attribution": {
+        "attribution_version": 1,
+        "mode": "rank",
+        "six_signal": {
+          "recent_fix_commits": 0.0,
+          "thin_test": 3.462860447493626,
+          "wiring_hop": 0.0,
+          "dead_setting": 0.0,
+          "reverted": 0.0,
+          "split_stores": 0.0,
+          "total": 3.462860447493626
+        },
+        "detector_trust": 0.0,
+        "place": 0.35676613947407204,
+        "likelihood": 4.966133273304761,
+        "exploration": 0.06527777777777778,
+        "raw_activity_total": 3.8196265869676984,
+        "raw_surface_total": 8.78575986027246,
+        "exploit_score": 7.934118640472823,
+        "final_score": 7.999396418250601,
+        "top": [
+          "likelihood",
+          "thin_test",
+          "place",
+          "exploration",
+          "dead_setting",
+          "detector_trust",
+          "recent_fix_commits",
+          "reverted",
+          "split_stores",
+          "wiring_hop"
+        ],
+        "file": "scripts/personaplex_server.py"
+      }
+    },
+    {
+      "file": "scripts/personaplex_sc_pp6_judge.py",
+      "signals": {
+        "recent_fix_commits": 0.0,
+        "thin_test": 1.0,
+        "wiring_hop": 0.0,
+        "dead_setting": 0.0,
+        "reverted": 0.0,
+        "split_stores": 0.0
+      },
+      "score": 7.996596,
+      "findings": 0,
+      "lines": 87,
+      "recovery_lens": "ui-event",
+      "likelihood": 4.900832793770705,
+      "attribution": {
+        "attribution_version": 1,
+        "mode": "rank",
+        "six_signal": {
+          "recent_fix_commits": 0.0,
+          "thin_test": 3.462860447493626,
+          "wiring_hop": 0.0,
+          "dead_setting": 0.0,
+          "reverted": 0.0,
+          "split_stores": 0.0,
+          "total": 3.462860447493626
+        },
+        "detector_trust": 0.0,
+        "place": 0.35676613947407204,
+        "likelihood": 4.900832793770705,
+        "exploration": 0.12777777777777777,
+        "raw_activity_total": 3.8196265869676984,
+        "raw_surface_total": 8.720459380738403,
+        "exploit_score": 7.868818160938766,
+        "final_score": 7.996595938716544,
+        "top": [
+          "likelihood",
+          "thin_test",
+          "place",
+          "exploration",
+          "dead_setting",
+          "detector_trust",
+          "recent_fix_commits",
+          "reverted",
+          "split_stores",
+          "wiring_hop"
+        ],
+        "file": "scripts/personaplex_sc_pp6_judge.py"
+      }
+    },
+    {
+      "file": "scripts/gpu_transfer_bench.py",
+      "signals": {
+        "recent_fix_commits": 0.0,
+        "thin_test": 1.0,
+        "wiring_hop": 0.0,
+        "dead_setting": 0.0,
+        "reverted": 0.0,
+        "split_stores": 0.0
+      },
+      "score": 7.996146,
+      "findings": 0,
+      "lines": 115,
+      "recovery_lens": "ui-event",
+      "likelihood": 4.900383258248027,
+      "attribution": {
+        "attribution_version": 1,
+        "mode": "rank",
+        "six_signal": {
+          "recent_fix_commits": 0.0,
+          "thin_test": 3.462860447493626,
+          "wiring_hop": 0.0,
+          "dead_setting": 0.0,
+          "reverted": 0.0,
+          "split_stores": 0.0,
+          "total": 3.462860447493626
+        },
+        "detector_trust": 0.0,
+        "place": 0.35676613947407204,
+        "likelihood": 4.900383258248027,
+        "exploration": 0.12777777777777777,
+        "raw_activity_total": 3.8196265869676984,
+        "raw_surface_total": 8.720009845215726,
+        "exploit_score": 7.868368625416089,
+        "final_score": 7.996146403193867,
+        "top": [
+          "likelihood",
+          "thin_test",
+          "place",
+          "exploration",
+          "dead_setting",
+          "detector_trust",
+          "recent_fix_commits",
+          "reverted",
+          "split_stores",
+          "wiring_hop"
+        ],
+        "file": "scripts/gpu_transfer_bench.py"
+      }
+    },
+    {
+      "file": "scripts/live_mcp_probe.py",
+      "signals": {
+        "recent_fix_commits": 0.0,
+        "thin_test": 1.0,
+        "wiring_hop": 0.0,
+        "dead_setting": 0.0,
+        "reverted": 0.0,
+        "split_stores": 0.0
+      },
+      "score": 7.994294,
+      "findings": 0,
+      "lines": 174,
+      "recovery_lens": "ui-event",
+      "likelihood": 4.961030939551654,
+      "attribution": {
+        "attribution_version": 1,
+        "mode": "rank",
+        "six_signal": {
+          "recent_fix_commits": 0.0,
+          "thin_test": 3.462860447493626,
+          "wiring_hop": 0.0,
+          "dead_setting": 0.0,
+          "reverted": 0.0,
+          "split_stores": 0.0,
+          "total": 3.462860447493626
+        },
+        "detector_trust": 0.0,
+        "place": 0.35676613947407204,
+        "likelihood": 4.961030939551654,
+        "exploration": 0.06527777777777778,
+        "raw_activity_total": 3.8196265869676984,
+        "raw_surface_total": 8.780657526519352,
+        "exploit_score": 7.929016306719716,
+        "final_score": 7.994294084497494,
+        "top": [
+          "likelihood",
+          "thin_test",
+          "place",
+          "exploration",
+          "dead_setting",
+          "detector_trust",
+          "recent_fix_commits",
+          "reverted",
+          "split_stores",
+          "wiring_hop"
+        ],
+        "file": "scripts/live_mcp_probe.py"
+      }
+    },
+    {
+      "file": "scripts/stt_q8_bench.py",
+      "signals": {
+        "recent_fix_commits": 0.0,
+        "thin_test": 1.0,
+        "wiring_hop": 0.0,
+        "dead_setting": 0.0,
+        "reverted": 0.0,
+        "split_stores": 0.0
+      },
+      "score": 7.985345,
+      "findings": 0,
+      "lines": 161,
+      "recovery_lens": "ui-event",
+      "likelihood": 4.952081978218157,
+      "attribution": {
+        "attribution_version": 1,
+        "mode": "rank",
+        "six_signal": {
+          "recent_fix_commits": 0.0,
+          "thin_test": 3.462860447493626,
+          "wiring_hop": 0.0,
+          "dead_setting": 0.0,
+          "reverted": 0.0,
+          "split_stores": 0.0,
+          "total": 3.462860447493626
+        },
+        "detector_trust": 0.0,
+        "place": 0.35676613947407204,
+        "likelihood": 4.952081978218157,
+        "exploration": 0.06527777777777778,
+        "raw_activity_total": 3.8196265869676984,
+        "raw_surface_total": 8.771708565185856,
+        "exploit_score": 7.920067345386219,
+        "final_score": 7.985345123163997,
+        "top": [
+          "likelihood",
+          "thin_test",
+          "place",
+          "exploration",
+          "dead_setting",
+          "detector_trust",
+          "recent_fix_commits",
+          "reverted",
+          "split_stores",
+          "wiring_hop"
+        ],
+        "file": "scripts/stt_q8_bench.py"
+      }
+    },
+    {
+      "file": "scripts/personaplex_sc_pp11_judge.py",
+      "signals": {
+        "recent_fix_commits": 0.0,
+        "thin_test": 1.0,
+        "wiring_hop": 0.0,
+        "dead_setting": 0.0,
+        "reverted": 0.0,
+        "split_stores": 0.0
+      },
+      "score": 7.974466,
+      "findings": 0,
+      "lines": 92,
+      "recovery_lens": "ui-event",
+      "likelihood": 4.878702490374167,
+      "attribution": {
+        "attribution_version": 1,
+        "mode": "rank",
+        "six_signal": {
+          "recent_fix_commits": 0.0,
+          "thin_test": 3.462860447493626,
+          "wiring_hop": 0.0,
+          "dead_setting": 0.0,
+          "reverted": 0.0,
+          "split_stores": 0.0,
+          "total": 3.462860447493626
+        },
+        "detector_trust": 0.0,
+        "place": 0.35676613947407204,
+        "likelihood": 4.878702490374167,
+        "exploration": 0.12777777777777777,
+        "raw_activity_total": 3.8196265869676984,
+        "raw_surface_total": 8.698329077341866,
+        "exploit_score": 7.8466878575422285,
+        "final_score": 7.974465635320007,
+        "top": [
+          "likelihood",
+          "thin_test",
+          "place",
+          "exploration",
+          "dead_setting",
+          "detector_trust",
+          "recent_fix_commits",
+          "reverted",
+          "split_stores",
+          "wiring_hop"
+        ],
+        "file": "scripts/personaplex_sc_pp11_judge.py"
+      }
+    },
+    {
+      "file": "scripts/gan-loop/_split_mlp.py",
+      "signals": {
+        "recent_fix_commits": 0.0,
+        "thin_test": 1.0,
+        "wiring_hop": 0.0,
+        "dead_setting": 0.0,
+        "reverted": 0.0,
+        "split_stores": 0.0
+      },
+      "score": 7.960521,
+      "findings": 0,
+      "lines": 175,
+      "recovery_lens": "ui-event",
+      "likelihood": 4.948091613514776,
+      "attribution": {
+        "attribution_version": 1,
+        "mode": "rank",
+        "six_signal": {
+          "recent_fix_commits": 0.0,
+          "thin_test": 3.462860447493626,
+          "wiring_hop": 0.0,
+          "dead_setting": 0.0,
+          "reverted": 0.0,
+          "split_stores": 0.0,
+          "total": 3.462860447493626
+        },
+        "detector_trust": 0.0,
+        "place": 0.35676613947407204,
+        "likelihood": 4.948091613514776,
+        "exploration": 0.04444444444444444,
+        "raw_activity_total": 3.8196265869676984,
+        "raw_surface_total": 8.767718200482474,
+        "exploit_score": 7.9160769806828375,
+        "final_score": 7.960521425127282,
+        "top": [
+          "likelihood",
+          "thin_test",
+          "place",
+          "exploration",
+          "dead_setting",
+          "detector_trust",
+          "recent_fix_commits",
+          "reverted",
+          "split_stores",
+          "wiring_hop"
+        ],
+        "file": "scripts/gan-loop/_split_mlp.py"
+      }
+    },
+    {
+      "file": "scripts/gan-loop/_fold_families.py",
+      "signals": {
+        "recent_fix_commits": 0.0,
+        "thin_test": 1.0,
+        "wiring_hop": 0.0,
+        "dead_setting": 0.0,
+        "reverted": 0.0,
+        "split_stores": 0.0
+      },
+      "score": 7.959765,
+      "findings": 0,
+      "lines": 133,
+      "recovery_lens": "ui-event",
+      "likelihood": 4.94733527284927,
+      "attribution": {
+        "attribution_version": 1,
+        "mode": "rank",
+        "six_signal": {
+          "recent_fix_commits": 0.0,
+          "thin_test": 3.462860447493626,
+          "wiring_hop": 0.0,
+          "dead_setting": 0.0,
+          "reverted": 0.0,
+          "split_stores": 0.0,
+          "total": 3.462860447493626
+        },
+        "detector_trust": 0.0,
+        "place": 0.35676613947407204,
+        "likelihood": 4.94733527284927,
+        "exploration": 0.04444444444444444,
+        "raw_activity_total": 3.8196265869676984,
+        "raw_surface_total": 8.766961859816968,
+        "exploit_score": 7.915320640017332,
+        "final_score": 7.959765084461776,
+        "top": [
+          "likelihood",
+          "thin_test",
+          "place",
+          "exploration",
+          "dead_setting",
+          "detector_trust",
+          "recent_fix_commits",
+          "reverted",
+          "split_stores",
+          "wiring_hop"
+        ],
+        "file": "scripts/gan-loop/_fold_families.py"
+      }
+    },
+    {
+      "file": "scripts/voice_record_app.py",
+      "signals": {
+        "recent_fix_commits": 0.0,
+        "thin_test": 1.0,
+        "wiring_hop": 0.0,
+        "dead_setting": 0.0,
+        "reverted": 0.0,
+        "split_stores": 0.0
+      },
+      "score": 7.949998,
+      "findings": 0,
+      "lines": 112,
+      "recovery_lens": "ui-event",
+      "likelihood": 4.916735112652251,
+      "attribution": {
+        "attribution_version": 1,
+        "mode": "rank",
+        "six_signal": {
+          "recent_fix_commits": 0.0,
+          "thin_test": 3.462860447493626,
+          "wiring_hop": 0.0,
+          "dead_setting": 0.0,
+          "reverted": 0.0,
+          "split_stores": 0.0,
+          "total": 3.462860447493626
+        },
+        "detector_trust": 0.0,
+        "place": 0.35676613947407204,
+        "likelihood": 4.916735112652251,
+        "exploration": 0.06527777777777778,
+        "raw_activity_total": 3.8196265869676984,
+        "raw_surface_total": 8.73636169961995,
+        "exploit_score": 7.884720479820313,
+        "final_score": 7.949998257598091,
+        "top": [
+          "likelihood",
+          "thin_test",
+          "place",
+          "exploration",
+          "dead_setting",
+          "detector_trust",
+          "recent_fix_commits",
+          "reverted",
+          "split_stores",
+          "wiring_hop"
+        ],
+        "file": "scripts/voice_record_app.py"
+      }
+    },
+    {
+      "file": "scripts/stt_pin/run_pin.py",
+      "signals": {
+        "recent_fix_commits": 0.0,
+        "thin_test": 1.0,
+        "wiring_hop": 0.0,
+        "dead_setting": 0.0,
+        "reverted": 0.0,
+        "split_stores": 0.0
+      },
+      "score": 7.947937,
+      "findings": 0,
+      "lines": 175,
+      "recovery_lens": "ui-event",
+      "likelihood": 4.935507318779537,
+      "attribution": {
+        "attribution_version": 1,
+        "mode": "rank",
+        "six_signal": {
+          "recent_fix_commits": 0.0,
+          "thin_test": 3.462860447493626,
+          "wiring_hop": 0.0,
+          "dead_setting": 0.0,
+          "reverted": 0.0,
+          "split_stores": 0.0,
+          "total": 3.462860447493626
+        },
+        "detector_trust": 0.0,
+        "place": 0.35676613947407204,
+        "likelihood": 4.935507318779537,
+        "exploration": 0.04444444444444444,
+        "raw_activity_total": 3.8196265869676984,
+        "raw_surface_total": 8.755133905747236,
+        "exploit_score": 7.903492685947599,
+        "final_score": 7.947937130392043,
+        "top": [
+          "likelihood",
+          "thin_test",
+          "place",
+          "exploration",
+          "dead_setting",
+          "detector_trust",
+          "recent_fix_commits",
+          "reverted",
+          "split_stores",
+          "wiring_hop"
+        ],
+        "file": "scripts/stt_pin/run_pin.py"
+      }
+    },
+    {
+      "file": "scripts/gan-loop/_split7.py",
+      "signals": {
+        "recent_fix_commits": 0.0,
+        "thin_test": 1.0,
+        "wiring_hop": 0.0,
+        "dead_setting": 0.0,
+        "reverted": 0.0,
+        "split_stores": 0.0
+      },
+      "score": 7.94706,
+      "findings": 0,
+      "lines": 129,
+      "recovery_lens": "ui-event",
+      "likelihood": 4.934629784332344,
+      "attribution": {
+        "attribution_version": 1,
+        "mode": "rank",
+        "six_signal": {
+          "recent_fix_commits": 0.0,
+          "thin_test": 3.462860447493626,
+          "wiring_hop": 0.0,
+          "dead_setting": 0.0,
+          "reverted": 0.0,
+          "split_stores": 0.0,
+          "total": 3.462860447493626
+        },
+        "detector_trust": 0.0,
+        "place": 0.35676613947407204,
+        "likelihood": 4.934629784332344,
+        "exploration": 0.04444444444444444,
+        "raw_activity_total": 3.8196265869676984,
+        "raw_surface_total": 8.754256371300043,
+        "exploit_score": 7.902615151500406,
+        "final_score": 7.94705959594485,
+        "top": [
+          "likelihood",
+          "thin_test",
+          "place",
+          "exploration",
+          "dead_setting",
+          "detector_trust",
+          "recent_fix_commits",
+          "reverted",
+          "split_stores",
+          "wiring_hop"
+        ],
+        "file": "scripts/gan-loop/_split7.py"
+      }
+    },
+    {
+      "file": "scripts/gan-loop/_emit_r3.py",
+      "signals": {
+        "recent_fix_commits": 0.0,
+        "thin_test": 1.0,
+        "wiring_hop": 0.0,
+        "dead_setting": 0.0,
+        "reverted": 0.0,
+        "split_stores": 0.0
+      },
+      "score": 7.934122,
+      "findings": 0,
+      "lines": 145,
+      "recovery_lens": "ui-event",
+      "likelihood": 4.921692231806472,
+      "attribution": {
+        "attribution_version": 1,
+        "mode": "rank",
+        "six_signal": {
+          "recent_fix_commits": 0.0,
+          "thin_test": 3.462860447493626,
+          "wiring_hop": 0.0,
+          "dead_setting": 0.0,
+          "reverted": 0.0,
+          "split_stores": 0.0,
+          "total": 3.462860447493626
+        },
+        "detector_trust": 0.0,
+        "place": 0.35676613947407204,
+        "likelihood": 4.921692231806472,
+        "exploration": 0.04444444444444444,
+        "raw_activity_total": 3.8196265869676984,
+        "raw_surface_total": 8.74131881877417,
+        "exploit_score": 7.889677598974534,
+        "final_score": 7.934122043418978,
+        "top": [
+          "likelihood",
+          "thin_test",
+          "place",
+          "exploration",
+          "dead_setting",
+          "detector_trust",
+          "recent_fix_commits",
+          "reverted",
+          "split_stores",
+          "wiring_hop"
+        ],
+        "file": "scripts/gan-loop/_emit_r3.py"
+      }
+    },
+    {
+      "file": "scripts/gan-loop/_add_weak.py",
+      "signals": {
+        "recent_fix_commits": 0.0,
+        "thin_test": 1.0,
+        "wiring_hop": 0.0,
+        "dead_setting": 0.0,
+        "reverted": 0.0,
+        "split_stores": 0.0
+      },
+      "score": 7.928549,
+      "findings": 0,
+      "lines": 100,
+      "recovery_lens": "ui-event",
+      "likelihood": 4.916119197813673,
+      "attribution": {
+        "attribution_version": 1,
+        "mode": "rank",
+        "six_signal": {
+          "recent_fix_commits": 0.0,
+          "thin_test": 3.462860447493626,
+          "wiring_hop": 0.0,
+          "dead_setting": 0.0,
+          "reverted": 0.0,
+          "split_stores": 0.0,
+          "total": 3.462860447493626
+        },
+        "detector_trust": 0.0,
+        "place": 0.35676613947407204,
+        "likelihood": 4.916119197813673,
+        "exploration": 0.04444444444444444,
+        "raw_activity_total": 3.8196265869676984,
+        "raw_surface_total": 8.735745784781372,
+        "exploit_score": 7.884104564981735,
+        "final_score": 7.928549009426179,
+        "top": [
+          "likelihood",
+          "thin_test",
+          "place",
+          "exploration",
+          "dead_setting",
+          "detector_trust",
+          "recent_fix_commits",
+          "reverted",
+          "split_stores",
+          "wiring_hop"
+        ],
+        "file": "scripts/gan-loop/_add_weak.py"
+      }
+    },
+    {
+      "file": "scripts/gan-loop/_fold_best.py",
+      "signals": {
+        "recent_fix_commits": 0.0,
+        "thin_test": 1.0,
+        "wiring_hop": 0.0,
+        "dead_setting": 0.0,
+        "reverted": 0.0,
+        "split_stores": 0.0
+      },
+      "score": 7.923905,
+      "findings": 0,
+      "lines": 77,
+      "recovery_lens": "ui-event",
+      "likelihood": 4.890641366086314,
+      "attribution": {
+        "attribution_version": 1,
+        "mode": "rank",
+        "six_signal": {
+          "recent_fix_commits": 0.0,
+          "thin_test": 3.462860447493626,
+          "wiring_hop": 0.0,
+          "dead_setting": 0.0,
+          "reverted": 0.0,
+          "split_stores": 0.0,
+          "total": 3.462860447493626
+        },
+        "detector_trust": 0.0,
+        "place": 0.35676613947407204,
+        "likelihood": 4.890641366086314,
+        "exploration": 0.06527777777777778,
+        "raw_activity_total": 3.8196265869676984,
+        "raw_surface_total": 8.710267953054013,
+        "exploit_score": 7.8586267332543756,
+        "final_score": 7.923904511032154,
+        "top": [
+          "likelihood",
+          "thin_test",
+          "place",
+          "exploration",
+          "dead_setting",
+          "detector_trust",
+          "recent_fix_commits",
+          "reverted",
+          "split_stores",
+          "wiring_hop"
+        ],
+        "file": "scripts/gan-loop/_fold_best.py"
+      }
+    },
+    {
+      "file": "scripts/gan-loop/_scale_909.py",
+      "signals": {
+        "recent_fix_commits": 0.0,
+        "thin_test": 1.0,
+        "wiring_hop": 0.0,
+        "dead_setting": 0.0,
+        "reverted": 0.0,
+        "split_stores": 0.0
+      },
+      "score": 7.921367,
+      "findings": 0,
+      "lines": 111,
+      "recovery_lens": "ui-event",
+      "likelihood": 4.908937230178893,
+      "attribution": {
+        "attribution_version": 1,
+        "mode": "rank",
+        "six_signal": {
+          "recent_fix_commits": 0.0,
+          "thin_test": 3.462860447493626,
+          "wiring_hop": 0.0,
+          "dead_setting": 0.0,
+          "reverted": 0.0,
+          "split_stores": 0.0,
+          "total": 3.462860447493626
+        },
+        "detector_trust": 0.0,
+        "place": 0.35676613947407204,
+        "likelihood": 4.908937230178893,
+        "exploration": 0.04444444444444444,
+        "raw_activity_total": 3.8196265869676984,
+        "raw_surface_total": 8.728563817146592,
+        "exploit_score": 7.8769225973469545,
+        "final_score": 7.921367041791399,
+        "top": [
+          "likelihood",
+          "thin_test",
+          "place",
+          "exploration",
+          "dead_setting",
+          "detector_trust",
+          "recent_fix_commits",
+          "reverted",
+          "split_stores",
+          "wiring_hop"
+        ],
+        "file": "scripts/gan-loop/_scale_909.py"
+      }
+    },
+    {
+      "file": "scripts/gan-loop/_restore_603.py",
+      "signals": {
+        "recent_fix_commits": 0.0,
+        "thin_test": 1.0,
+        "wiring_hop": 0.0,
+        "dead_setting": 0.0,
+        "reverted": 0.0,
+        "split_stores": 0.0
+      },
+      "score": 7.920814,
+      "findings": 0,
+      "lines": 77,
+      "recovery_lens": "ui-event",
+      "likelihood": 4.908384207497295,
+      "attribution": {
+        "attribution_version": 1,
+        "mode": "rank",
+        "six_signal": {
+          "recent_fix_commits": 0.0,
+          "thin_test": 3.462860447493626,
+          "wiring_hop": 0.0,
+          "dead_setting": 0.0,
+          "reverted": 0.0,
+          "split_stores": 0.0,
+          "total": 3.462860447493626
+        },
+        "detector_trust": 0.0,
+        "place": 0.35676613947407204,
+        "likelihood": 4.908384207497295,
+        "exploration": 0.04444444444444444,
+        "raw_activity_total": 3.8196265869676984,
+        "raw_surface_total": 8.728010794464993,
+        "exploit_score": 7.876369574665357,
+        "final_score": 7.920814019109801,
+        "top": [
+          "likelihood",
+          "thin_test",
+          "place",
+          "exploration",
+          "dead_setting",
+          "detector_trust",
+          "recent_fix_commits",
+          "reverted",
+          "split_stores",
+          "wiring_hop"
+        ],
+        "file": "scripts/gan-loop/_restore_603.py"
+      }
+    },
+    {
+      "file": "scripts/q8_probe_offline.py",
+      "signals": {
+        "recent_fix_commits": 0.0,
+        "thin_test": 1.0,
+        "wiring_hop": 0.0,
+        "dead_setting": 0.0,
+        "reverted": 0.0,
+        "split_stores": 0.0
+      },
+      "score": 7.911499,
+      "findings": 0,
+      "lines": 84,
+      "recovery_lens": "ui-event",
+      "likelihood": 4.815735825734461,
+      "attribution": {
+        "attribution_version": 1,
+        "mode": "rank",
+        "six_signal": {
+          "recent_fix_commits": 0.0,
+          "thin_test": 3.462860447493626,
+          "wiring_hop": 0.0,
+          "dead_setting": 0.0,
+          "reverted": 0.0,
+          "split_stores": 0.0,
+          "total": 3.462860447493626
+        },
+        "detector_trust": 0.0,
+        "place": 0.35676613947407204,
+        "likelihood": 4.815735825734461,
+        "exploration": 0.12777777777777777,
+        "raw_activity_total": 3.8196265869676984,
+        "raw_surface_total": 8.63536241270216,
+        "exploit_score": 7.783721192902523,
+        "final_score": 7.9114989706803005,
+        "top": [
+          "likelihood",
+          "thin_test",
+          "place",
+          "exploration",
+          "dead_setting",
+          "detector_trust",
+          "recent_fix_commits",
+          "reverted",
+          "split_stores",
+          "wiring_hop"
+        ],
+        "file": "scripts/q8_probe_offline.py"
+      }
+    },
+    {
+      "file": "scripts/gan-loop/_full_split.py",
+      "signals": {
+        "recent_fix_commits": 0.0,
+        "thin_test": 1.0,
+        "wiring_hop": 0.0,
+        "dead_setting": 0.0,
+        "reverted": 0.0,
+        "split_stores": 0.0
+      },
+      "score": 7.909119,
+      "findings": 0,
+      "lines": 105,
+      "recovery_lens": "ui-event",
+      "likelihood": 4.896689330158344,
+      "attribution": {
+        "attribution_version": 1,
+        "mode": "rank",
+        "six_signal": {
+          "recent_fix_commits": 0.0,
+          "thin_test": 3.462860447493626,
+          "wiring_hop": 0.0,
+          "dead_setting": 0.0,
+          "reverted": 0.0,
+          "split_stores": 0.0,
+          "total": 3.462860447493626
+        },
+        "detector_trust": 0.0,
+        "place": 0.35676613947407204,
+        "likelihood": 4.896689330158344,
+        "exploration": 0.04444444444444444,
+        "raw_activity_total": 3.8196265869676984,
+        "raw_surface_total": 8.716315917126042,
+        "exploit_score": 7.8646746973264055,
+        "final_score": 7.90911914177085,
+        "top": [
+          "likelihood",
+          "thin_test",
+          "place",
+          "exploration",
+          "dead_setting",
+          "detector_trust",
+          "recent_fix_commits",
+          "reverted",
+          "split_stores",
+          "wiring_hop"
+        ],
+        "file": "scripts/gan-loop/_full_split.py"
+      }
+    },
+    {
+      "file": "scripts/stage_moshi_rag_llama_tokenizer.py",
+      "signals": {
+        "recent_fix_commits": 0.0,
+        "thin_test": 1.0,
+        "wiring_hop": 0.0,
+        "dead_setting": 0.0,
+        "reverted": 0.0,
+        "split_stores": 0.0
+      },
+      "score": 7.900328,
+      "findings": 0,
+      "lines": 67,
+      "recovery_lens": "ui-event",
+      "likelihood": 4.804564459967388,
+      "attribution": {
+        "attribution_version": 1,
+        "mode": "rank",
+        "six_signal": {
+          "recent_fix_commits": 0.0,
+          "thin_test": 3.462860447493626,
+          "wiring_hop": 0.0,
+          "dead_setting": 0.0,
+          "reverted": 0.0,
+          "split_stores": 0.0,
+          "total": 3.462860447493626
+        },
+        "detector_trust": 0.0,
+        "place": 0.35676613947407204,
+        "likelihood": 4.804564459967388,
+        "exploration": 0.12777777777777777,
+        "raw_activity_total": 3.8196265869676984,
+        "raw_surface_total": 8.624191046935087,
+        "exploit_score": 7.77254982713545,
+        "final_score": 7.900327604913228,
+        "top": [
+          "likelihood",
+          "thin_test",
+          "place",
+          "exploration",
+          "dead_setting",
+          "detector_trust",
+          "recent_fix_commits",
+          "reverted",
+          "split_stores",
+          "wiring_hop"
+        ],
+        "file": "scripts/stage_moshi_rag_llama_tokenizer.py"
+      }
+    },
+    {
+      "file": "scripts/assets/build_voice_art.py",
+      "signals": {
+        "recent_fix_commits": 0.0,
+        "thin_test": 1.0,
+        "wiring_hop": 0.0,
+        "dead_setting": 0.0,
+        "reverted": 0.0,
+        "split_stores": 0.0
+      },
+      "score": 7.894852,
+      "findings": 0,
+      "lines": 57,
+      "recovery_lens": "ui-event",
+      "likelihood": 4.799088900292221,
+      "attribution": {
+        "attribution_version": 1,
+        "mode": "rank",
+        "six_signal": {
+          "recent_fix_commits": 0.0,
+          "thin_test": 3.462860447493626,
+          "wiring_hop": 0.0,
+          "dead_setting": 0.0,
+          "reverted": 0.0,
+          "split_stores": 0.0,
+          "total": 3.462860447493626
+        },
+        "detector_trust": 0.0,
+        "place": 0.35676613947407204,
+        "likelihood": 4.799088900292221,
+        "exploration": 0.12777777777777777,
+        "raw_activity_total": 3.8196265869676984,
+        "raw_surface_total": 8.61871548725992,
+        "exploit_score": 7.767074267460282,
+        "final_score": 7.894852045238061,
+        "top": [
+          "likelihood",
+          "thin_test",
+          "place",
+          "exploration",
+          "dead_setting",
+          "detector_trust",
+          "recent_fix_commits",
+          "reverted",
+          "split_stores",
+          "wiring_hop"
+        ],
+        "file": "scripts/assets/build_voice_art.py"
+      }
+    },
+    {
+      "file": "scripts/q8_rescore_medium.py",
+      "signals": {
+        "recent_fix_commits": 0.0,
+        "thin_test": 1.0,
+        "wiring_hop": 0.0,
+        "dead_setting": 0.0,
+        "reverted": 0.0,
+        "split_stores": 0.0
+      },
+      "score": 7.885743,
+      "findings": 0,
+      "lines": 51,
+      "recovery_lens": "ui-event",
+      "likelihood": 4.789980232290982,
+      "attribution": {
+        "attribution_version": 1,
+        "mode": "rank",
+        "six_signal": {
+          "recent_fix_commits": 0.0,
+          "thin_test": 3.462860447493626,
+          "wiring_hop": 0.0,
+          "dead_setting": 0.0,
+          "reverted": 0.0,
+          "split_stores": 0.0,
+          "total": 3.462860447493626
+        },
+        "detector_trust": 0.0,
+        "place": 0.35676613947407204,
+        "likelihood": 4.789980232290982,
+        "exploration": 0.12777777777777777,
+        "raw_activity_total": 3.8196265869676984,
+        "raw_surface_total": 8.60960681925868,
+        "exploit_score": 7.757965599459044,
+        "final_score": 7.885743377236821,
+        "top": [
+          "likelihood",
+          "thin_test",
+          "place",
+          "exploration",
+          "dead_setting",
+          "detector_trust",
+          "recent_fix_commits",
+          "reverted",
+          "split_stores",
+          "wiring_hop"
+        ],
+        "file": "scripts/q8_rescore_medium.py"
+      }
+    },
+    {
+      "file": "scripts/personaplex_q8_pod_finish.py",
+      "signals": {
+        "recent_fix_commits": 0.0,
+        "thin_test": 1.0,
+        "wiring_hop": 0.0,
+        "dead_setting": 0.0,
+        "reverted": 0.0,
+        "split_stores": 0.0
+      },
+      "score": 7.875648,
+      "findings": 0,
+      "lines": 50,
+      "recovery_lens": "ui-event",
+      "likelihood": 4.779884685685614,
+      "attribution": {
+        "attribution_version": 1,
+        "mode": "rank",
+        "six_signal": {
+          "recent_fix_commits": 0.0,
+          "thin_test": 3.462860447493626,
+          "wiring_hop": 0.0,
+          "dead_setting": 0.0,
+          "reverted": 0.0,
+          "split_stores": 0.0,
+          "total": 3.462860447493626
+        },
+        "detector_trust": 0.0,
+        "place": 0.35676613947407204,
+        "likelihood": 4.779884685685614,
+        "exploration": 0.12777777777777777,
+        "raw_activity_total": 3.8196265869676984,
+        "raw_surface_total": 8.599511272653313,
+        "exploit_score": 7.747870052853676,
+        "final_score": 7.875647830631454,
+        "top": [
+          "likelihood",
+          "thin_test",
+          "place",
+          "exploration",
+          "dead_setting",
+          "detector_trust",
+          "recent_fix_commits",
+          "reverted",
+          "split_stores",
+          "wiring_hop"
+        ],
+        "file": "scripts/personaplex_q8_pod_finish.py"
       }
     },
     {
@@ -2123,35 +2064,36 @@
         "reverted": 0.0,
         "split_stores": 0.0
       },
-      "score": 7.075985,
+      "score": 7.836637,
       "findings": 0,
-      "lines": 18,
-      "likelihood": 4.390778043697873,
+      "lines": 44,
+      "recovery_lens": "ui-event",
+      "likelihood": 4.803373470566868,
       "attribution": {
         "attribution_version": 1,
         "mode": "rank",
         "six_signal": {
-          "recent_fix_commits": -0.0,
-          "thin_test": 2.751770082693268,
+          "recent_fix_commits": 0.0,
+          "thin_test": 3.462860447493626,
           "wiring_hop": 0.0,
           "dead_setting": 0.0,
           "reverted": 0.0,
           "split_stores": 0.0,
-          "total": 2.751770082693268
+          "total": 3.462860447493626
         },
         "detector_trust": 0.0,
-        "place": 0.17878382922696617,
-        "likelihood": 4.390778043697873,
-        "exploration": 0.18649893172778523,
-        "raw_activity_total": 2.930553911920234,
-        "raw_surface_total": 7.321331955618107,
-        "exploit_score": 6.88948560313681,
-        "final_score": 7.075984534864595,
+        "place": 0.35676613947407204,
+        "likelihood": 4.803373470566868,
+        "exploration": 0.06527777777777778,
+        "raw_activity_total": 3.8196265869676984,
+        "raw_surface_total": 8.623000057534567,
+        "exploit_score": 7.77135883773493,
+        "final_score": 7.836636615512708,
         "top": [
           "likelihood",
           "thin_test",
-          "exploration",
           "place",
+          "exploration",
           "dead_setting",
           "detector_trust",
           "recent_fix_commits",
@@ -2163,7 +2105,7 @@
       }
     },
     {
-      "file": "build/lib/hive_planner/models.py",
+      "file": "src/hive_planner/voice_task.py",
       "signals": {
         "recent_fix_commits": 0.0,
         "thin_test": 1.0,
@@ -2172,30 +2114,31 @@
         "reverted": 0.0,
         "split_stores": 0.0
       },
-      "score": 7.054459,
+      "score": 7.836604,
       "findings": 0,
-      "lines": 43,
-      "likelihood": 4.267333627741957,
+      "lines": 2461,
+      "recovery_lens": "ui-event",
+      "likelihood": 4.998496588126557,
       "attribution": {
         "attribution_version": 1,
         "mode": "rank",
         "six_signal": {
-          "recent_fix_commits": -0.0,
-          "thin_test": 2.751770082693268,
+          "recent_fix_commits": 0.0,
+          "thin_test": 3.462860447493626,
           "wiring_hop": 0.0,
           "dead_setting": 0.0,
           "reverted": 0.0,
           "split_stores": 0.0,
-          "total": 2.751770082693268
+          "total": 3.462860447493626
         },
         "detector_trust": 0.0,
-        "place": 0.2424175054135224,
-        "likelihood": 4.267333627741957,
-        "exploration": 0.25,
-        "raw_activity_total": 2.99418758810679,
-        "raw_surface_total": 7.261521215848747,
-        "exploit_score": 6.804458633954375,
-        "final_score": 7.054458633954375,
+        "place": 0.01926459828967947,
+        "likelihood": 4.998496588126557,
+        "exploration": 0.03153153153153153,
+        "raw_activity_total": 3.4821250457833055,
+        "raw_surface_total": 8.480621633909863,
+        "exploit_score": 7.805072390834141,
+        "final_score": 7.836603922365673,
         "top": [
           "likelihood",
           "thin_test",
@@ -2208,11 +2151,11 @@
           "split_stores",
           "wiring_hop"
         ],
-        "file": "build/lib/hive_planner/models.py"
+        "file": "src/hive_planner/voice_task.py"
       }
     },
     {
-      "file": "vendor/spec-kit/src/specify_cli/authentication/github.py",
+      "file": "src/hive_planner/voice_lock.py",
       "signals": {
         "recent_fix_commits": 0.0,
         "thin_test": 1.0,
@@ -2221,30 +2164,31 @@
         "reverted": 0.0,
         "split_stores": 0.0
       },
-      "score": 6.920367,
+      "score": 7.768412,
       "findings": 0,
-      "lines": 25,
-      "likelihood": 4.164534005743945,
+      "lines": 117,
+      "recovery_lens": "ui-event",
+      "likelihood": 4.919888103475857,
       "attribution": {
         "attribution_version": 1,
         "mode": "rank",
         "six_signal": {
-          "recent_fix_commits": -0.0,
-          "thin_test": 2.751770082693268,
+          "recent_fix_commits": 0.0,
+          "thin_test": 3.462860447493626,
           "wiring_hop": 0.0,
           "dead_setting": 0.0,
           "reverted": 0.0,
           "split_stores": 0.0,
-          "total": 2.751770082693268
+          "total": 3.462860447493626
         },
         "detector_trust": 0.0,
-        "place": 0.1904902828573942,
-        "likelihood": 4.164534005743945,
-        "exploration": 0.25,
-        "raw_activity_total": 2.942260365550662,
-        "raw_surface_total": 7.1067943712946064,
-        "exploit_score": 6.6703668655043895,
-        "final_score": 6.9203668655043895,
+        "place": 0.01926459828967947,
+        "likelihood": 4.919888103475857,
+        "exploration": 0.04194819819819819,
+        "raw_activity_total": 3.4821250457833055,
+        "raw_surface_total": 8.402013149259162,
+        "exploit_score": 7.726463906183442,
+        "final_score": 7.76841210438164,
         "top": [
           "likelihood",
           "thin_test",
@@ -2257,11 +2201,11 @@
           "split_stores",
           "wiring_hop"
         ],
-        "file": "vendor/spec-kit/src/specify_cli/authentication/github.py"
+        "file": "src/hive_planner/voice_lock.py"
       }
     },
     {
-      "file": "src/hive_planner/__main__.py",
+      "file": "docs/specs/Voice_Bot/pod-artifacts/quantize.py",
       "signals": {
         "recent_fix_commits": 0.0,
         "thin_test": 1.0,
@@ -2270,30 +2214,131 @@
         "reverted": 0.0,
         "split_stores": 0.0
       },
-      "score": 6.571761,
+      "score": 7.667077,
       "findings": 0,
-      "lines": 5,
-      "likelihood": 3.5608959005909515,
+      "lines": 61,
+      "recovery_lens": "ui-event",
+      "likelihood": 4.814977600610888,
       "attribution": {
         "attribution_version": 1,
         "mode": "rank",
         "six_signal": {
-          "recent_fix_commits": -0.0,
-          "thin_test": 2.751770082693268,
+          "recent_fix_commits": 0.0,
+          "thin_test": 3.462860447493626,
           "wiring_hop": 0.0,
           "dead_setting": 0.0,
           "reverted": 0.0,
           "split_stores": 0.0,
-          "total": 2.751770082693268
+          "total": 3.462860447493626
         },
         "detector_trust": 0.0,
-        "place": 0.8903189202933081,
-        "likelihood": 3.5608959005909515,
-        "exploration": 0.12533333333333332,
-        "raw_activity_total": 3.642089002986576,
-        "raw_surface_total": 7.202984903577527,
-        "exploit_score": 6.446427194490943,
-        "final_score": 6.571760527824277,
+        "place": 0.0,
+        "likelihood": 4.814977600610888,
+        "exploration": 0.05533706830784657,
+        "raw_activity_total": 3.462860447493626,
+        "raw_surface_total": 8.277838048104513,
+        "exploit_score": 7.6117397617248885,
+        "final_score": 7.667076830032735,
+        "top": [
+          "likelihood",
+          "thin_test",
+          "exploration",
+          "dead_setting",
+          "detector_trust",
+          "place",
+          "recent_fix_commits",
+          "reverted",
+          "split_stores",
+          "wiring_hop"
+        ],
+        "file": "docs/specs/Voice_Bot/pod-artifacts/quantize.py"
+      }
+    },
+    {
+      "file": "src/hive_planner/frozen_entry.py",
+      "signals": {
+        "recent_fix_commits": 0.0,
+        "thin_test": 1.0,
+        "wiring_hop": 0.0,
+        "dead_setting": 0.0,
+        "reverted": 0.0,
+        "split_stores": 0.0
+      },
+      "score": 7.61438,
+      "findings": 0,
+      "lines": 41,
+      "recovery_lens": "ui-event",
+      "likelihood": 4.765855672477711,
+      "attribution": {
+        "attribution_version": 1,
+        "mode": "rank",
+        "six_signal": {
+          "recent_fix_commits": 0.0,
+          "thin_test": 3.462860447493626,
+          "wiring_hop": 0.0,
+          "dead_setting": 0.0,
+          "reverted": 0.0,
+          "split_stores": 0.0,
+          "total": 3.462860447493626
+        },
+        "detector_trust": 0.0,
+        "place": 0.01926459828967947,
+        "likelihood": 4.765855672477711,
+        "exploration": 0.04194819819819819,
+        "raw_activity_total": 3.4821250457833055,
+        "raw_surface_total": 8.247980718261017,
+        "exploit_score": 7.5724314751852955,
+        "final_score": 7.614379673383493,
+        "top": [
+          "likelihood",
+          "thin_test",
+          "exploration",
+          "place",
+          "dead_setting",
+          "detector_trust",
+          "recent_fix_commits",
+          "reverted",
+          "split_stores",
+          "wiring_hop"
+        ],
+        "file": "src/hive_planner/frozen_entry.py"
+      }
+    },
+    {
+      "file": "scripts/q8_drop3_control.py",
+      "signals": {
+        "recent_fix_commits": 0.0,
+        "thin_test": 1.0,
+        "wiring_hop": 0.0,
+        "dead_setting": 0.0,
+        "reverted": 0.0,
+        "split_stores": 0.0
+      },
+      "score": 7.475227,
+      "findings": 0,
+      "lines": 24,
+      "recovery_lens": "ui-event",
+      "likelihood": 4.379463555009692,
+      "attribution": {
+        "attribution_version": 1,
+        "mode": "rank",
+        "six_signal": {
+          "recent_fix_commits": 0.0,
+          "thin_test": 3.462860447493626,
+          "wiring_hop": 0.0,
+          "dead_setting": 0.0,
+          "reverted": 0.0,
+          "split_stores": 0.0,
+          "total": 3.462860447493626
+        },
+        "detector_trust": 0.0,
+        "place": 0.35676613947407204,
+        "likelihood": 4.379463555009692,
+        "exploration": 0.12777777777777777,
+        "raw_activity_total": 3.8196265869676984,
+        "raw_surface_total": 8.19909014197739,
+        "exploit_score": 7.347448922177754,
+        "final_score": 7.475226699955531,
         "top": [
           "likelihood",
           "thin_test",
@@ -2306,7 +2351,107 @@
           "split_stores",
           "wiring_hop"
         ],
-        "file": "src/hive_planner/__main__.py"
+        "file": "scripts/q8_drop3_control.py"
+      }
+    },
+    {
+      "file": "src/hive_planner/launcher/cursor_submitter/__main__.py",
+      "signals": {
+        "recent_fix_commits": 0.0,
+        "thin_test": 1.0,
+        "wiring_hop": 0.0,
+        "dead_setting": 0.0,
+        "reverted": 0.0,
+        "split_stores": 0.0
+      },
+      "score": 7.090977,
+      "findings": 0,
+      "lines": 23,
+      "recovery_lens": "ui-event",
+      "likelihood": 4.259119244536192,
+      "attribution": {
+        "attribution_version": 1,
+        "mode": "rank",
+        "six_signal": {
+          "recent_fix_commits": 0.0,
+          "thin_test": 3.462860447493626,
+          "wiring_hop": 0.0,
+          "dead_setting": 0.0,
+          "reverted": 0.0,
+          "split_stores": 0.0,
+          "total": 3.462860447493626
+        },
+        "detector_trust": 0.0,
+        "place": 0.01926459828967947,
+        "likelihood": 4.259119244536192,
+        "exploration": 0.025281531531531534,
+        "raw_activity_total": 3.4821250457833055,
+        "raw_surface_total": 7.741244290319498,
+        "exploit_score": 7.065695047243777,
+        "final_score": 7.090976578775308,
+        "top": [
+          "likelihood",
+          "thin_test",
+          "exploration",
+          "place",
+          "dead_setting",
+          "detector_trust",
+          "recent_fix_commits",
+          "reverted",
+          "split_stores",
+          "wiring_hop"
+        ],
+        "file": "src/hive_planner/launcher/cursor_submitter/__main__.py"
+      }
+    },
+    {
+      "file": "scripts/sandbox_rank_tournament.py",
+      "signals": {
+        "recent_fix_commits": 1.0,
+        "thin_test": 0.0,
+        "wiring_hop": 1.0,
+        "dead_setting": 1.0,
+        "reverted": 0.0,
+        "split_stores": 0.0
+      },
+      "score": 6.476668,
+      "findings": 0,
+      "lines": 172,
+      "recovery_lens": "ui-event",
+      "likelihood": 3.9517152520616095,
+      "attribution": {
+        "attribution_version": 1,
+        "mode": "rank",
+        "six_signal": {
+          "recent_fix_commits": 0.7342553406070739,
+          "thin_test": 0.0,
+          "wiring_hop": 1.292334644696277,
+          "dead_setting": 0.48381464406346825,
+          "reverted": 0.0,
+          "split_stores": 0.0,
+          "total": 2.510404629366819
+        },
+        "detector_trust": 0.0,
+        "place": 0.35676613947407204,
+        "likelihood": 3.9517152520616095,
+        "exploration": 0.06527777777777778,
+        "raw_activity_total": 2.867170768840891,
+        "raw_surface_total": 6.8188860209025,
+        "exploit_score": 6.41139001650783,
+        "final_score": 6.476667794285608,
+        "top": [
+          "likelihood",
+          "wiring_hop",
+          "recent_fix_commits",
+          "dead_setting",
+          "place",
+          "exploration",
+          "detector_trust",
+          "reverted",
+          "split_stores",
+          "thin_test"
+        ],
+        "file": "scripts/sandbox_rank_tournament.py"
       }
     },
     {
@@ -2319,35 +2464,36 @@
         "reverted": 0.0,
         "split_stores": 0.0
       },
-      "score": 6.348021,
+      "score": 6.471437,
       "findings": 0,
       "lines": 5,
+      "recovery_lens": "ui-event",
       "likelihood": 3.5608959005909515,
       "attribution": {
         "attribution_version": 1,
         "mode": "rank",
         "six_signal": {
-          "recent_fix_commits": -0.0,
-          "thin_test": 2.751770082693268,
+          "recent_fix_commits": 0.0,
+          "thin_test": 3.462860447493626,
           "wiring_hop": 0.0,
           "dead_setting": 0.0,
           "reverted": 0.0,
           "split_stores": 0.0,
-          "total": 2.751770082693268
+          "total": 3.462860447493626
         },
         "detector_trust": 0.0,
-        "place": 0.2424175054135224,
+        "place": 0.1167018500177503,
         "likelihood": 3.5608959005909515,
-        "exploration": 0.25,
-        "raw_activity_total": 2.99418758810679,
-        "raw_surface_total": 6.555083488697742,
-        "exploit_score": 6.098020906803369,
-        "final_score": 6.348020906803369,
+        "exploration": 0.05533706830784657,
+        "raw_activity_total": 3.5795622975113766,
+        "raw_surface_total": 7.140458198102328,
+        "exploit_score": 6.4160994415708235,
+        "final_score": 6.47143650987867,
         "top": [
           "likelihood",
           "thin_test",
-          "exploration",
           "place",
+          "exploration",
           "dead_setting",
           "detector_trust",
           "recent_fix_commits",
@@ -2357,55 +2503,14 @@
         ],
         "file": "build/lib/hive_planner/__main__.py"
       }
-    },
-    {
-      "file": "src/hive_planner/sandbox_rank_detect.py",
-      "signals": {
-        "recent_fix_commits": 0.0,
-        "thin_test": 0.0,
-        "wiring_hop": 1.0,
-        "dead_setting": 0.0,
-        "reverted": 0.0,
-        "split_stores": 0.0
-      },
-      "score": 6.265315,
-      "findings": 0,
-      "lines": 933,
-      "likelihood": 3.9958706502163674,
-      "attribution": {
-        "attribution_version": 1,
-        "mode": "rank",
-        "six_signal": {
-          "recent_fix_commits": -0.0,
-          "thin_test": 0.0,
-          "wiring_hop": 1.503941352231641,
-          "dead_setting": 0.0,
-          "reverted": 0.0,
-          "split_stores": 0.0,
-          "total": 1.503941352231641
-        },
-        "detector_trust": 0.0,
-        "place": 0.8903189202933081,
-        "likelihood": 3.9958706502163674,
-        "exploration": 0.12533333333333332,
-        "raw_activity_total": 2.394260272524949,
-        "raw_surface_total": 6.390130922741316,
-        "exploit_score": 6.139981508700813,
-        "final_score": 6.2653148420341465,
-        "top": [
-          "likelihood",
-          "wiring_hop",
-          "place",
-          "exploration",
-          "dead_setting",
-          "detector_trust",
-          "recent_fix_commits",
-          "reverted",
-          "split_stores",
-          "thin_test"
-        ],
-        "file": "src/hive_planner/sandbox_rank_detect.py"
-      }
     }
+  ],
+  "draw": [
+    1.059307,
+    3.46286,
+    1.292335,
+    0.483815,
+    0.199721,
+    0.376585
   ]
 }

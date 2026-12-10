@@ -94,7 +94,36 @@ def test_join_creates_the_cluster_with_this_chats_slot_and_leave_takes_it_out(ro
     assert pager.load_config(root)["clusters"]["backend"]["mode"] == "any"  # set once, at creation
     assert clusters.leave(root, "backend", "s-qa")["members"] == ["dev"]
     with pytest.raises(pager.PagerError, match="join the pager first"):
-        clusters.join(root, "backend", "no-slot")
+        clusters.leave(root, "backend", "no-slot")
+
+
+def test_cluster_join_from_a_chat_not_on_the_pager_does_both(root: Path):
+    result = clusters.join(root, "backend", "new-chat")
+    slot = pager.agent_id("new-chat")
+    assert result["slot"] == slot and result["joined_pager"] is True and result["members"] == [slot]
+    assert pager.load_config(root)["slots"][slot]["session"] == "new-chat"
+    assert "joined_pager" not in clusters.join(root, "frontend", "new-chat")  # already on it
+
+
+def test_cluster_create_does_not_add_or_onboard_the_caller(root: Path):
+    before = set(pager.load_config(root)["slots"])
+    assert clusters.create(root, "backend")["members"] == []
+    assert set(pager.load_config(root)["slots"]) == before
+
+
+@pytest.mark.parametrize("name, why", [("Bad Name", "not allowed"), ("qa", "already used by slot")])
+def test_a_bad_cluster_name_joins_nothing(root: Path, name: str, why: str):
+    before = set(pager.load_config(root)["slots"])
+    with pytest.raises(pager.PagerError, match=why):
+        clusters.join(root, name, "new-chat")
+    assert set(pager.load_config(root)["slots"]) == before
+
+
+def test_a_refused_sealed_join_says_the_pager_join_happened(root: Path):
+    clusters.create(root, "vault", members=["qa"], silo=True)
+    with pytest.raises(pager.PagerError, match="permission needed.*did join the pager"):
+        clusters.join(root, "vault", "new-chat")
+    assert clusters.join(root, "vault", "new-chat", operator_confirm=True)["slot"] == pager.agent_id("new-chat")
 
 
 def test_roster_and_whoami_show_clusters(root: Path):

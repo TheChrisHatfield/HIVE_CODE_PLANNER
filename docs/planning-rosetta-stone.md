@@ -107,6 +107,7 @@ Use this file as the top-level legend for:
 - `workflow.blueprint_first`
 - `spec.flow`
 - `memory.agents_md`
+- `runtime.inspect`
 
 **THREAD COVERAGE:** Tool-role strategy and planning stack design.
 
@@ -620,6 +621,29 @@ Use this file as the top-level legend for:
 
 ***
 
+## [HOOK:runtime.inspect]
+
+**HOOK_ID:** `runtime.inspect`
+
+**Meaning:** Boundary traces and MCP inspect tools for a running Hive Planner GUI. mcp-serve stays a separate process. Opt-in DAP listen is on mcp-serve (`hive_inspect_dap` / `HIVE_INSPECTOR=1`). Agent-driven break/step/locals are HD-I006 MCP tools on mcp-serve, not on the GUI. No OpenTelemetry in the tkinter GUI (desktop R5).
+
+**PRIMARY FILES:**
+
+- [hive-desktop-v1 spec](./specs/hive-desktop-v1/spec.md) (R6c)
+- [hive-desktop-v1 plan](./specs/hive-desktop-v1/plan.md)
+- [hive-desktop-v1 tasks](./specs/hive-desktop-v1/tasks.md)
+- [Voice_Bot spec](./specs/Voice_Bot/spec.md) (R39 live launcher + T058)
+
+**UNLOCKS:**
+
+- `workflow.tools`
+- `change.validation`
+- `voice.experience`
+
+**THREAD COVERAGE:** Agent-accessible execution inspect for MCP/UI control; talk-path proof stays Voice_Bot.
+
+***
+
 ## [HOOK:next.files]
 
 **HOOK_ID:** `next.files`
@@ -639,6 +663,167 @@ Use this file as the top-level legend for:
 - change-impact rule file
 
 **THREAD COVERAGE:** Future implementation backlog from the thread.
+
+***
+
+## Voice_Bot hook block (extracted from tertiary Mushi source)
+
+**Source:** `context-library/sources/imported/Mushi AI_Cursor a.md` (`[HOOK:*]` blocks, lines ~1816–2450). These anchors are extracted here so a repo-only agent can decompress `docs/specs/Voice_Bot/spec.md`. **PRIMARY FILES in the Mushi blocks are research placeholders, not repo paths.** Treat them as proposals until copied into a spec or plan. Anchors are condensed; the Mushi block is the full text.
+
+***
+
+### [HOOK:voice.experience]
+
+**HOOK_ID:** `voice.experience` · **Meaning:** Grok-like conversational coding. Continuous voice; delegate without ending the session; discuss while work runs; grounded progress; follow-ups, interruption, explicit cancel. Dictation plus read-aloud alone does not satisfy it.
+**UNLOCKS:** `agent.handoff`, `voice.interruption`, `voice.results`, `change.validation`
+
+***
+
+### [HOOK:integration.strategy]
+
+**HOOK_ID:** `integration.strategy` · **Meaning:** Native-first investigation with a separate, labeled ACP fallback. Never describe a separate CLI session as the existing native chat.
+**UNLOCKS:** `cursor.native_chat`, `cursor.mcp`, `cursor.acp`, `cursor.extension`
+
+***
+
+### [HOOK:cursor.native_chat]
+
+**HOOK_ID:** `cursor.native_chat` · **Meaning:** Four separate questions about the active native conversation: submit an external turn; target the active conversation; read native progress or context; replace the native voice provider. No undocumented commands or UI automation as core architecture.
+**UNLOCKS:** `research.capabilities`, `cursor.extension`, `cursor.mcp`, `integration.strategy`
+
+***
+
+### [HOOK:cursor.mcp]
+
+**HOOK_ID:** `cursor.mcp` · **Meaning:** Cursor calling a local voice tool is not an external service pushing a turn into chat. Test whether a listening tool blocks concurrent work. MCP is optional for a Pipecat-to-ACP bridge.
+**UNLOCKS:** `cursor.native_chat`, `voice.pipeline`, `cursor.rules`
+
+***
+
+### [HOOK:cursor.acp]
+
+**HOOK_ID:** `cursor.acp` · **Meaning:** Persistent bidirectional JSON-RPC client for `agent acp`: initialize, authenticate, sessions, prompts, updates, permissions, cancellation. Revalidate executable, framing, methods, and schemas on the selected release. Session ownership is separate from native IDE chat.
+**UNLOCKS:** `agent.sessions`, `agent.events`, `agent.permissions`, `research.capabilities`
+
+***
+
+### [HOOK:cursor.print_mode]
+
+**HOOK_ID:** `cursor.print_mode` · **Meaning:** Noninteractive CLI output. Keep as a smoke test or constrained automation route only. Not a substitute for session, permission, or cancellation semantics.
+**UNLOCKS:** `cursor.acp`, `integration.strategy`
+
+***
+
+### [HOOK:cursor.extension]
+
+**HOOK_ID:** `cursor.extension` · **Meaning:** In-editor layer: capture editor context; start, stop, mute, transcript, task status, and approval controls; open files and show changes; manage the voice service lifecycle. Revalidate Cursor extension APIs before use. Configuration APIs do not give native-chat control.
+**UNLOCKS:** `editor.context`, `cursor.mcp`, `agent.permissions`, `cursor.native_chat`
+
+***
+
+### [HOOK:editor.context]
+
+**HOOK_ID:** `editor.context` · **Meaning:** Versioned snapshot tying spoken references to editor state: workspace, path, selection, document version, dirty state, diagnostics. Detect changes after capture. Ask before saving. Reconcile stale edits rather than overwrite (spec: block and tell the user; no automatic reconcile).
+**UNLOCKS:** `agent.handoff`, `change.impact`, `change.validation`
+
+***
+
+### [HOOK:voice.pipeline]
+
+**HOOK_ID:** `voice.pipeline` · **Meaning:** Audio transport and session lifecycle; route tool requests to editor or coding adapters; feed results back. Verify callbacks, timeouts, and concurrency by test, not by inferring from a cancellation setting.
+**UNLOCKS:** `voice.moshi`, `agent.handoff`, `voice.results`, `voice.interruption`
+
+***
+
+### [HOOK:voice.moshi]
+
+**HOOK_ID:** `voice.moshi` · **Meaning:** Full-duplex audio is not reliable transcription. Do not assume stock Moshi emits structured tool calls or faithfully narrates external results. Test transcription, tool selection, and result narration as independent checks.
+**UNLOCKS:** `voice.pipeline`, `voice.results`, `resource.constraints`, `research.capabilities`, `voice.llamacpp_rag`
+
+***
+
+### [HOOK:voice.grok_reference]
+
+**HOOK_ID:** `voice.grok_reference` · **Meaning:** Grok is a behavioral reference only. Proposed tool names are not recovered Cursor schemas. An optional Grok-backed prototype is not a required dependency.
+**UNLOCKS:** `agent.handoff`, `voice.experience`, `research.capabilities`
+
+***
+
+### [HOOK:agent.handoff]
+
+**HOOK_ID:** `agent.handoff` · **Meaning:** Narrow delegation. Coding tools: submit, status, queue follow-up, diff, cancel. Editor tools: context, navigate, show diff. No unrestricted shell from the voice controller. Validate arguments; bind each request to a workspace and task.
+**UNLOCKS:** `agent.sessions`, `editor.context`, `agent.permissions`, `security.boundaries`
+
+***
+
+### [HOOK:agent.sessions]
+
+**HOOK_ID:** `agent.sessions` · **Meaning:** Track voice sessions, coding sessions, tasks, tool calls, protocol requests, and snapshots separately with explicit ID mappings. Serialize coding turns per session; queue follow-ups; dedupe retries; define disconnect, reconnect, timeout, and shutdown. Never map "latest CLI session" to "current native chat."
+**UNLOCKS:** `agent.events`, `voice.interruption`, `cursor.acp`, `change.validation`
+
+***
+
+### [HOOK:agent.events]
+
+**HOOK_ID:** `agent.events` · **Meaning:** Normalized event names: `transcript.final`, `context.snapshot`, `task.started`, `task.progress`, `task.awaiting_approval`, `task.completed`, `task.failed`, `speech.interrupted`. Keep provider messages behind adapters. Preserve raw events for diagnosis.
+**UNLOCKS:** `agent.sessions`, `voice.results`, `agent.permissions`
+
+***
+
+### [HOOK:agent.permissions]
+
+**HOOK_ID:** `agent.permissions` · **Meaning:** Bind each approval to the exact request, action, arguments, workspace, and task. Never auto-approve writes or commands. Keep protocol reading active while waiting. Handle denial, timeout, disconnect, and shutdown. Start with visible UI approval; ambient speech is not authorization.
+**UNLOCKS:** `security.boundaries`, `change.validation`, `cursor.extension`
+
+***
+
+### [HOOK:voice.interruption]
+
+**HOOK_ID:** `voice.interruption` · **Meaning:** Stop talking stops playback. Cancel the task requests coding cancellation. Ending audio does not terminate unrelated work. Cancellation does not revert edits. Record requested and acknowledged as distinct states.
+**UNLOCKS:** `agent.sessions`, `voice.pipeline`, `change.validation`
+
+***
+
+### [HOOK:voice.results]
+
+**HOOK_ID:** `voice.results` · **Meaning:** Short spoken summaries separate from full written results. Speak meaningful milestones, not tokens. Use actual task evidence. A completed turn is not proof of success. Tests not run must not be reported as passed. No "I fixed it" before a supported outcome.
+**UNLOCKS:** `agent.events`, `voice.moshi`, `change.validation`
+
+***
+
+### [HOOK:security.boundaries]
+
+**HOOK_ID:** `security.boundaries` · **Meaning:** Privacy and execution limits for the local integration: limit captured content and exclude secrets; authenticate local service connections; validate paths and restrict workspace access; validate tool arguments; never turn model output into executable commands; separate conversation from execution authorization.
+**UNLOCKS:** `agent.permissions`, `editor.context`, `resource.constraints`
+
+***
+
+### [HOOK:resource.constraints]
+
+**HOOK_ID:** `resource.constraints` · **Meaning:** Pin model checkpoint and backend; recheck hardware and OS claims on the selected configuration; measure audio latency and resource use; record licensing; separate optional cloud references from the runtime. Do not promote old hardware estimates to fixed requirements.
+**UNLOCKS:** `voice.moshi`, `voice.pipeline`, `research.capabilities`, `voice.llamacpp_rag`
+
+***
+
+### [HOOK:research.capabilities]
+
+**HOOK_ID:** `research.capabilities` · **Meaning:** Evidence register for consequential claims: component, version, claim, test, result, evidence. Covers native chat submit and targeting, ACP schemas, extension registration, Pipecat concurrency, and Moshi transcription, tools, and grounding. Record unsupported and unresolved capabilities explicitly.
+**UNLOCKS:** `cursor.native_chat`, `cursor.acp`, `voice.pipeline`, `voice.moshi`, `voice.llamacpp_rag`
+
+***
+
+### [HOOK:voice.llamacpp_rag]
+
+**HOOK_ID:** `voice.llamacpp_rag` · **Meaning:** Operator llama.cpp Moshi-RAG chat (Profile A). Research (v1.0, `--n-cpu-moe`, TurboQuant, MoE-APEX, expert LRU) is tertiary. Spec R41 is execution truth. Load the feature Rosetta, not raw papers, unless a hook PRIMARY FILE is missing.
+
+**PRIMARY FILES:**
+
+- [Voice_Bot llama.cpp research Rosetta Stone](./specs/Voice_Bot/llamacpp-research-rosetta-stone.md)
+- [Profile A applicability cartridge](./specs/Voice_Bot/research/profile-a-applicability-cartridge.md)
+- [Concept graph (principle transfer)](./specs/Voice_Bot/research/concept-graph-emergent.md)
+- [Voice_Bot spec.md](./specs/Voice_Bot/spec.md) (R41)
+
+**UNLOCKS:** `research.llamacpp_v1`, `research.n_cpu_moe`, `research.turboquant`, `research.moe_apex`, `research.moe_expert_cache`, `resource.constraints`
 
 ***
 
@@ -668,5 +853,6 @@ The hooks above cover the major complexity strands developed across the thread:
 - startup loading and repo anchors
 - shared graph memory (staging/permanent)
 - graph-native representation
+- Voice_Bot llama.cpp RAG research (`voice.llamacpp_rag` → feature Rosetta + cartridges)
 
 This coverage is sufficient to recover the major concepts and their relationships without rereading the entire thread linearly.[^16_1][^16_4][^16_5]

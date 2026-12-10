@@ -1,12 +1,12 @@
 # Voice_Bot acceptance crosswalk (P2)
 
-Maps spec Acceptance 1–22 and SC-001–SC-014 to named tests in `tests/` and to live evidence in `evidence-register.md`.
+Maps spec Acceptance 1–23 and SC-001–SC-015 to named tests in `tests/` and to live evidence in `evidence-register.md`.
 
 Verified 2026-11-12: `py -3.11 -m pytest tests -k "voice or acp" -q` → 390 passed, 2 skipped, 1863 deselected (2026-11-12 re-run after C1 added the STT gate test; Windows PowerShell, repo root, single run). Count is from the pytest summary line; re-measure before quoting it elsewhere.
 
 Status key: **covered** = a named test exercises the integrated path; **partial** = some assertion missing; **open** = blocked by a recorded blocker.
 
-Note: `spec.md` says "Acceptance 1–21" in its gate and blocker text, but the list has 22 items. AC 22 (self-contained deploy) is covered and is listed here.
+Note: `spec.md` acceptance list is 1–23. AC 22 is covered. AC 23 / SC-015 (R41 llama.cpp Profile A) are **partly covered**: LL-T002/003 fixtures done; operator LL-T001 `-h` and LL-T004 still open.
 
 ## Acceptance criteria
 
@@ -35,6 +35,7 @@ Note: `spec.md` says "Acceptance 1–21" in its gate and blocker text, but the l
 | 21 edge rules R25–R29 through submit and approval | covered | `test_voice_bot_edges.py::test_call_end_during_pending_approval_does_not_cancel_and_does_not_speak`; `::test_restart_moves_in_flight_task_to_unknown_and_discards_queue`; `::test_second_approval_is_refused_while_one_is_pending`; `::test_snapshot_scope_no_file_unsaved_and_binary`; `::test_agent_mode_stays_disabled`; `test_voice_bot_retry_dedupe.py`. R29 session scope after call end + restart: `test_voice_bot_r21_decisions.py::test_restart_after_call_end_opens_new_session_and_new_task` (same `client_request_id`, new `session_id` → new task; not a spec change — implied by “scoped to one session”). |
 | 21b ACP fs/read cap follows R21 `snapshot_max_bytes` (H7) | covered | `test_voice_bot_r21_decisions.py::test_fs_read_cap_is_taken_from_snapshot_max_bytes_config`; `::test_fs_read_uses_default_cap_when_config_absent` |
 | 22 Moshi/Pipecat declared; ensure-runtime; status (R30) | covered | `test_voice_bot_self_contained.py::test_voice_extra_declares_moshi_and_pipecat`; `::test_ensure_runtime_install_calls_pip_for_missing_packages`; `::test_status_reports_declared_voice_stack` |
+| 23 Profile A llama.cpp or other `/v1` not GPU 0 vLLM; gen caps on q8 argv + `LLMClient.__init__` wrap (R41) | **partly covered** (2026-11-16) | Fixture: `tests/test_voice_moshi_generation.py` (temperature wrap on `LLMClient.__init__`; `--max-reference-tokens 96` on server argv); `tests/test_voice_retrieval_moshi.py` (upstream signature). Operator still open: LL-T001 flags on the installed `llama-server -h`, LL-T004 timed POST. Not G7. Caps are **not** a `max_tokens` client wrapper. |
 
 ## Success criteria
 
@@ -54,6 +55,9 @@ Note: `spec.md` says "Acceptance 1–21" in its gate and blocker text, but the l
 | SC-012 same client_request_id returns same task_id | covered | `test_voice_bot_delegation.py::test_submit_twice_with_same_client_request_id_creates_one_task`; `test_voice_bot_retry_dedupe.py`; `test_voice_bot_bridge.py::test_post_submit_duplicate_client_request_id_is_not_run_twice` |
 | SC-013 spoken test claims match R8 states | covered | `test_voice_bot_results.py::test_sc013_every_completed_task_spoken_claim_matches_its_test_state`; `::test_r8_missing_or_unparsable_record_is_unknown_never_not_run` |
 | SC-014 voice extra, pack, ensure-runtime, status; typed until G3 | covered | `test_voice_bot_self_contained.py` (all cases); `test_voice_bot_gates.py::test_hybrid_speech_path_is_typed_until_stt_is_pinned` |
+| SC-015 Profile A llama.cpp + q8 gen caps (R41) | **partly covered** (2026-11-16) | Fixture: `tests/test_voice_moshi_generation.py`. Operator open: LL-T001 flag check, LL-T004 timed POST. |
+
+| R52 PersonaPlex_migrate speech replacement | **open** (owned by other feature) | Not AC 1–23. Spec/tasks: [`../PersonaPlex_migrate/spec.md`](../PersonaPlex_migrate/spec.md). Do not mark Voice_Bot G7 / SC-015 as that server. |
 
 ## Gaps to close before the crosswalk can read "all covered"
 

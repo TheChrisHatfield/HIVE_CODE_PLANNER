@@ -1,10 +1,11 @@
 {
   "active": false,
-  "pause_seconds": 10,
-  "ceiling": 50,
+  "pause_seconds": 9,
+  "ceiling": 60,
   "committed": 0,
   "consecutive_empty": 2,
-  "file": "dist/HivePlannerPortable/_internal/pymupdf/__main__.py",
-  "scenario": "Reviewed packaged PyMuPDF page and xref range parsing, password handling, document validation, and output paths. No concrete user-visible bug or Hive wiring failure was found.",
+  "empty_confidence": 0.86,
+  "file": "code-improvements/personaplex-migrate/moshi/moshi/models/lm.py",
+  "scenario": "Empty: LMGen.step still applies pending streaming_sum then graphed_main; update_streaming_sum_tensors still refuses cfg_coef != 1; apply_pending consumes one frame then zeros; live opus_loop uses step not step_embeddings. text_prompt_tokens or [] and clear_voice_prompt still wired. No skipped hop that reports a step success after skipping pending consume.",
   "outcome": "empty"
 }

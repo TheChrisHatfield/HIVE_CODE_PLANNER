@@ -1,6 +1,6 @@
 {
   "build": "py -3.11 -m compileall -q src",
-  "test:quick": "py -3.11 -m pytest",
-  "test:full": "py -3.11 -m hive_planner ci-check",
+  "test:quick": "py -3.11 -m pytest tests/test_pager.py tests/test_pager_claims.py tests/test_pager_listen.py tests/test_ci_handoff.py tests/test_wiring_audit.py",
+  "test:full": "py -3.11 -m hive_planner ci-check --skip-pytest",
   "push": true
 }

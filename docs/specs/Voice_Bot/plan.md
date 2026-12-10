@@ -1,6 +1,6 @@
 # Plan: Voice_Bot
 
-**Hook:** `workflow.blueprint_first`, `voice.experience`, `integration.strategy`, `agent.handoff`, `agent.sessions`, `agent.events`, `agent.permissions`, `voice.interruption`, `voice.results`, `editor.context`, `cursor.native_chat`, `cursor.acp`, `security.boundaries`, `resource.constraints`, `research.capabilities`, `change.validation`  
+**Hook:** `workflow.blueprint_first`, `voice.experience`, `integration.strategy`, `agent.handoff`, `agent.sessions`, `agent.events`, `agent.permissions`, `voice.interruption`, `voice.results`, `editor.context`, `cursor.native_chat`, `cursor.acp`, `security.boundaries`, `resource.constraints`, `research.capabilities`, `runtime.inspect`, `change.validation`  
 **Spec:** [spec.md](./spec.md)  
 **Delta:** [Voice_Bot.md](../../delta/20_micro/Voice_Bot.md)
 
@@ -29,6 +29,10 @@ HIVE Code Planner is the system of record. The cartridge compiler and Rosetta ma
 7. During a live Moshi call, route `0x02` text to a pending R6 approval (`POST /v1/reply`). Do not create a task and do not require Whisper.
 
 Build the smallest observable bridge first and keep provider-specific behavior behind adapters.
+
+**Live agent control (R6b, 2026-11-17):** the GUI owns a loopback HTTP plane; Cursor `mcp-serve` only POSTs allow-listed actions (talk uses `VoicePanel.apply_mic` → `on_mic`). Handshake stays in the launcher. Rebuild the portable after source lands.
+
+**Inspector (R6c):** desktop HD-I001 records a `correlation_id` on talk. Voice_Bot T058 is the proof that the trace names `on_mic`, not a second tracer. No `sys.settrace` on the operator GUI. T042 stays open.
 
 1. Record capability evidence for the installed Cursor, extension, Pipecat, and Moshi versions.
 2. Prove a read-only persistent ACP session with streamed updates and a contextual follow-up.
@@ -85,6 +89,17 @@ Process for closing spec gaps. Each loop is a neuron in a cascade: it takes the 
 **Pause rule:** a 9-second pause separates L1→L2, L2→L3, and L3→L4 (provisional, set by the owner). The pause is a cadence for reading each signal before the next neuron fires. It is not a product timeout and does not belong in the `voice_bot` config (R21 covers product limits only).
 
 **Seeded gaps (2026-11-09 pass, applied):** R5/R26 session-end discard; R20/R26 restart reconnect; R6 `question` reply; R8 missing record maps to `unknown`; plan step for T001a before T005/T009; micro brief R25–R29; G6 gate on T015. L1 re-checks these on each run.
+
+## Local RAG LLM (R41, llama.cpp Profile A)
+
+**Profile A:** operator-run `llama-server` on `127.0.0.1:8002` (CPU) for Moshi-RAG **chat**. **Profile B:** remote `/v1` (G7 vLLM allowed). Hive only probes `LLM_BASE_URL` and copies `moshi_rag_env`. Do not load GGUF in `hive_planner`. Do not autostart the LLM.
+
+1. LL-T001: CPU `-ngl 0` llama.cpp; no `CUDA_VISIBLE_DEVICES` set by the script. GPU 0 = Moshi; GPU 1 = encoder. Script rewritten (`scripts/start_moshi_rag_llm.ps1`); flags need `llama-server -h` on the operator binary.
+2. LL-T002/003: `install_llm_temperature` always (wraps `LLMClient.__init__`); `--max-reference-tokens 96` always on the server argv (`moshi_server_argv`). R40 retrieval install stays gated on sources. No `max_tokens` wrapper.
+3. LL-T004: Moshi-shaped POST **and** `llama-bench` prefill vs decode; sweep threads; record llama.cpp **1.0+** version. Dense 1.5B: no `--n-cpu-moe`. Slow 1.5B → LL-T005 ngram on 1.5B. Fast 1.5B + worse quality → 3B. `rag_timeout` 1.5 s unchanged. 1.0 is not a claimed CPU speedup.
+4. Do not rewrite G7. Do not close R41 on a TurboQuant fork or MoE expert-cache/APEX (dense 1.5B; 4096 ctx; latency-bound). Engine extras (mix then `f8_e4m3`, per-tile codebook, fat/thin KV if the binary can split types, GPU 1 batch-1 FA) are operator-binary work after LL-T004/LL-T007, not Hive src and not close-out.
+
+Tasks: LL-T001–LL-T004 (core), LL-T005–LL-T007 (extras), LL-T008 (engine transfer after LL-T007, not close-out). Operator recipe: [operator-moshi-rag-env.md](./operator-moshi-rag-env.md), [plan-llamacpp-rag-llm.md](./plan-llamacpp-rag-llm.md).
 
 ## Architecture
 

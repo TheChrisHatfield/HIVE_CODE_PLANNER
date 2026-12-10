@@ -8,7 +8,8 @@ Otherwise it returns 0 at its deadline.
 Rules:
 - Bound by session: the slot's `session` in hive-pager.toml must equal the hook's session_id. Any other
   session in the project gets exit 0 and nothing else, so one hook serves every chat safely.
-- Read-only: it never moves the read cursor. The agent still takes its pages with `wait`.
+- Never moves the read cursor: the agent still takes its pages with `wait`. Its one write to the mailbox is
+  releasing a held page that has become due.
 - Wakes once per page: the newest woken seq is saved, so a page already announced does not wake again.
 - One listener per slot: a live heartbeat from another listener means this one exits 0.
 """
@@ -148,6 +149,7 @@ def listen(root: Path, slot_name: str, session_id: str, *, seconds: float, out: 
             if beat_at is None or now - beat_at >= BEAT_EVERY_S:  # TL86: beat and trace look once per beat
                 pager._write_small(beat, json.dumps({"pid": me, "at": time.time()}))
                 beat_at = now
+                pager.release_due(root, slot)  # a page held by the wake limit wakes the chat once it is due
                 if not noted and reader_live(root, slot):
                     pager._log(root, "listen_note", slot=slot, session=session_id, reason="reader_live")
                     noted = True

@@ -1,37 +1,68 @@
-=== PASTE INTO HAIKU ===
+=== PASTE INTO NEXT CURSOR CHAT ===
 
-Voice_Bot next micro-task (from chat ending 2026-11-14 (Cursor — T056 live clips, evidence rows, RunPod inventory)). Repo: D:\DRIVE_DOWNLOADS\HIVE_CODE_PLANNER. Python: py -3.11.
+Voice_Bot — q8 recv↔step stall: STT cost confirmed live; local fix via `HIVE_STT_WORKER` needs rebuild + live A/B. Repo: `D:\DRIVE_DOWNLOADS\HIVE_CODE_PLANNER`. Python: `py -3.11`.
 
-Verdict carried over: read-only=READY full-agent=NOT READY
+Verdict: read-only=READY full-agent=READY (MCP ok when connected; operator live call required for fix validation)
 
-Done last chat: Three operator clips transcribed via pinned faster-whisper 1.2.1 + FasterWhisperAdapter; evidence-register rows T056-live-clip and T056-live-clip-2 added; clip-20261114-195013-527434 transcript saved (one word error speech-to-text→speech-to-sex); RunPod read: pod t13xqwp4ilb953 RUNNING $3.19/hr US-KS-2 ports 8002/8011/8998, no volume mounted, list-network-volumes empty (irfh4yaasw not visible on account); recommended stop pod when not doing live Moshi; user has not yet confirmed stop.
+**How to work:** Normal multi-step flow. Commits only if asked. Do **not** close T042 from timing evidence alone. Cloud STT / `--gradium-stt` is **out of scope** (operator: must stay local).
 
-Do not redo: G7-q8 evidence row; deployment-gaps session 9 block; full stack bootstrap; moshi-probe --record on old pod; tests/test_voice_record_clip.py (5 pass); T033-S1 pin row; pinned transcriptions of clips 194246-619207, 194802-158013, 195013-527434; rows T056-live-clip and T056-live-clip-2; RunPod inventory unless pod state may have changed.
+### Confirmed stall model (live, 2026-11-19 afternoon)
+- **Rates:** recv ~12.3–12.8/s vs step ~6.2–6.6/s → input queue grows (`depth_max` 113→579 in one session).
+- **Loop (busy window, `ran=passes`, `idle=0`):** `step_ms_mean` ~74–77, `gap_ms_mean` ~74–88.
+- **STT timer (`q8 stt`):** `mean_ms` ~38–40 per frame, ~64 frames / 5 s → ~2 STT frames per loop pass → gap ≈ 2× STT mean (attribution **confirmed**, still not a profiler).
+- **Pass budget:** ~76 ms step + ~78 ms STT ≈ **154 ms** vs **80 ms**/frame at 12.5 Hz → backlog + playback starvation.
+- **Playback:** `hive_inspect_audio`: `underruns=282`, `max_play_gap_ms=984`, tags `q8_loop_backlog`, `q8_loop_gap_scheduling`, `speaker_underrun_while_moshi_realtime`.
+- **GPU:** dual Tesla T10 16 GiB. GPU0 ~47–72% util during talk (not saturated). GPU1 ~13 GiB used by `llama-server.exe`; **no room** for STT LM there.
+- **Shared Mimi:** upstream `server.py` already `deepcopy(mimi)` per channel — STT worker uses its **own** Mimi; safe vs batch model.
 
-This chat, one micro-task only: Add evidence-register row T056-live-clip-3 for clip-20261114-195013-527434.wav (partial transcript, note word error and no WER); verify 7-column table row below T056-live-clip-2.
+### Done prior sessions + this chat (do not redo)
+- `install_stt_timer`, loop/recv/step probes in `scripts/moshi_q8_server.py`; portable rebuild had timer through ~13:24 call.
+- `voice_audio_inspect.py` parses `q8 loop` / `q8 stt`; classifier tags above.
+- Evidence register rows: Q8 loop gap (inference), **Q8 STT live windows**, **hive_inspect_audio**, **GPU util during talk** → `docs/specs/Voice_Bot/evidence-register.md` (tail).
+- Live measurement captured: portable `dist\HivePlannerPortable\.hive\voice-bot\moshi-server.log` + MCP `hive_inspect_audio` with `root=dist\HivePlannerPortable`.
 
-First action: Open docs/specs/Voice_Bot/evidence-register.md at T056-live-clip-2 and insert T056-live-clip-3 row matching format.
+### Done this chat — STT worker prototype (off by default, **not in portable dist yet**)
+- **Module:** `src/hive_planner/voice_moshi_stt_worker.py` — spawn worker, `SttWorkerClient` proxy, `run_worker_loop`, `worker_entry` (loads own Mimi + `LocalSpeechToText` in child).
+- **Launcher:** `scripts/moshi_q8_server.py` — if `HIVE_STT_WORKER=1`, `start_stt_worker` + `install_stt_worker` on `moshi.inference_utils.channel` **before** `server.main()`; log `q8 stt worker ready`.
+- **Tests:** `tests/test_moshi_stt_worker.py` (6 protocol tests, fake STT). **`py -3.11 -m pytest tests -q -k moshi`** → 277 passed (includes new tests).
+- **Note:** With worker on, in-process `install_stt_timer` no longer measures STT; use loop probe + `gap_ms_mean` / queue depth for A/B.
 
-Context: read only the sections named in Open next from docs/specs/Voice_Bot/{spec.md,tasks.md,evidence-register.md,deployment-gaps.md}. Do not load full spec.md or src/ trees.
+### Open checklist (in order)
+1. **Rebuild portable** so `_internal` includes `voice_moshi_stt_worker.py` + updated `moshi_q8_server.py` (`scripts\RebuildPortable.bat`). Close Hive + q8 first.
+2. **Enable worker for child env** (pick one):
+   - Set `HIVE_STT_WORKER=1` in voice config `moshi_rag_env` (merged by `voice_moshi_server.moshi_child_env`), **or**
+   - Export in shell before starting Hive, **or**
+   - Temporarily add to Hive’s child spawn env in code if operator wants a UI toggle later (not done).
+3. **Restart:** `dist\HivePlannerPortable\HivePlanner.exe` → wait ~40s model load → grep child log for `q8 stt worker ready` (and still `q8 loop probe installed`).
+4. **A/B talk ~30s each:** (A) default in-process STT vs (B) `HIVE_STT_WORKER=1`. Compare same-window lines: `q8 loop` (`gap_ms_mean`, `depth_max`, `depth_mean`), `q8 recv` rate, `q8 step` rate, underruns via `hive_inspect_audio`.
+5. **Success criteria (proposal, not T042 close):** `gap_ms_mean` drops toward step-only (~75 ms), queue depth stable or falling, underruns down vs baseline inspector row. If OOM or worker never ready (240s timeout), document GPU0 free memory (~2.7 GiB reported pre-worker) and consider smaller STT checkpoint / encoder GPU move — still local-only.
+6. If worker helps: wire doc in spec (env flag + tradeoffs); optional config default — **no T042 close without subjective stutter fix + acceptance crosswalk**.
 
-Do First action only; emit the Continue block again at end of turn. Never start the next micro-task in the same turn. If this chat nears ~100k context, stop after the current micro-task and end with a filled Continue block so Cursor can generate the next paste.
+### Paths & tools
+- Log: `dist\HivePlannerPortable\.hive\voice-bot\moshi-server.log`
+- MCP: `hive_ping`, `hive_inspect_audio` (`root` = portable dist), `hive_voice_status`
+- Upstream refs (read-only): `D:\DRIVE_DOWNLOADS\moshi-rag-src\moshi\moshi\inference_utils\channel.py` `_recv_loop`; `stt/local_stt.py` `send_audio`; `server.py` `deepcopy(mimi)` per channel.
+- GPU check: `nvidia-smi --query-gpu=index,utilization.gpu,memory.used,memory.total --format=csv` during talk.
 
-Every turn MUST end with a filled block exactly in this shape:
+### Blocked / watch
+- Portable bundle running during this chat **does not** include STT worker code until rebuild.
+- Worker loads **second** STT stack in child — watch GPU0 VRAM; dual T10, LLM on GPU1.
+- MCP was intermittently disconnected; retry `hive_ping` before inspect.
+- Commits: none requested this session (worker + evidence docs are local/uncommitted unless operator committed elsewhere).
 
 ```
-
 CONTINUE Voice_Bot
-Last chat: <date>
-Budget left: <low|unknown>
-Verdict: read-only=<READY|NOT> full-agent=<READY|NOT>
-G0–G6: <one-liners if changed>
-Done this chat: <1–3 bullets>
-Open next: <exactly one micro-task>
-Do not redo: <commands that passed>
-Files changed: <paths>
-Blocked: <or none>
-First action: <one line>
-
+Last chat: 2026-11-19 (live STT ~38ms confirms gap; GPU sample; HIVE_STT_WORKER prototype + tests; evidence register extended)
+Budget left: unknown
+Verdict: read-only=READY full-agent=READY
+G0–G6: not evaluated
+Done: live q8 stt + inspect + GPU rows; voice_moshi_stt_worker.py; launcher gate HIVE_STT_WORKER=1; test_moshi_stt_worker.py; moshi pytest 277 green.
+Open: RebuildPortable → set HIVE_STT_WORKER=1 → A/B gap/depth/underruns vs baseline; document if win.
+Do not redo: STT timer wiring; loop/recv/step probes; prior evidence rows; gradium/cloud path (rejected).
+Do not close: T042 from timing alone.
+Files changed (uncommitted unless operator committed): src/hive_planner/voice_moshi_stt_worker.py, scripts/moshi_q8_server.py, tests/test_moshi_stt_worker.py, docs/specs/Voice_Bot/evidence-register.md
+Blocked: live worker validation needs rebuild + env flag + operator talk.
+First: RebuildPortable.bat → moshi_rag_env HIVE_STT_WORKER=1 → HivePlanner.exe → grep q8 stt worker ready → talk → hive_inspect_audio vs evidence-register baseline.
 ```
 
 === END PASTE ===

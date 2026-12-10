@@ -25,23 +25,54 @@ R11 adds a bounded recovery controller after the existing empty threshold. Keep 
 
 Until the R11 implementation tasks are complete, the installed command, generated prompt, and stop hook intentionally retain the pre-R11 two-empty stop behavior. They must be updated together in one implementation task; updating prompt text alone would create a false-success wiring gap.
 
+R12 adds a structural contract detector beside the existing ranker. It compares
+reachable validators and consumers, emits an evidence-backed mismatch finding,
+and expands only the verified one-hop production neighborhood. The expansion
+is bounded, uses the existing R5/R9/R10 score for ordering, persists
+audit-only coverage metadata, and never updates posterior weights directly.
+The detector owns normalized contract-key/rule comparison, stable edge ids,
+closed-world handling for unresolved or unsupported edges, and deterministic
+deduplication. `call_graph.py` owns statically resolved Python edges; an
+adapter registry exposes `discover_edges(root, languages)` and
+`evaluate_contract(edge, contract_rule_version=1)` for Python and optional C#
+adapters. The detector returns a versioned `ContractFinding` or a structured
+closed-world skip. `bug_hunt.py` owns candidate qualification, the bounded
+coverage bonus, and rank-pass persistence. `bug_hunt_continue.py` copies
+validated coverage before queue rewrite and applies R11 exclusions.
+Implementation must prove the
+UI/configuration-to-downstream-validator case without turning all imports or
+dependency edges into hunt locations.
+
+R13 corrects where the queue points, in the same module and hook path. `bug_likelihood` loses its fixed finding step and gains a bounded recent-change term read from git by `_recent_changes`. Outcome rows gain a content `fingerprint`, and `coverage_sort_key` places a file whose current bytes already came back empty after every unreviewed file. Queue rows gain `change`, `settled`, and detector `hits`, and the hook passes them into the next-pass message. The rebuild, the draws, the stop rule, and R11 recovery are unchanged. `rank-pass.json` keeps the hunt's first commit as `base`, and `_recent_changes` counts back from it. `advance_rank_pass` hands its candidate list to `detect_contract_findings`, so the annotation scan reads those files and does not walk the tree. `render_agent_prompt` builds the script from named parts and puts the ranker detail last. The hook saves the row of a pass that wrote `active` false before the hook's own stop test is met.
+
+R14 changes how place attention learns and how much it counts, in the same rebuild, draw, and discard loop. `rebuild_place` keys a vote by the folder the file sits in, measures it against the repo's own bug rate, decays it by 0.97, and holds the mean to −1 through 1 with no floor at 0. A saved place value is a prior, not an offset. `rank_queue_score` adds the place draw times 8 outside the activity squash. The six weights and trust are unchanged: a frozen-block check on this repo's rows found no update rule that made the six weights rank better than their seed. `place-local.json` carries a version mark so first-folder values are not read at the new grain. Outcome rows store `change`.
+
 ## File targets
 
 | File | Change |
 |------|--------|
-| `src/hive_planner/bug_hunt.py` | R10 scoring, attribution, calibration, and confidence-weighted empty learning |
-| `src/hive_planner/bug_hunt_continue.py` | direct override, recovery state, hook metadata, atomic state validation, and recovery stop/error reporting |
-| `.cursor/commands/bug-hunt.md`, `scripts/bug-hunt.md`, and `.hive/bug-hunt/AGENT_PROMPT.md` | generated R11 recovery instructions, updated only with the runtime implementation |
-| `tests/test_bug_hunt.py` | R10 and R11 unit/integration coverage |
-| `docs/specs/bug-hunt/spec.md` | R10/R11 contract updates |
-| `docs/specs/bug-hunt/tasks.md` | R10/R11 task state |
+| `src/hive_planner/bug_hunt.py` | R10 scoring plus R12 detection integration, candidate qualification, coverage bonus, and persistence; R13 likelihood terms, change weights, fingerprints, settled order, and hit lines; R14 place folder, place vote and mean, place step, place file mark, and `change` on outcome rows |
+| `src/hive_planner/bug_hunt_continue.py` | direct override, recovery state, and validated R12 coverage handoff; R13 change candidates and focus note |
+| `src/hive_planner/sandbox_rank_detect.py`, `scripts/sandbox_rank_detect.py` | R13 fix-commit subject match |
+| `src/hive_planner/contract_adaptation.py` | R13 annotation scan over a given file list, and a pruned walk when called alone |
+| `src/hive_planner/call_graph.py` | Bounded statically resolved Python edges and the R12 adapter boundary |
+| `.cursor/commands/bug-hunt.md`, `scripts/bug-hunt.md`, and `.hive/bug-hunt/AGENT_PROMPT.md` | Generated R11/R12 instructions, updated only with runtime wiring |
+| `tests/test_bug_hunt.py` | R10/R11/R12 unit and integration coverage |
+| `tests/fixtures/bug_hunt/` | Python/C# mismatch fixtures, ground truth, policy declarations, and negative cases |
+| `docs/specs/bug-hunt/spec.md` | R10/R11/R12 behavioral contract |
+| `docs/specs/bug-hunt/tasks.md` | R10/R11/R12 task state |
 
 ## Validation
 
-R10 and R11 remain documentation-only until their implementation tasks are completed. When implementation
-begins, validate score, attribution, calibration, direct-override, recovery-state, lens-rotation,
-confidence-weighted updates, malformed-state handling, reset semantics, and stop-hook wiring together;
-do not treat fixture-only arithmetic as sufficient integration evidence.
+R10 and R11 remain documentation-only until their implementation tasks are
+completed. R12 is documentation-only until its task slice is selected. When
+implementation begins, validate score, attribution, calibration, direct-
+override, recovery-state, lens-rotation, confidence-weighted updates,
+malformed-state handling, reset semantics, and stop-hook wiring together; do
+not treat fixture-only arithmetic as sufficient integration evidence. R12
+must additionally validate the detector → related candidate → queue → outcome
+chain, deterministic bounds/order, negative cases, metadata limits, and prove
+that all posterior and recovery state is unchanged by coverage metadata.
 
 ```powershell
 py -3.11 -m pytest tests/test_bug_hunt.py -v

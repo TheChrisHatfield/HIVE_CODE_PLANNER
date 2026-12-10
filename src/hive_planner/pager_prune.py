@@ -264,13 +264,22 @@ def apply(root: Path, *, now: float | None = None, **kwargs) -> dict:
     with pager._slot_lock(root, pager_onboard._CONFIG_LOCK):
         steps = plan(root, now=now, **kwargs)
         retired = {r["slot"] for r in steps["retire"]}
+        stuck: set[str] = set()
         if steps["unbind"] or retired or steps["dangling"]:
             text = pager_onboard._read_text(root)
             for row in steps["unbind"]:
                 if row["slot"] not in retired:
-                    text = pager_onboard.set_session_text(text, row["slot"], None)
-            for slot in retired:
-                text = pager_onboard.remove_table_text(text, slot)
+                    try:
+                        text = pager_onboard.set_session_text(text, row["slot"], None)
+                    except pager.PagerError:
+                        stuck.add(row["slot"])  # hand-written in a form this cannot edit: left as it is
+            for slot in sorted(retired):
+                edited = pager_onboard.remove_table_text(text, slot)
+                if slot in tomllib.loads(edited).get("slots", {}):
+                    retired.discard(slot)  # still defined, so its mail stays where it is
+                    stuck.add(slot)
+                else:
+                    text = edited
             # R106: drop cluster members that name no slot, retired slots included, in the same edit
             parsed = pager.parse_config(tomllib.loads(text))
             for name, cluster in parsed["clusters"].items():
@@ -324,7 +333,7 @@ def apply(root: Path, *, now: float | None = None, **kwargs) -> dict:
             rotated = True
         except OSError:
             pass
-    result = {"scope": steps["scope"], "dangling": steps["dangling"], "unbound": [r["slot"] for r in steps["unbind"] if r["slot"] not in retired],
+    result = {"scope": steps["scope"], "dangling": steps["dangling"], "unbound": [r["slot"] for r in steps["unbind"] if r["slot"] not in retired | stuck],
               "retired": sorted(retired), "compacted": compacted, "files": removed, "expired": expired,
               "claims": claims, "outbox": outbox, "rotated_log": rotated}
     pager._log(root, "prune", **result)

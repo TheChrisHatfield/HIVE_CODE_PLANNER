@@ -7,7 +7,9 @@ escalate_after = 3
 [slots.agent06]
 aliases = ["06"]
 display = "Instance 06"
+session = "7db3c14d-5186-4af4-aca0-0d6302dd8f71"  # INTANCE_06_TEST live W4 test, 2026-12-09
 
 [slots.main]
+session = "f5d16b34-410b-4384-94fa-84c8bd5028f5"  # live bidirectional test, 2026-12-09
 aliases = ["cc-main"]
 display = "Main chat"

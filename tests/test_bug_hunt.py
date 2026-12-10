@@ -772,12 +772,12 @@ def test_bug_likelihood_outranks_a_tiny_high_churn_file() -> None:
     version = rank_queue_score(
         score_signals([161, 1, 0, 0, 0, 0]),
         0,
-        likelihood=bug_likelihood(lines=4, branches=0, calls=0, findings=0, untested=True),
+        likelihood=bug_likelihood(lines=4, branches=0, calls=0, untested=True),
     )
     router_tests = rank_queue_score(
         score_signals([45, 1, 1, 0, 0, 0]),
         0,
-        likelihood=bug_likelihood(lines=2198, branches=80, calls=400, findings=0, untested=False),
+        likelihood=bug_likelihood(lines=2198, branches=80, calls=400, untested=False),
     )
     assert router_tests > version
     assert rank_queue_score(score_signals([161, 1, 0, 0, 0, 0]), 0) > version
@@ -805,7 +805,8 @@ def test_score_unopened_does_not_open_a_test_file_as_a_hunt_location(tmp_path: P
     assert [item["file"] for item in ranked] == ["src/pkg/__init__.py"]
 
 
-def test_clean_activity_cannot_outrank_a_smaller_finding_file(tmp_path: Path) -> None:
+def test_clean_activity_can_outrank_a_smaller_finding_file(tmp_path: Path) -> None:
+    """R13: a finding is not a wall. Strong activity on a clean file leads."""
     from hive_planner.bug_hunt import score_unopened
 
     small = tmp_path / "src" / "small.py"
@@ -817,13 +818,13 @@ def test_clean_activity_cannot_outrank_a_smaller_finding_file(tmp_path: Path) ->
     queue = score_unopened(
         tmp_path,
         [],
-        (1_000_000.0, 1_000_000.0, 1_000_000.0, 0.0, 0.0, 0.0),
+        (1.0, 1.0, 1.0, 0.0, 0.0, 0.0),
         files=[huge, small],
         history=history,
-        trust_draw=-1_000_000.0,
-        place_draws={"src": -1_000_000.0},
+        trust_draw=1.0,
     )
-    assert queue[0]["file"] == "src/small.py"
+    assert queue[0]["file"] == "src/huge.py"
+    assert {item["file"] for item in queue} == {"src/huge.py", "src/small.py"}
 
 
 def test_huge_finding_count_stays_finite(tmp_path: Path) -> None:
@@ -836,10 +837,14 @@ def test_huge_finding_count_stays_finite(tmp_path: Path) -> None:
         "lines": 1,
         "likelihood": 2.0,
     }
+    from hive_planner.bug_hunt import ACTIVITY_CAP, rank_queue_score
+
     rebuilt = _likelihood_from_row(tmp_path, saved)
-    direct = bug_likelihood(lines=1, branches=0, calls=0, findings=10**10000, untested=False)
+    direct = bug_likelihood(lines=1, branches=0, calls=0, untested=False)
     assert math.isfinite(rebuilt) and math.isfinite(direct)
-    assert rebuilt > 13 and direct > 13
+    assert rebuilt == 2.0
+    mixed = rank_queue_score(0.0, 10**10000, 1.0, 0.0, direct)
+    assert math.isfinite(mixed) and mixed < ACTIVITY_CAP + direct
 
 
 def test_squash_stays_inside_the_open_cap() -> None:
@@ -849,22 +854,33 @@ def test_squash_stays_inside_the_open_cap() -> None:
     lo = _squash_activity(-1_000_000.0)
     assert -ACTIVITY_CAP < lo < _squash_activity(1.0) < hi < ACTIVITY_CAP
     surface = bug_likelihood(
-        lines=10**12, branches=10**12, calls=10**12, findings=0, untested=False
+        lines=10**12, branches=10**12, calls=10**12, untested=False
     )
     assert 0.0 < surface < SURFACE_CAP
 
 
-def test_findings_outrank_a_larger_file_with_none() -> None:
-    from hive_planner.bug_hunt import bug_likelihood
+def test_recent_change_step_is_bounded_and_scales() -> None:
+    """R13: likelihood takes no findings term. A recent change adds up to CHANGE_STEP."""
+    from hive_planner.bug_hunt import CHANGE_STEP, bug_likelihood
 
-    smaller = bug_likelihood(lines=500, branches=20, calls=40, findings=1, untested=False)
-    larger = bug_likelihood(lines=3000, branches=80, calls=400, findings=0, untested=False)
-    assert smaller > larger
+    base = bug_likelihood(lines=500, branches=20, calls=40, untested=False)
+    full = bug_likelihood(lines=500, branches=20, calls=40, untested=False, change=1.0)
+    half = bug_likelihood(lines=500, branches=20, calls=40, untested=False, change=0.5)
+    assert full - base == pytest.approx(CHANGE_STEP)
+    assert half - base == pytest.approx(CHANGE_STEP / 2)
+    for bad in (5.0, float("inf"), float("nan"), -1.0, True, "x", None):
+        value = bug_likelihood(lines=500, branches=20, calls=40, untested=False, change=bad)
+        assert base <= value <= full
+    with pytest.raises(TypeError):
+        bug_likelihood(lines=1, branches=0, calls=0, findings=1, untested=False)  # type: ignore[call-arg]
 
 
-def test_likelihood_rebuild_skips_a_file_over_the_byte_cap(tmp_path: Path) -> None:
+def test_likelihood_rebuild_skips_a_file_over_the_byte_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from hive_planner.bug_hunt import _likelihood_from_row, bug_likelihood
 
+    monkeypatch.setattr("hive_planner.bug_hunt.FILE_BYTE_CAP", 400_000)
     big = tmp_path / "src" / "big.py"
     big.parent.mkdir(parents=True)
     big.write_bytes(b"if True:\n    helper()\n" * 30000)
@@ -875,7 +891,7 @@ def test_likelihood_rebuild_skips_a_file_over_the_byte_cap(tmp_path: Path) -> No
         "lines": 1,
     }
     rebuilt = _likelihood_from_row(tmp_path, saved)
-    assert rebuilt == bug_likelihood(lines=1, branches=0, calls=0, findings=1, untested=False)
+    assert rebuilt == bug_likelihood(lines=1, branches=0, calls=0, untested=False)
 
 
 def test_likelihood_rebuild_ignores_an_embedded_drive(tmp_path: Path) -> None:
@@ -888,7 +904,7 @@ def test_likelihood_rebuild_ignores_an_embedded_drive(tmp_path: Path) -> None:
         "lines": 1,
     }
     rebuilt = _likelihood_from_row(tmp_path, saved)
-    assert rebuilt == bug_likelihood(lines=1, branches=0, calls=0, findings=1, untested=False)
+    assert rebuilt == bug_likelihood(lines=1, branches=0, calls=0, untested=False)
 
 
 def test_likelihood_rebuild_ignores_a_path_outside_the_repo(tmp_path: Path) -> None:
@@ -905,11 +921,18 @@ def test_likelihood_rebuild_ignores_a_path_outside_the_repo(tmp_path: Path) -> N
         "lines": 1,
     }
     rebuilt = _likelihood_from_row(repo, saved)
-    assert rebuilt == bug_likelihood(lines=1, branches=0, calls=0, findings=1, untested=False)
+    assert rebuilt == bug_likelihood(lines=1, branches=0, calls=0, untested=False)
 
 
-def test_stale_likelihood_below_the_finding_step_is_rebuilt(tmp_path: Path) -> None:
-    from hive_planner.bug_hunt import _likelihood_from_row
+def test_stale_likelihood_with_the_old_finding_step_is_rebuilt(tmp_path: Path) -> None:
+    """A row saved while findings added a fixed 13 does not keep that step."""
+    from hive_planner.bug_hunt import (
+        CHANGE_STEP,
+        SURFACE_CAP,
+        UNTESTED_STEP,
+        _likelihood_from_row,
+        bug_likelihood,
+    )
 
     small = tmp_path / "src" / "small.py"
     small.parent.mkdir(parents=True)
@@ -919,10 +942,22 @@ def test_stale_likelihood_below_the_finding_step_is_rebuilt(tmp_path: Path) -> N
         "signals": {"thin_test": 1.0},
         "findings": 1,
         "lines": 2,
-        "likelihood": 2.0,
+        "likelihood": 17.9,
     }
     rebuilt = _likelihood_from_row(tmp_path, saved)
-    assert rebuilt > 13.0
+    assert rebuilt < SURFACE_CAP + UNTESTED_STEP + CHANGE_STEP
+    assert rebuilt == bug_likelihood(lines=3, branches=0, calls=0, untested=True)
+    assert _likelihood_from_row(tmp_path, {**saved, "likelihood": 2.0}) == 2.0
+    changed = _likelihood_from_row(tmp_path, {**saved, "change": 1.0})
+    assert changed == pytest.approx(rebuilt + CHANGE_STEP)
+    # The old step on a small file lands under the whole change step. A row
+    # with no recent change cannot hold that much, so it is rebuilt too.
+    assert _likelihood_from_row(tmp_path, {**saved, "likelihood": 14.2}) == rebuilt
+    assert _likelihood_from_row(tmp_path, {**saved, "likelihood": 14.2, "change": 1.0}) == 14.2
+    assert _likelihood_from_row(tmp_path, {**saved, "likelihood": 9.5, "change": 0.5}) == 9.5
+    assert _likelihood_from_row(tmp_path, {**saved, "likelihood": 10.5, "change": 0.5}) == pytest.approx(
+        rebuilt + CHANGE_STEP / 2
+    )
 
 
 def test_empty_file_rebuild_does_not_keep_stale_lines(tmp_path: Path) -> None:
@@ -938,7 +973,7 @@ def test_empty_file_rebuild_does_not_keep_stale_lines(tmp_path: Path) -> None:
         "lines": 5000,
     }
     rebuilt = _likelihood_from_row(tmp_path, saved)
-    assert rebuilt == bug_likelihood(lines=1, branches=0, calls=0, findings=1, untested=False)
+    assert rebuilt == bug_likelihood(lines=1, branches=0, calls=0, untested=False)
 
 
 def test_old_queue_row_without_likelihood_is_rebuilt(tmp_path: Path) -> None:
@@ -955,13 +990,15 @@ def test_old_queue_row_without_likelihood_is_rebuilt(tmp_path: Path) -> None:
         "lines": 2,
     }
     rebuilt = _likelihood_from_row(tmp_path, saved)
-    assert rebuilt >= bug_likelihood(lines=2, branches=0, calls=0, findings=1, untested=True)
+    assert rebuilt >= bug_likelihood(lines=2, branches=0, calls=0, untested=True)
     written = _queue_row_for_write({**saved, "likelihood": rebuilt})
     assert written["likelihood"] == rebuilt
 
 
 def test_place_rescore_keeps_likelihood(tmp_path: Path) -> None:
-    from hive_planner.bug_hunt import INITIAL_SLOPES, advance_rank_pass
+    import json
+
+    from hive_planner.bug_hunt import RANK_PASS_REL, advance_rank_pass, bug_likelihood
 
     small = tmp_path / "src" / "small.py"
     huge = tmp_path / "src" / "huge.py"
@@ -976,18 +1013,30 @@ def test_place_rescore_keeps_likelihood(tmp_path: Path) -> None:
         history=({}, set()),
         rng=__import__("random").Random(0),
     )
-    assert summary["top"] == "src/small.py"
+    assert summary["top"] in {"src/small.py", "src/huge.py"}
+    queue = json.loads((tmp_path / RANK_PASS_REL).read_text(encoding="utf-8"))["queue"]
+    by_file = {row["file"]: row for row in queue}
+    # Each file has another defect signal on, so the once-only rule drops the thin step.
+    assert by_file["src/small.py"]["likelihood"] == bug_likelihood(
+        lines=3, branches=0, calls=0, untested=False
+    )
+    assert by_file["src/huge.py"]["likelihood"] == bug_likelihood(
+        lines=3001, branches=0, calls=0, untested=False
+    )
+    assert by_file["src/huge.py"]["likelihood"] > by_file["src/small.py"]["likelihood"]
 
 
 def test_rank_queue_score_mixes_trust_and_place_not_a_fixed_bonus() -> None:
-    from hive_planner.bug_hunt import rank_queue_score, rebuild_mean, score_signals
+    from hive_planner.bug_hunt import PLACE_STEP, rank_queue_score, rebuild_mean, score_signals
 
     six = score_signals([0, 1, 0, 0, 0, 0])
     assert rank_queue_score(six, 0) == six
     assert rank_queue_score(six, 1, trust_draw=2.0) == six + 2.0
     assert rank_queue_score(six, 4, trust_draw=2.0) == six + 2.0
-    assert rank_queue_score(six, 1, trust_draw=-3.0, place_draw=0.5) == six - 3.0 + 0.5
-    assert rank_queue_score(six, 0, trust_draw=9.0, place_draw=1.0) == six + 1.0
+    assert rank_queue_score(six, 1, trust_draw=-3.0, place_draw=0.5) == pytest.approx(
+        six - 3.0 + 0.5 * PLACE_STEP
+    )
+    assert rank_queue_score(six, 0, trust_draw=9.0, place_draw=1.0) == pytest.approx(six + PLACE_STEP)
     assert rank_queue_score(six, True, trust_draw=2.0) == six
     mean, evidence = rebuild_mean(
         [{"signals": [0, 1, 0, 0, 0, 0], "outcome": "committed"}]
@@ -1312,8 +1361,9 @@ def test_findings_sort_edges_empty_negative_ties_and_extreme_draw(tmp_path: Path
         files=[cold, hot],
         history=history,
     )
-    assert extreme[0]["file"] == "src/hot.py"
-    assert int(extreme[0]["findings"]) >= 1
+    assert extreme[0]["file"] == "src/cold.py"
+    assert extreme[1]["file"] == "src/hot.py"
+    assert int(extreme[1]["findings"]) >= 1
 
 
 def test_detector_finding_qualifies_when_six_signals_are_zero(tmp_path: Path) -> None:
@@ -1805,8 +1855,8 @@ def test_recovery_hook_appends_before_state_and_prefers_new_folder(tmp_path: Pat
     assert queue[0]["file"] == "lib/b.py"
 
 
-def test_rebuild_place_holds_empty_folder_at_zero() -> None:
-    from hive_planner.bug_hunt import PLACE_SEED, rebuild_place
+def test_rebuild_place_takes_an_empty_folder_below_zero() -> None:
+    from hive_planner.bug_hunt import PLACE_DECAY, PLACE_SEED, rebuild_place
 
     rows = [
         {"file": "src/a.py", "outcome": "empty"},
@@ -1816,11 +1866,236 @@ def test_rebuild_place_holds_empty_folder_at_zero() -> None:
     src_mean, src_ev = rebuild_place(rows, "src")
     tests_mean, _tests_ev = rebuild_place(rows, "tests")
     unused_mean, unused_ev = rebuild_place(rows, "lib")
-    assert src_mean == pytest.approx(0.0)
+    # One bug row in three, with one imaginary row each way: (1 + 1) / (3 + 2).
+    base = 2.0 / 5.0
+    assert src_mean == pytest.approx(-base * (1.0 + PLACE_DECAY) / (2.0 + 1.0 + PLACE_DECAY))
     assert src_ev != pytest.approx(20.0)
-    assert tests_mean > PLACE_SEED
+    assert tests_mean == pytest.approx((1.0 - base) / 3.0)
     assert unused_mean == pytest.approx(PLACE_SEED)
     assert unused_ev == pytest.approx(20.0)
+
+
+def test_place_folder_is_the_folder_the_file_sits_in() -> None:
+    from hive_planner.bug_hunt import _place_folder, rebuild_place
+
+    assert _place_folder("readme.md") == "."
+    assert _place_folder("") == "."
+    assert _place_folder("./src\\pkg\\mod.py") == "src/pkg"
+    assert _place_folder(".cursor/hooks/x.py") == ".cursor/hooks"
+    rows = [
+        {"file": "src/pkg/a.py", "outcome": "empty"},
+        {"file": "src/other/b.py", "outcome": "committed"},
+        {"file": "src/other/c.py", "outcome": "committed"},
+    ]
+    assert rebuild_place(rows, "src/pkg")[0] < 0.0
+    assert rebuild_place(rows, "SRC/Other")[0] > 0.0
+    # A vote in a folder is not a vote on its parent or on a sibling.
+    assert rebuild_place(rows, "src")[0] == 0.0
+    assert rebuild_place(rows, "src/pk")[0] == 0.0
+
+
+def test_place_votes_are_measured_against_the_repo_bug_rate() -> None:
+    from hive_planner.bug_hunt import rebuild_place
+
+    even = [
+        {"file": "a/one.py", "outcome": "committed"},
+        {"file": "a/two.py", "outcome": "empty"},
+        {"file": "b/one.py", "outcome": "committed"},
+        {"file": "b/two.py", "outcome": "empty"},
+    ]
+    # Both folders find bugs at the repo's rate, so neither is preferred.
+    assert abs(rebuild_place(even, "a")[0] - rebuild_place(even, "b")[0]) < 0.02
+    assert abs(rebuild_place(even, "a")[0]) < 0.02
+    all_bugs = [{"file": f"a/f{i}.py", "outcome": "committed"} for i in range(30)]
+    # A repo where every open finds a bug has no place to prefer.
+    assert 0.0 <= rebuild_place(all_bugs, "a")[0] < 0.05
+    mixed = [
+        *[{"file": f"good/f{i}.py", "outcome": "committed"} for i in range(8)],
+        *[{"file": f"bad/f{i}.py", "outcome": "empty"} for i in range(8)],
+    ]
+    good, _ev = rebuild_place(mixed, "good")
+    bad, _ev = rebuild_place(mixed, "bad")
+    assert good > 0.25 and bad < -0.25
+    assert -1.0 <= bad and good <= 1.0
+    # A low-confidence empty pushes less than a confident one.
+    soft = [{**row, "empty_confidence": 0.25} if row["outcome"] == "empty" else row for row in mixed]
+    assert bad < rebuild_place(soft, "bad")[0] < 0.0
+    # A skipped row is not a vote.
+    skipped = [*mixed, {"file": "bad/skip.py", "outcome": "skipped"}]
+    assert rebuild_place(skipped, "bad")[0] == pytest.approx(bad)
+
+
+def test_a_saved_place_value_is_a_prior_and_does_not_stack() -> None:
+    from hive_planner.bug_hunt import rebuild_place
+
+    # With no new rows the saved value is the mean.
+    assert rebuild_place([], "src", seed=-0.6)[0] == pytest.approx(-0.6)
+    assert rebuild_place([], "src", seed=5.0)[0] == pytest.approx(1.0)
+    assert rebuild_place([], "src", seed=float("nan"))[0] == 0.0
+    rows = [
+        *[{"file": f"src/f{i}.py", "outcome": "empty"} for i in range(12)],
+        *[{"file": f"lib/f{i}.py", "outcome": "committed"} for i in range(12)],
+    ]
+    fresh, _ev = rebuild_place(rows, "src")
+    carried, _ev = rebuild_place(rows, "src", seed=fresh)
+    # The same record on top of itself moves toward the folder's own rate and
+    # stops there. As an offset it would have landed near -0.84.
+    assert -0.5 <= carried <= fresh
+    # New bug rows wash an old bad value out.
+    recovered = [
+        *[{"file": f"lib/f{i}.py", "outcome": "empty"} for i in range(12)],
+        *[{"file": f"src/f{i}.py", "outcome": "committed"} for i in range(12)],
+    ]
+    assert rebuild_place(recovered, "src", seed=-0.6)[0] > 0.0
+
+
+def test_place_term_sits_outside_the_squash_and_is_bounded() -> None:
+    from hive_planner.bug_hunt import (
+        ACTIVITY_CAP,
+        PLACE_STEP,
+        _squash_activity,
+        rank_queue_score,
+    )
+
+    flat = rank_queue_score(100.0, 0, 0.0, 0.0, 2.0)
+    assert flat == pytest.approx(_squash_activity(100.0) + 2.0)
+    assert flat <= ACTIVITY_CAP + 2.0
+    # A saturated activity mix still leaves the place term its whole range.
+    assert rank_queue_score(100.0, 0, 0.0, 0.5, 2.0) == pytest.approx(flat + 0.5 * PLACE_STEP)
+    assert rank_queue_score(100.0, 0, 0.0, -0.5, 2.0) == pytest.approx(flat - 0.5 * PLACE_STEP)
+    # The draw is held to [-1, 1].
+    assert rank_queue_score(100.0, 0, 0.0, 40.0, 2.0) == pytest.approx(flat + PLACE_STEP)
+    assert rank_queue_score(100.0, 0, 0.0, -40.0, 2.0) == pytest.approx(flat - PLACE_STEP)
+    for bad in (float("nan"), float("inf"), "x", None, True):
+        assert rank_queue_score(100.0, 0, 0.0, bad, 2.0) == pytest.approx(flat)
+    # An unusable trust draw leaves only the fixed term.
+    assert rank_queue_score(1.0, 1, "bad", 1.0, 2.0) == 2.0
+
+
+def test_a_barren_folder_falls_behind_and_a_new_folder_is_not_punished(tmp_path: Path) -> None:
+    import json
+    import random
+
+    from hive_planner.bug_hunt import RANK_PASS_REL, RANK_ROWS_REL, advance_rank_pass
+
+    files = []
+    for rel in ("good/next.py", "bad/next.py", "fresh/next.py"):
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("def unused():\n    return 1\n", encoding="utf-8")
+        files.append(path)
+    signals = {
+        "recent_fix_commits": 0,
+        "thin_test": 1,
+        "wiring_hop": 0,
+        "dead_setting": 0,
+        "reverted": 0,
+        "split_stores": 0,
+    }
+    rows = []
+    for index in range(12):
+        rows.append({"file": f"good/f{index}.py", "signals": signals, "scenario": "s", "outcome": "committed", "findings": 0, "score": 1.0})
+        rows.append({"file": f"bad/f{index}.py", "signals": signals, "scenario": "s", "outcome": "empty", "findings": 0, "score": 1.0})
+    log = tmp_path / RANK_ROWS_REL
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    first = {"good/next.py": 0, "bad/next.py": 0, "fresh/next.py": 0}
+    last = dict(first)
+    for seed in range(40):
+        advance_rank_pass(tmp_path, fresh=True, rng=random.Random(seed), files=files, history=({}, set()))
+        queue = json.loads((tmp_path / RANK_PASS_REL).read_text(encoding="utf-8"))["queue"]
+        assert len(queue) == 3
+        first[queue[0]["file"]] += 1
+        last[queue[-1]["file"]] += 1
+        for item in queue:
+            assert -8.0 <= item["attribution"]["place"] <= 8.0
+    # Three files that differ only in their folder's record.
+    assert last["bad/next.py"] >= 30
+    assert first["bad/next.py"] <= 2
+    assert first["good/next.py"] > first["fresh/next.py"] > 0
+
+
+def test_recent_misses_widen_the_trust_bell_and_not_the_place_bell(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    import random
+
+    from hive_planner import bug_hunt
+    from hive_planner.bug_hunt import RANK_ROWS_REL, advance_rank_pass
+
+    target = tmp_path / "src" / "a.py"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("def unused():\n    return 1\n", encoding="utf-8")
+    signals = {
+        "recent_fix_commits": 0,
+        "thin_test": 1,
+        "wiring_hop": 0,
+        "dead_setting": 0,
+        "reverted": 0,
+        "split_stores": 0,
+    }
+    # Ten empties on positive scores: every recent row is a miss.
+    rows = [
+        {"file": f"src/f{i}.py", "signals": signals, "scenario": "s", "outcome": "empty", "findings": 1, "score": 3.0}
+        for i in range(10)
+    ]
+    log = tmp_path / RANK_ROWS_REL
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    widths: list[float] = []
+    real = bug_hunt.thompson_scalar
+
+    def spy(mean, evidence, rng=None, surprise=1.0):
+        widths.append(surprise)
+        return real(mean, evidence, rng, surprise)
+
+    monkeypatch.setattr(bug_hunt, "thompson_scalar", spy)
+    advance_rank_pass(tmp_path, fresh=True, rng=random.Random(3), files=[target], history=({}, set()))
+    # First call is trust, then one call per folder in the queue.
+    assert widths == [2.0, 1.0]
+
+
+def test_outcome_row_keeps_the_change_weight(tmp_path: Path) -> None:
+    import json
+
+    from hive_planner.bug_hunt import RANK_PASS_REL, RANK_ROWS_REL, advance_rank_pass, load_rank_rows
+
+    target = tmp_path / "src" / "a.py"
+    other = tmp_path / "src" / "b.py"
+    for path in (target, other):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("def unused():\n    return 1\n", encoding="utf-8")
+    signals = {
+        "recent_fix_commits": 0,
+        "thin_test": 1,
+        "wiring_hop": 0,
+        "dead_setting": 0,
+        "reverted": 0,
+        "split_stores": 0,
+    }
+    queue = [
+        {"file": "src/a.py", "signals": signals, "score": 3.0, "findings": 0, "lines": 2, "change": 0.75},
+        {"file": "src/b.py", "signals": signals, "score": 2.0, "findings": 0, "lines": 2},
+    ]
+    pass_path = tmp_path / RANK_PASS_REL
+    pass_path.parent.mkdir(parents=True, exist_ok=True)
+    pass_path.write_text(json.dumps({"opened": [], "queue": queue}), encoding="utf-8")
+    advance_rank_pass(
+        tmp_path,
+        {"file": "src/a.py", "scenario": "s", "outcome": "committed"},
+        files=[target, other],
+        history=({}, set()),
+    )
+    advance_rank_pass(
+        tmp_path,
+        {"file": "src/b.py", "scenario": "s", "outcome": "empty"},
+        files=[target, other],
+        history=({}, set()),
+    )
+    rows = load_rank_rows(tmp_path / RANK_ROWS_REL)
+    assert rows[0]["file"] == "src/a.py" and rows[0]["change"] == pytest.approx(0.75)
+    assert rows[1]["file"] == "src/b.py" and "change" not in rows[1]
 
 
 def test_surprise_scale_widens_on_mismatch_and_on_rows_without_findings() -> None:
@@ -1849,7 +2124,8 @@ def test_surprise_scale_widens_on_mismatch_and_on_rows_without_findings() -> Non
     assert surprise_scale([{"outcome": "committed", "score": False}]) == 1.0
 
 
-def test_finding_step_beats_a_negative_trust_draw(tmp_path: Path) -> None:
+def test_negative_trust_draw_puts_a_finding_file_behind(tmp_path: Path) -> None:
+    """R9/R13: trust decides how far a finding moves a file. There is no fixed step."""
     from hive_planner.bug_hunt import score_unopened
 
     hot = tmp_path / "src" / "hot.py"
@@ -1866,8 +2142,17 @@ def test_finding_step_beats_a_negative_trust_draw(tmp_path: Path) -> None:
         history=history,
         trust_draw=-1.0,
     )
-    assert queue[0]["file"] == "src/hot.py"
-    assert int(queue[0]["findings"]) >= 1
+    assert [item["file"] for item in queue] == ["src/cold.py", "src/hot.py"]
+    assert int(queue[1]["findings"]) >= 1
+    trusted = score_unopened(
+        tmp_path,
+        [],
+        (0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        files=[cold, hot],
+        history=history,
+        trust_draw=1.0,
+    )
+    assert trusted[0]["file"] == "src/hot.py"
 
 
 def test_place_empty_in_src_can_prefer_other_folder(tmp_path: Path) -> None:
@@ -2694,10 +2979,35 @@ def test_place_advances_on_the_next_window(
     }
     _append_rank_row(repo, "alpha/a.py", empty, "empty", "empty", findings=1)
     first = json.loads((repo / PLACE_LOCAL_REL).read_text(encoding="utf-8"))
-    assert first.get("alpha", 0.0) == 0.0
+    assert first["place_version"] == 2
+    # One empty row against a one-in-three rate: -(1/3) / (2 + 1).
+    assert first["alpha"] == pytest.approx(-1.0 / 9.0)
     _append_rank_row(repo, "beta/b.py", wire, "thin", "committed", findings=1)
     second = json.loads((repo / PLACE_LOCAL_REL).read_text(encoding="utf-8"))
+    assert second["place_version"] == 2
     assert second.get("beta", 0.0) > 0.0
+    # The closed window's rows no longer vote. The saved value is carried, not added again.
+    assert second["alpha"] == pytest.approx(first["alpha"])
+
+
+def test_a_place_file_from_the_old_grain_reads_as_empty(tmp_path: Path) -> None:
+    import json
+
+    from hive_planner.bug_hunt import PLACE_LOCAL_REL, _load_place_local, _set_place_pending
+
+    path = tmp_path / PLACE_LOCAL_REL
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"src": 0.8, "tests": 0.4}), encoding="utf-8")
+    assert _load_place_local(tmp_path) == {}
+    path.write_text(
+        json.dumps({"place_version": 2, "Src/Pkg": 0.3, "bad": 7, "flag": True, "window": "w-x"}),
+        encoding="utf-8",
+    )
+    assert _load_place_local(tmp_path) == {"src/pkg": 0.3, "bad": 1.0}
+    _set_place_pending(tmp_path, True)
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved["place_version"] == 2 and saved["archive_commit_pending"] is True
+    assert _load_place_local(tmp_path) == {"src/pkg": 0.3, "bad": 1.0}
 
 
 def test_queue_skips_tests_and_still_ranks_wiring(tmp_path: Path) -> None:
@@ -4232,3 +4542,541 @@ def test_index_cleanup_failure_still_reports_the_commit(
     result = commit_isolated_fix(repo, message="Fix alpha", snapshots={"app.py": snapshot})
     assert result["ok"] is True
     assert _git(repo, "log", "-1", "--format=%s") == "Fix alpha\n"
+
+
+# --- R13: ranking accuracy -------------------------------------------------
+
+_R13_TESTED = "def helper():\n    return 1\n\n\nvalue = helper()\n"
+
+
+def _r13_tree(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
+    """Two clean tested files, one untested script, and their tests."""
+    src = tmp_path / "src"
+    tests = tmp_path / "tests"
+    src.mkdir()
+    tests.mkdir()
+    changed = src / "changed.py"
+    quiet = src / "quiet.py"
+    script = src / "script.py"
+    for path in (changed, quiet):
+        path.write_text(_R13_TESTED, encoding="utf-8")
+    script.write_text("value = len('abc')\n" * 5, encoding="utf-8")
+    paired = tests / "test_changed.py"
+    paired.write_text("def test_changed():\n    assert True\n", encoding="utf-8")
+    (tests / "test_quiet.py").write_text("def test_quiet():\n    assert True\n", encoding="utf-8")
+    return changed, quiet, script, paired
+
+
+def test_recently_changed_file_qualifies_and_leads(tmp_path: Path) -> None:
+    from hive_planner.bug_hunt import CHANGE_STEP, score_unopened
+
+    changed, quiet, script, paired = _r13_tree(tmp_path)
+    files = [changed, quiet, script, paired, tmp_path / "tests" / "test_quiet.py"]
+    plain = score_unopened(
+        tmp_path, [], INITIAL_SLOPES, files=files, history=({}, set()), changes={}
+    )
+    assert [item["file"] for item in plain] == ["src/script.py"]
+    ranked = score_unopened(
+        tmp_path,
+        [],
+        INITIAL_SLOPES,
+        files=files,
+        history=({}, set()),
+        changes={"src/changed.py": 1.0, "tests/test_changed.py": 1.0},
+    )
+    assert [item["file"] for item in ranked] == ["src/changed.py", "src/script.py"]
+    assert ranked[0]["change"] == 1.0
+    assert ranked[0]["likelihood"] > CHANGE_STEP
+    assert ranked[1]["change"] == 0.0
+
+
+def test_recent_changes_reads_commits_and_the_working_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hive_planner.bug_hunt import CHANGE_HALFLIFE, _recent_changes
+
+    assert _recent_changes(tmp_path) == {}
+    stale = tmp_path / "stale.py"
+    stale.write_text("x = 0\n", encoding="utf-8")
+    os.utime(stale, (1_000_000_000, 1_000_000_000))
+    (tmp_path / "notes.txt").write_text("not source\n", encoding="utf-8")
+    repo = _git_repo(tmp_path)
+    for name in ("old.py", "dirty.py"):
+        (repo / name).write_text("x = 1\n", encoding="utf-8")
+    _git(repo, "add", "old.py", "dirty.py")
+    _git(repo, "commit", "-m", "base")
+    (repo / "New.py").write_text("x = 1\n", encoding="utf-8")
+    _git(repo, "add", "New.py")
+    _git(repo, "commit", "-m", "next")
+    (repo / "dirty.py").write_text("x = 2\n", encoding="utf-8")
+    (repo / "fresh.py").write_text("x = 3\n", encoding="utf-8")
+    weights = _recent_changes(repo)
+    assert weights["new.py"] == 1.0
+    assert weights["old.py"] == pytest.approx(0.5 ** (1 / CHANGE_HALFLIFE))
+    assert weights["dirty.py"] == 1.0
+    assert weights["fresh.py"] == 1.0
+    # Untracked and older than both commits: two commits behind, not just changed.
+    assert weights["stale.py"] == pytest.approx(0.5 ** (2 / CHANGE_HALFLIFE))
+    assert "notes.txt" not in weights
+    # Older than the whole window: an untracked tree that sat unchanged is not a change.
+    monkeypatch.setattr("hive_planner.bug_hunt.CHANGE_COMMITS", 2)
+    narrow = _recent_changes(repo)
+    assert "stale.py" not in narrow
+    assert narrow["fresh.py"] == 1.0
+
+
+def test_hunt_commits_do_not_age_the_code_written_before_the_hunt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each fix the hunt committed pushed the user's recent work one step out of the window."""
+    from hive_planner.bug_hunt import CHANGE_HALFLIFE, _git_head, _recent_changes
+
+    monkeypatch.setattr("hive_planner.bug_hunt.CHANGE_COMMITS", 3)
+    repo = _git_repo(tmp_path)
+    for name in ("older.py", "work.py", "fixed.py"):
+        (repo / name).write_text("x = 1\n", encoding="utf-8")
+    _git(repo, "add", "older.py", "fixed.py")
+    _git(repo, "commit", "-m", "older")
+    _git(repo, "add", "work.py")
+    _git(repo, "commit", "-m", "the work the user wants hunted")
+    base = _git_head(repo)
+    assert len(base) == 40
+    for number in range(4):
+        (repo / "fixed.py").write_text(f"x = {number + 2}\n", encoding="utf-8")
+        _git(repo, "add", "fixed.py")
+        _git(repo, "commit", "-m", f"hunt fix {number}")
+    # Counted from HEAD the user's work is four commits back and out of a three-commit window.
+    assert "work.py" not in _recent_changes(repo)
+    anchored = _recent_changes(repo, base)
+    assert anchored["work.py"] == 1.0
+    assert anchored["older.py"] == pytest.approx(0.5 ** (1 / CHANGE_HALFLIFE))
+    # A file the hunt changed differs from the base.
+    assert anchored["fixed.py"] == 1.0
+    # A base that no longer names a commit falls back to HEAD.
+    assert _recent_changes(repo, "0" * 40) == _recent_changes(repo)
+    assert _recent_changes(repo, "--output=x") == _recent_changes(repo)
+
+
+def test_rank_pass_keeps_the_hunt_base_across_passes(tmp_path: Path) -> None:
+    import json
+
+    from hive_planner.bug_hunt import RANK_PASS_REL, _git_head, advance_rank_pass, save_stopped_outcome
+
+    repo = _git_repo(tmp_path)
+    for name in ("a.py", "b.py"):
+        (repo / name).write_text("def run(value):\n    return value\n", encoding="utf-8")
+    _git(repo, "add", "a.py", "b.py")
+    _git(repo, "commit", "-m", "base")
+    started = _git_head(repo)
+    first = advance_rank_pass(repo, None, fresh=True)
+    queue_file = repo / RANK_PASS_REL
+    assert json.loads(queue_file.read_text(encoding="utf-8"))["base"] == started
+    opened = str(first["top"])
+    other = "b.py" if opened == "a.py" else "a.py"
+    (repo / opened).write_text("def run(value):\n    return value or 0\n", encoding="utf-8")
+    _git(repo, "add", opened)
+    _git(repo, "commit", "-m", "hunt fix")
+    assert _git_head(repo) != started
+    second = advance_rank_pass(
+        repo, {"file": opened, "scenario": "s", "outcome": "committed"}, fresh=False
+    )
+    payload = json.loads(queue_file.read_text(encoding="utf-8"))
+    assert payload["base"] == started
+    assert second["top"] == other
+    assert payload["queue"][0]["change"] == 1.0
+    save_stopped_outcome(repo, {"file": other, "scenario": "s", "outcome": "empty"})
+    assert json.loads(queue_file.read_text(encoding="utf-8"))["base"] == started
+    # The next hunt starts from where HEAD is then.
+    advance_rank_pass(repo, None, fresh=True)
+    assert json.loads(queue_file.read_text(encoding="utf-8"))["base"] == _git_head(repo)
+
+
+def test_a_test_named_with_a_prefix_or_suffix_still_covers_the_module(tmp_path: Path) -> None:
+    from hive_planner.bug_hunt import _has_test, score_unopened
+
+    stems = {"launcher_pager_panel", "bug_hunt_continue_hook", "cli"}
+    assert _has_test("pager_panel", stems)
+    assert _has_test("bug_hunt_continue", stems)
+    assert _has_test("bug_hunt", stems)
+    assert _has_test("CLI", stems)
+    assert not _has_test("page", stems)
+    assert not _has_test("hunt_cont", stems)
+    assert not _has_test("pager", {"pagers"})
+    assert not _has_test("", stems) and not _has_test("_", stems)
+
+    panel = tmp_path / "src" / "pager_panel.py"
+    lonely = tmp_path / "src" / "lonely.py"
+    paired = tmp_path / "tests" / "test_launcher_pager_panel.py"
+    panel.parent.mkdir(parents=True)
+    paired.parent.mkdir(parents=True)
+    for path in (panel, lonely):
+        path.write_text("value = len('abc')\n", encoding="utf-8")
+    paired.write_text("def test_panel():\n    assert True\n", encoding="utf-8")
+    ranked = score_unopened(
+        tmp_path,
+        [],
+        INITIAL_SLOPES,
+        files=[panel, lonely, paired],
+        history=({}, set()),
+        changes={},
+    )
+    assert [item["file"] for item in ranked] == ["src/lonely.py"]
+    assert ranked[0]["signals"]["thin_test"] == 1.0
+
+
+def test_settled_empty_sorts_after_unreviewed_until_the_file_changes(tmp_path: Path) -> None:
+    from hive_planner.bug_hunt import _file_fingerprint, score_unopened
+
+    big = tmp_path / "src" / "big.py"
+    small = tmp_path / "src" / "small.py"
+    big.parent.mkdir(parents=True)
+    big.write_text("def run(flag):\n" + "    if flag:\n        go()\n" * 60, encoding="utf-8")
+    small.write_text("def run(flag):\n    return flag\n", encoding="utf-8")
+
+    def rank(rows: list[dict]) -> list[dict]:
+        return score_unopened(
+            tmp_path,
+            [],
+            INITIAL_SLOPES,
+            files=[big, small],
+            history=({}, set()),
+            rank_rows=rows,
+            changes={},
+        )
+
+    assert [item["file"] for item in rank([])] == ["src/big.py", "src/small.py"]
+    empty = {
+        "file": "src/big.py",
+        "outcome": "empty",
+        "empty_confidence": 1.0,
+        "fingerprint": _file_fingerprint(big),
+    }
+    settled = rank([empty])
+    assert [item["file"] for item in settled] == ["src/small.py", "src/big.py"]
+    assert settled[1]["settled"] == 1 and settled[0]["settled"] == 0
+    assert rank([empty, dict(empty)])[1]["settled"] == 2
+    # A legacy row has no fingerprint, a low confidence is not a full review,
+    # and a later fix reopens the file.
+    legacy = {key: value for key, value in empty.items() if key != "fingerprint"}
+    unsure = {**empty, "empty_confidence": 0.2}
+    fixed = {**empty, "outcome": "committed"}
+    for rows in ([legacy], [unsure], [empty, fixed]):
+        assert [item["file"] for item in rank(rows)] == ["src/big.py", "src/small.py"]
+    # A stopped row is not a review and does not clear the empty.
+    assert rank([empty, {"file": "src/big.py", "outcome": "stopped"}])[1]["settled"] == 1
+    override = score_unopened(
+        tmp_path,
+        [],
+        INITIAL_SLOPES,
+        files=[big, small],
+        history=({}, set()),
+        rank_rows=[empty],
+        changes={},
+        override_rel="src/big.py",
+    )
+    assert override[0]["file"] == "src/big.py"
+    big.write_text(big.read_text(encoding="utf-8") + "\n# edited\n", encoding="utf-8")
+    assert [item["file"] for item in rank([empty])] == ["src/big.py", "src/small.py"]
+
+
+def test_rank_row_stores_the_file_fingerprint(tmp_path: Path) -> None:
+    from hive_planner.bug_hunt import RANK_ROWS_REL, _append_rank_row, _file_fingerprint
+
+    target = tmp_path / "src" / "a.py"
+    target.parent.mkdir(parents=True)
+    target.write_text("def a():\n    return 1\n", encoding="utf-8")
+    signals = {"thin_test": 1.0}
+    _append_rank_row(tmp_path, "src/a.py", signals, "nothing wrong", "empty")
+    _append_rank_row(tmp_path, "src/gone.py", signals, "nothing wrong", "empty")
+    rows = load_rank_rows(tmp_path / RANK_ROWS_REL)
+    assert rows[0]["fingerprint"] == _file_fingerprint(target)
+    assert len(rows[0]["fingerprint"]) == 16
+    assert "fingerprint" not in rows[1]
+
+
+def test_empty_pass_settles_the_file_for_the_next_hunt(tmp_path: Path) -> None:
+    """End to end: the hook's row makes the next hunt open the unreviewed file first."""
+    import json
+
+    from hive_planner.bug_hunt import RANK_PASS_REL
+
+    big = tmp_path / "src" / "big.py"
+    small = tmp_path / "src" / "small.py"
+    big.parent.mkdir(parents=True)
+    big.write_text("def run(flag):\n" + "    if flag:\n        go()\n" * 60, encoding="utf-8")
+    small.write_text("def run(flag):\n    return flag\n", encoding="utf-8")
+    kwargs = {"files": [big, small], "history": ({}, set()), "rng": random.Random(3)}
+    first = advance_rank_pass(tmp_path, None, fresh=True, **kwargs)
+    assert first["top"] == "src/big.py"
+    state = {
+        "file": "src/big.py",
+        "scenario": "nothing wrong",
+        "outcome": "empty",
+        "empty_confidence": 0.9,
+    }
+    advance_rank_pass(tmp_path, state, **kwargs)
+    again = advance_rank_pass(tmp_path, None, fresh=True, **kwargs)
+    assert again["top"] == "src/small.py"
+    queue = json.loads((tmp_path / RANK_PASS_REL).read_text(encoding="utf-8"))["queue"]
+    assert [row["file"] for row in queue] == ["src/small.py", "src/big.py"]
+    assert queue[1]["settled"] == 1 and "settled" not in queue[0]
+
+
+def test_candidate_files_skip_setuptools_build_copies(tmp_path: Path) -> None:
+    from hive_planner.bug_hunt import _candidate_files
+
+    copied = tmp_path / "build" / "lib" / "pkg" / "app.py"
+    copied.parent.mkdir(parents=True)
+    copied.write_text("x = 1\n", encoding="utf-8")
+    tooling = tmp_path / "tools" / "build" / "make.py"
+    tooling.parent.mkdir(parents=True)
+    tooling.write_text("x = 1\n", encoding="utf-8")
+    found = {path.resolve() for path in _candidate_files(tmp_path)}
+    assert copied.resolve() not in found
+    assert tooling.resolve() in found
+
+
+def test_queue_row_carries_detector_hit_lines(tmp_path: Path) -> None:
+    import json
+
+    from hive_planner.bug_hunt import HIT_LIMIT, RANK_PASS_REL, _clean_hits
+
+    hot = tmp_path / "src" / "hot.py"
+    hot.parent.mkdir(parents=True)
+    hot.write_text(
+        "def first():\n    return 1\n\n\ndef build(items=[]):\n    return items\n",
+        encoding="utf-8",
+    )
+    summary = advance_rank_pass(
+        tmp_path, None, fresh=True, files=[hot], history=({}, set()), rng=random.Random(1)
+    )
+    queue = json.loads((tmp_path / RANK_PASS_REL).read_text(encoding="utf-8"))["queue"]
+    assert queue[0]["hits"] == [{"line": 5, "text": "mutable default argument on build"}]
+    assert summary["top_hits"] == queue[0]["hits"]
+    noisy = [{"line": index, "text": "x" * 500} for index in range(1, 20)]
+    cleaned = _clean_hits([*noisy[:2], {"line": True, "text": "t"}, {"line": 0, "text": "t"}, "bad"])
+    assert [hit["line"] for hit in cleaned] == [1, 2]
+    assert len(_clean_hits(noisy)) == HIT_LIMIT
+    assert all(len(hit["text"]) <= 120 for hit in _clean_hits(noisy))
+    assert _clean_hits("nope") == []
+
+
+def test_a_file_past_the_old_byte_cap_still_ranks(tmp_path: Path) -> None:
+    """The largest source file in a repo must not drop out of the queue."""
+    from hive_planner.bug_hunt import FILE_BYTE_CAP, score_unopened
+
+    large = tmp_path / "src" / "large.py"
+    large.parent.mkdir(parents=True)
+    large.write_bytes(b"def run(flag):\n" + b"    if flag:\n        go()\n" * 20000)
+    assert 400_000 < large.stat().st_size < FILE_BYTE_CAP
+    ranked = score_unopened(
+        tmp_path, [], INITIAL_SLOPES, files=[large], history=({}, set()), changes={}
+    )
+    assert [item["file"] for item in ranked] == ["src/large.py"]
+
+
+def test_fix_commit_subjects_count_plural_and_past_forms() -> None:
+    from hive_planner.bug_hunt import _sandbox_detect
+
+    log = (
+        "\x1ereview round four, silo and wake fixes\x1f\na.py\n"
+        "\x1eknown limits fixed\x1f\na.py\n"
+        "\x1eFixing two bugs\x1f\nb.py\n"
+        "\x1eadd a prefix and a fixture, debug output\x1f\nc.py\n"
+    )
+    fixes, reverted = _sandbox_detect().parse_git_log(log)
+    assert fixes == {"a.py": 2, "b.py": 1}
+    assert reverted == set()
+
+
+def test_script_tells_the_pass_how_to_review() -> None:
+    text = render_agent_prompt()
+    assert "Read the whole file before calling it empty" in text
+    assert "The lens is where the review starts, not a filter." in text
+    assert "A detector finding adds no fixed step." in text
+    assert "activity-cap spans" not in text
+    assert "is ranked after every file that has not" in text
+    assert "or a production file changed in the working tree or in the last 25 commits" in text
+
+
+def test_new_hunt_does_not_inherit_a_stale_recovery_phase(tmp_path: Path) -> None:
+    """A hunt that died mid-recovery must not hand its exclusions and lens to the next one."""
+    import json
+
+    from hive_planner.bug_hunt import RANK_PASS_REL, RECOVERY_REL
+
+    big = tmp_path / "src" / "big.py"
+    small = tmp_path / "lib" / "small.py"
+    big.parent.mkdir(parents=True)
+    small.parent.mkdir(parents=True)
+    big.write_text("def run(flag):\n" + "    if flag:\n        go()\n" * 60, encoding="utf-8")
+    small.write_text("def run(flag):\n    return flag\n", encoding="utf-8")
+    stale = {
+        "phase": "recovery",
+        "attempts": 2,
+        "empty_streak": 2,
+        "excluded_locations": ["src/big.py"],
+        "excluded_folders": ["src"],
+        "lenses_used": ["ui-event"],
+        "coverage_by_folder": {"src": 1},
+        "last_empty_confidence": 0.9,
+    }
+    recovery = tmp_path / RECOVERY_REL
+    recovery.parent.mkdir(parents=True)
+    recovery.write_text(json.dumps(stale), encoding="utf-8")
+    kwargs = {"files": [big, small], "history": ({}, set()), "rng": random.Random(3)}
+    carried = advance_rank_pass(tmp_path, None, **kwargs)
+    assert carried["top"] == "lib/small.py"
+    assert carried["recovery_lens"] == "configuration"
+    assert recovery.is_file()
+    summary = advance_rank_pass(tmp_path, None, fresh=True, **kwargs)
+    assert summary["top"] == "src/big.py"
+    assert summary["recovery_lens"] == ""
+    assert not recovery.exists()
+    queue = json.loads((tmp_path / RANK_PASS_REL).read_text(encoding="utf-8"))["queue"]
+    assert all("recovery_lens" not in row for row in queue)
+
+
+def test_script_starts_a_new_hunt_at_zero_counts() -> None:
+    text = render_agent_prompt()
+    assert "A new hunt starts both counts at 0." in text
+
+
+def test_script_keeps_fixing_in_the_opened_file() -> None:
+    """R13: one fix per pass left most of a file's bugs for a later hunt."""
+    from hive_planner.bug_hunt import FIXES_PER_PASS
+
+    text = render_agent_prompt()
+    assert "After a commit, stay in this file." in text
+    assert f"One pass makes at most {FIXES_PER_PASS} commits." in text
+    assert "Add every commit to `committed`." in text
+    assert "Do not open the next location in this pass." in text
+    assert "Do not start the next bug in this pass." not in text
+    rule = render_cursor_rule()
+    assert "Do not stop after one bug: fix each bug you find in that file as its own commit" in rule
+    assert "Do not open a second location in this same turn." in rule
+    dual = render_agent_prompt(dual_lane=True)
+    assert "One location per iteration still holds. Self-review and commit each fix on its own" in dual
+
+
+def test_a_message_about_the_hunt_is_not_a_hunt_request() -> None:
+    """Any mention of the hunt reset the queue and counts, also of a hunt that was running."""
+    about = [
+        "there's some issues with the bug hunt feature, it skips obvious bugs. "
+        "go through and look at it and examine it",
+        "Can you do another 3-loop sequence to look for any errors, any issues in the bug hunting script and fix?",
+        "Run 5 loops and go through the bug hunt script and look for any issues",
+        "why did the bug hunt stop after one file?",
+        "the bug hunt found 3 issues yesterday, summarize them",
+        "update the bug hunt spec",
+        "commit the bug hunt changes",
+        "the bug-hunt hook is slow",
+        "did the bug hunt finish",
+    ]
+    for text in about:
+        assert is_bug_hunt_request(text) is False, text
+    starts = [
+        "bug hunt",
+        "run a bug hunt",
+        "/bug-hunt",
+        "do a bung hunt",
+        "bug hunting",
+        "bug hunts",
+        "ok now do another bug hunt on the pager code",
+        "kick off the bug hunt again",
+        "go bug hunting in src/hive_planner/pager.py",
+        "let's hunt for bugs in the launcher",
+        "review the bug hunt results and then run a bug hunt",
+        "the bug hunt script is fixed, now run a bug hunt",
+        "run the bug hunt script",
+        "/bug-hunt on the bug hunt code",
+        "bug hunt the hook code",
+    ]
+    for text in starts:
+        assert is_bug_hunt_request(text) is True, text
+    assert "A message about the hunt's own feature, script, spec, code, results, or changes" in render_cursor_rule()
+
+
+def test_second_fix_in_a_pass_commits_from_the_first_snapshot(tmp_path: Path) -> None:
+    """The first commit put fix one in HEAD. The old snapshot then showed it as a conflict."""
+    from hive_planner.bug_hunt import _merge_onto_head
+
+    repo = _git_repo(tmp_path)
+    target = repo / "mod.py"
+    committed = "a = 1\nb = 2\nc = 3\nd = 4\ne = 5\nf = 6\n"
+    target.write_text(committed, encoding="utf-8", newline="\n")
+    _git(repo, "add", "mod.py")
+    _git(repo, "commit", "-m", "base")
+    # Unrelated uncommitted work, then the snapshot the pass took before its first edit.
+    dirty = committed.replace("f = 6\n", "f = 6\nmine = True\n")
+    target.write_text(dirty, encoding="utf-8", newline="\n")
+    snapshot = repo / "snap.py"
+    snapshot.write_text(dirty, encoding="utf-8", newline="\n")
+    target.write_text(dirty.replace("a = 1\n", "a = 10\n"), encoding="utf-8", newline="\n")
+    first = commit_isolated_fix(repo, message="fix a", snapshots={"mod.py": snapshot})
+    assert first["ok"] is True
+    assert _git(repo, "show", "HEAD:mod.py") == committed.replace("a = 1\n", "a = 10\n")
+    # Second fix, far from the first, committed with that same first snapshot.
+    both = dirty.replace("a = 1\n", "a = 10\n").replace("d = 4\n", "d = 40\n")
+    target.write_text(both, encoding="utf-8", newline="\n")
+    second = commit_isolated_fix(repo, message="fix d", snapshots={"mod.py": snapshot})
+    assert second["ok"] is True, second
+    assert _git(repo, "show", "HEAD:mod.py") == committed.replace("a = 1\n", "a = 10\n").replace(
+        "d = 4\n", "d = 40\n"
+    )
+    assert target.read_text(encoding="utf-8") == both
+    assert "mine = True" not in _git(repo, "show", "HEAD:mod.py")
+    # The same lines edited two different ways is still a conflict.
+    assert _merge_onto_head(b"a = 7\nb = 2\n", b"a = 1\nb = 2\n", b"a = 9\nb = 2\n") is None
+    assert _merge_onto_head(
+        b"a = 9\nb = 2\nc = 3\nd = 4\n", b"a = 1\nb = 2\nc = 3\nd = 4\n", b"a = 9\nb = 2\nc = 3\nd = 5\n"
+    ) == b"a = 9\nb = 2\nc = 3\nd = 5\n"
+    # A second edit that touches the first one's lines is not taken apart: it stays a conflict.
+    assert _merge_onto_head(b"a = 9\nb = 2\n", b"a = 1\nb = 2\n", b"a = 9\nb = 3\n") is None
+    assert "Take a new snapshot before each further edit" in render_agent_prompt()
+
+
+def test_script_puts_the_review_before_the_ranker_detail() -> None:
+    """R13: the script opened with stop rules and put the ranker's internals ahead of the steps."""
+    text = render_agent_prompt(dual_lane=True, overlay="## Repo notes\n\nKeep it small.")
+    assert text.startswith("This is a bug hunt. Each pass opens one file and reviews it")
+    order = [
+        "## Where to look",
+        "During R11 recovery",
+        "A logic error still qualifies",
+        "## Each iteration",
+        "## Stop",
+        "## This repo - dual-lane",
+        "## Repo notes",
+        "## How the queue is built",
+        "The continue hook rebuilds the six weights",
+        "After the R9 exploit score",
+        "R12 contract adaptation",
+        "One row per opened location",
+    ]
+    places = [text.find(item) for item in order]
+    assert -1 not in places
+    assert places == sorted(places)
+    assert "None of it is a step for you." in text
+    assert len(text[: text.find("## Each iteration")].split()) < 1000
+    assert "\n\n\n" not in text
+    assert "{" not in text and "}" not in text
+
+
+def test_script_lists_candidates_and_leaves_stops_to_the_hook() -> None:
+    text = render_agent_prompt()
+    assert "note every place where the result is wrong before you pick one" in text
+    assert "Do not stop reading at the first candidate." in text
+    assert "Take the next candidate you noted in step 1" in text
+    assert "and any candidate you did not get to" in text
+    assert (
+        "Write active true unless the user asked to stop, the ceiling is reached, "
+        "or the queue file has no file left to open."
+    ) in text
+    assert "When unsure, write active true" in text
+    assert "You do not decide recovery." in text
+    assert "differs from the commit this hunt started at or is new" in text
+    assert "The hunt's own commits do not move that count." in text
+    from hive_planner.bug_hunt_continue import FOLLOWUP_MESSAGE
+
+    assert "The hook ends the hunt on the other stop conditions." in FOLLOWUP_MESSAGE

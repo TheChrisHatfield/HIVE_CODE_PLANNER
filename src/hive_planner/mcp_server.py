@@ -1774,13 +1774,25 @@ def _session_arg(arguments: dict[str, Any]) -> str:
     return pager_onboard.current_session(_optional_str((arguments or {}).get("session")))
 
 
+def _pager_flag(args: dict[str, Any], key: str) -> bool | None:
+    """A pager yes/no argument: true, false or absent. Anything else is refused, since bool("false") is True
+    and would take over a slot or seal a cluster nobody asked to."""
+    from hive_planner import pager
+
+    value = args.get(key)
+    if value is None or isinstance(value, bool):
+        return value
+    raise pager.PagerError(f"{key} must be true or false, not {value!r}")
+
+
 def _tool_pager_join(arguments: dict[str, Any]) -> dict[str, Any]:
     from hive_planner import pager, pager_onboard
 
     def run(root: Path) -> dict[str, Any]:
         args = arguments or {}
         result = pager_onboard.join(root, _optional_str(args.get("slot")), _session_arg(args),
-                                    force=bool(args.get("force")))
+                                    force=bool(_pager_flag(args, "force")),
+                                    operator_confirm=args.get("operator_confirm") is True)
         return {**result, "hooks": pager_onboard.hooks_installed(root), "brief": pager.brief(root, result["slot"])}
 
     return _pager_call(arguments, run)
@@ -1789,7 +1801,8 @@ def _tool_pager_join(arguments: dict[str, Any]) -> dict[str, Any]:
 def _tool_pager_leave(arguments: dict[str, Any]) -> dict[str, Any]:
     from hive_planner import pager_onboard
 
-    return _pager_call(arguments, lambda root: {"left": pager_onboard.leave(root, _session_arg(arguments))})
+    return _pager_call(arguments, lambda root: {"left": pager_onboard.leave(
+        root, _session_arg(arguments), operator_confirm=(arguments or {}).get("operator_confirm") is True)})
 
 
 def _tool_pager_whoami(arguments: dict[str, Any]) -> dict[str, Any]:
@@ -1820,13 +1833,13 @@ def _tool_pager_cluster(arguments: dict[str, Any]) -> dict[str, Any]:
         if action == "list":
             return {"clusters": pager_clusters.listing(root)}
         if action == "create":
-            return pager_clusters.create(root, name, mode=mode, members=slots, silo=bool(args.get("silo")),
+            return pager_clusters.create(root, name, mode=mode, members=slots, silo=bool(_pager_flag(args, "silo")),
                                          gateway=_optional_str(args.get("gateway")), operator_confirm=ok)
         if action == "set":
             return pager_clusters.configure(root, name, mode=_optional_str(args.get("mode")),
-                                            silo=None if args.get("silo") is None else bool(args["silo"]),
+                                            silo=_pager_flag(args, "silo"),
                                             gateway=_optional_str(args.get("gateway")),
-                                            clear_gateway=bool(args.get("clear_gateway")), operator_confirm=ok)
+                                            clear_gateway=bool(_pager_flag(args, "clear_gateway")), operator_confirm=ok)
         if action == "delete":
             return pager_clusters.delete(root, name, operator_confirm=ok)
         if action == "open":
@@ -1857,13 +1870,13 @@ def _tool_pager_nest(arguments: dict[str, Any]) -> dict[str, Any]:
             return pager_nests.show(root)
         if action == "link":
             return pager_nests.link(root, str(args.get("peer", "")), str(args.get("folder", "")),
-                                    both=bool(args.get("both")))
+                                    both=bool(_pager_flag(args, "both")))
         if action == "unlink":
             return pager_nests.unlink(root, str(args.get("peer", "")))
         if action == "set":
             return pager_nests.configure(root, name=_optional_str(args.get("name")),
                                          gateway=_optional_str(args.get("gateway")),
-                                         clear_gateway=bool(args.get("clear_gateway")),
+                                         clear_gateway=bool(_pager_flag(args, "clear_gateway")),
                                          enabled=args["enabled"] if isinstance(args.get("enabled"), bool) else None,
                                          operator_confirm=args.get("operator_confirm") is True)
         raise pager.PagerError(f"unknown nest action {action!r}")
@@ -1886,18 +1899,23 @@ def _tool_pager_prune(arguments: dict[str, Any]) -> dict[str, Any]:
 
 TOOLS.extend([
     {"name": "pager_join", "description": "Join the pager: bind a slot (default: this chat's agent id) to this chat "
-                                          "so pages wake it. Use only when asked to join or onboard.",
+                                          "so pages wake it. Use only when asked to join or onboard. Entering or leaving a "
+                                          "sealed cluster needs the user's permission: ask first, then set "
+                                          "operator_confirm.",
      "inputSchema": _schema({"slot": {"type": "string"}, "session": {"type": "string"},
-                             "force": {"type": "boolean"}})},
-    {"name": "pager_leave", "description": "Leave the pager: remove this chat's slot binding (mail stays).",
-     "inputSchema": _schema({"session": {"type": "string"}})},
+                             "force": {"type": "boolean"}, "operator_confirm": {"type": "boolean"}})},
+    {"name": "pager_leave", "description": "Leave the pager: remove this chat's slot binding (mail stays). "
+                                           "From inside a sealed cluster it needs the user's permission.",
+     "inputSchema": _schema({"session": {"type": "string"}, "operator_confirm": {"type": "boolean"}})},
     {"name": "pager_whoami", "description": "This chat's pager agent id, slot and listener state.",
      "inputSchema": _schema({"session": {"type": "string"}})},
     {"name": "pager_roster", "description": "Every pager slot with its agent id, running chat, listener and unread.",
      "inputSchema": _schema({})},
     {"name": "pager_cluster", "description": "Pager clusters (groups paged by one name, may nest). action: list, "
                                              "create, set, delete, add, remove, join, leave, open, close (a gate from "
-                                             "sealed cluster name to target); mode all or any; "
+                                             "sealed cluster name to target). join adds this chat, creating the "
+                                             "cluster and joining the pager first if needed; create does not add "
+                                             "this chat. mode all or any; "
                                              "silo seals it; gateway receives pages from outside. Opening or "
                                              "entering a seal needs the user's permission: ask them first, and set "
                                              "operator_confirm only after they say yes.",

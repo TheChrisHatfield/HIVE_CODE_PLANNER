@@ -7,7 +7,6 @@ Stdout is always JSON (`{}` or `{"followup_message": ...}`).
 
 from __future__ import annotations
 
-import ctypes
 import json
 import os
 import re
@@ -35,7 +34,8 @@ FOLLOWUP_MESSAGE = (
     "Do not ask whether to continue. "
     "At the end, write .hive/bug-hunt/continue.json with file, scenario, outcome, "
     "and the pause, ceiling, committed count, and consecutive-empty count named in that script. "
-    "Set active true unless a stop condition is met. If a stop condition is met, set active false. "
+    "Set active true unless the user asked to stop, the ceiling is reached, or the queue has no file left to open. "
+    "In those cases set active false. The hook ends the hunt on the other stop conditions. "
     "The stop hook appends the rank row before it treats active false as a stop."
 )
 _ABORT_STATUSES = {"aborted", "cancelled", "canceled", "error"}
@@ -230,7 +230,7 @@ def _write_recovery(root: Path, state: dict) -> None:
 def _queue_has_candidate(root: Path, current_file: str = "") -> bool:
     path = Path(root) / Path(".hive") / "bug-hunt" / "rank-pass.json"
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = json.loads(_read_state_text(path))
     except (OSError, UnicodeError, json.JSONDecodeError, MemoryError, RecursionError):
         return False
     if not isinstance(payload, dict) or not isinstance(payload.get("queue"), list):
@@ -250,9 +250,48 @@ def _queue_has_candidate(root: Path, current_file: str = "") -> bool:
             )
         except (TypeError, ValueError, OverflowError):
             signal_present = False
-        if rel and rel != wanted and (bool(item.get("findings")) or signal_present):
+        try:
+            changed = float(item.get("change") or 0) > 0
+        except (TypeError, ValueError, OverflowError):
+            changed = False
+        if rel and rel != wanted and (bool(item.get("findings")) or signal_present or changed):
             return True
     return False
+
+
+def _focus_note(summary: dict) -> str:
+    """Where this pass starts inside the file. Hints only: the whole file is still reviewed."""
+    parts: list[str] = []
+    try:
+        changed = float(summary.get("top_change") or 0) > 0
+    except (TypeError, ValueError, OverflowError):
+        changed = False
+    if changed:
+        parts.append(
+            " It changed recently. Read its changed lines first "
+            "(`git diff HEAD -- <file>` and `git log -p -3 -- <file>`), then the rest."
+        )
+    hits = summary.get("top_hits")
+    if isinstance(hits, list):
+        shown = [
+            f"line {hit['line']} ({hit['text']})"
+            for hit in hits
+            if isinstance(hit, dict)
+            and isinstance(hit.get("line"), int)
+            and not isinstance(hit.get("line"), bool)
+            and isinstance(hit.get("text"), str)
+        ]
+        if shown:
+            parts.append(
+                " Detector hints, not confirmed bugs: " + "; ".join(shown) + "."
+            )
+    settled = summary.get("top_settled")
+    if isinstance(settled, int) and not isinstance(settled, bool) and settled > 0:
+        parts.append(
+            " An earlier pass found nothing in these same bytes, and every other "
+            "file is already reviewed. Take a different angle than a plain reread."
+        )
+    return "".join(parts)
 
 
 def _record_recovery_after_append(root: Path, state: dict) -> tuple[dict, bool]:
@@ -340,6 +379,29 @@ def consume_continue(root: Path) -> None:
         _release_lock(lock)
 
 
+def reset_hunt_counters(root: Path) -> None:
+    """A new hunt starts its counts at 0.
+
+    The pass reads continue.json to carry its counts forward. A file left by an
+    earlier hunt would hand its empties to the new one, which then stops on its
+    first empty file. The pause and ceiling stay. The hunt's first pass writes
+    the rest.
+    """
+    path = Path(root) / CONTINUE_REL
+    lock = path.with_name(path.name + ".lock")
+    if not path.is_file() or not _acquire_lock(lock):
+        return
+    try:
+        state = _read_state(path)
+        if not isinstance(state, dict):
+            return
+        fresh = {key: state[key] for key in ("pause_seconds", "ceiling") if key in state}
+        fresh.update({"active": False, "committed": 0, "consecutive_empty": 0})
+        _write_state(path, fresh)
+    finally:
+        _release_lock(lock)
+
+
 def _whole_count(raw: object) -> int | None:
     """A non-negative whole number. Booleans and fractions are not counts."""
     if isinstance(raw, bool) or raw is None:
@@ -370,18 +432,36 @@ def _whole_count(raw: object) -> int | None:
 
 _LOCK_STALE_SECONDS = 30
 _RESUME_GRACE_SECONDS = 30
+_STILL_ACTIVE = 259
+_ACCESS_DENIED = 5
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
 
 def _pid_alive(pid: int) -> bool:
+    """True when *pid* names a process that is still running.
+
+    This file is copied into projects that do not have the package, so it keeps its own
+    copy of ``hive_planner.pid_check.pid_alive``. A test holds the two bodies equal.
+    """
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return False
     if os.name == "nt":
-        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-        handle = kernel.OpenProcess(0x1000, False, pid)
-        if handle:
-            kernel.CloseHandle(handle)
-            return True
-        return ctypes.get_last_error() == 5
+        import ctypes
+
+        try:
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            handle = kernel.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if handle:
+                try:
+                    code = ctypes.c_ulong()
+                    if kernel.GetExitCodeProcess(handle, ctypes.byref(code)):
+                        return int(code.value) == _STILL_ACTIVE
+                    return True
+                finally:
+                    kernel.CloseHandle(handle)
+            return ctypes.get_last_error() == _ACCESS_DENIED
+        except Exception:  # noqa: BLE001 - a failed probe means "not provably alive"
+            return False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -389,6 +469,8 @@ def _pid_alive(pid: int) -> bool:
     except PermissionError:
         return True
     except OSError:
+        return False
+    except Exception:  # noqa: BLE001 - CPython can raise SystemError from os.kill; never abort the caller
         return False
     return True
 
@@ -472,6 +554,40 @@ def _stop_met(root: Path, state: dict) -> bool:
     return ceiling_met or empties_met or _is_active(state.get("stop"))
 
 
+_ROW_OUTCOMES = {"committed", "skipped", "empty", "review-failed"}
+
+
+def _outcome_unsaved(root: Path, state: dict) -> bool:
+    """True when the token names a reviewed file that this hunt has not recorded yet.
+
+    The hook marks a file opened when it appends that file's row. A token left
+    over from an earlier pass names a file that is already in the opened list,
+    so this stays false on every later stop and the ranker is not loaded.
+    """
+    rel = str(state.get("file") or "").strip().replace("\\", "/")
+    while rel.startswith("./"):
+        rel = rel[2:]
+    if not rel or str(state.get("outcome") or "").strip().casefold() not in _ROW_OUTCOMES:
+        return False
+    path = Path(root) / Path(".hive") / "bug-hunt" / "rank-pass.json"
+    try:
+        payload = json.loads(_read_state_text(path))
+    except (OSError, UnicodeError, json.JSONDecodeError, MemoryError, RecursionError):
+        return False
+    if not isinstance(payload, dict):
+        return False
+    opened = payload.get("opened")
+    if opened is None:
+        opened = []
+    if not isinstance(opened, list):
+        return False
+    wanted = rel.casefold()
+    for item in opened:
+        if isinstance(item, str) and item.strip().replace("\\", "/").casefold() == wanted:
+            return False
+    return True
+
+
 def _resume_abandoned(state: dict) -> bool:
     pid = state.get("resume_pid")
     if isinstance(pid, bool) or not isinstance(pid, int):
@@ -480,6 +596,22 @@ def _resume_abandoned(state: dict) -> bool:
     if isinstance(deadline, (int, float)) and not isinstance(deadline, bool) and time.time() > float(deadline):
         return True
     return not _pid_alive(pid)
+
+
+def hunt_waiting(root: Path) -> bool:
+    """True while a stop hook is inside its pause for a running hunt.
+
+    That hook holds the token by its process id. A hunt request that resets
+    the token during the wait ends the running hunt: the waiting hook no
+    longer finds its id and starts no pass.
+    """
+    state = _read_state(Path(root) / CONTINUE_REL)
+    if not isinstance(state, dict):
+        return False
+    pid = state.get("resume_pid")
+    if isinstance(pid, bool) or not isinstance(pid, int):
+        return False
+    return not _resume_abandoned(state)
 
 
 def _fill_pause(root: Path, state: dict) -> None:
@@ -509,7 +641,9 @@ def apply_continue(root: Path, *, sleep) -> dict:
             return {}
         abandoned = _resume_abandoned(state)
         if not _is_active(state.get("active")) and not abandoned:
-            if _stop_met(root, state):
+            # A pass that wrote active false still reviewed its file. Its row is
+            # kept when the pass judged a stop the hook's own test does not see.
+            if _stop_met(root, state) or _outcome_unsaved(root, state):
                 _save_stopped_row(root, state)
             return {}
         _fill_pause(root, state)
@@ -613,46 +747,36 @@ def _with_rank_queue(root: Path, state: dict, payload: dict) -> dict:
         if not ok:
             state["_recovery_write_failed"] = True
             state["active"] = False
-            payload = dict(payload)
-            payload["followup_message"] = (
-                message + " Recovery state could not be written; the hunt is stopped."
-            )
-            return payload
+            return {}
         if recovery.get("phase") == "recovery":
             try:
                 summary = advance_rank_pass(root, state, fresh=False)
             except Exception as exc:
-                payload = dict(payload)
-                payload["followup_message"] = (
-                    message + f" Recovery queue rebuild failed ({exc}); the hunt is stopped."
+                print(
+                    f"[bug_hunt_continue] Recovery queue rebuild failed ({exc}); the hunt is stopped.",
+                    file=sys.stderr,
                 )
                 state["active"] = False
-                return payload
+                return {}
         if recovery.get("terminal"):
             state["active"] = False
-            payload = dict(payload)
-            payload["followup_message"] = message + " Recovery is exhausted; the hunt is stopped."
-            return payload
+            return {}
         if recovery.get("phase") == "idle" and (
             str(state.get("outcome") or "").casefold() == "empty"
-            and int(state.get("consecutive_empty", 0) or 0) >= 2
+            and (_whole_count(state.get("consecutive_empty", 0)) or 0) >= 2
             and not _queue_has_candidate(root, str(state.get("file") or ""))
         ):
             state["active"] = False
-            payload = dict(payload)
-            payload["followup_message"] = message + " Recovery is exhausted; the hunt is stopped."
-            return payload
+            return {}
         if recovery.get("phase") == "idle" and int(recovery.get("attempts", 0)) >= 3:
             state["active"] = False
-            payload = dict(payload)
-            payload["followup_message"] = message + " Recovery reached its three-empty limit; the hunt is stopped."
-            return payload
+            return {}
     top = str(summary.get("top") or "")
     if top:
         note = (
             f" Open `{top}` first. The queue is .hive/bug-hunt/rank-pass.json. "
             "Do not rebuild the weights yourself."
-        )
+        ) + _focus_note(summary)
     else:
         note = " The ranker found no qualifying unopened file."
     payload = dict(payload)
@@ -694,7 +818,20 @@ def main() -> int:
                 from hive_planner.bug_hunt import advance_rank_pass, is_bug_hunt_request
 
                 if is_bug_hunt_request(prompt):
-                    advance_rank_pass(find_hunt_root(), None, fresh=True)
+                    hunt_root = find_hunt_root()
+                    if hunt_waiting(hunt_root):
+                        # A hunt is between two passes. Its token, queue, and
+                        # counts stay as they are.
+                        print(
+                            "[bug_hunt_continue] a hunt is waiting its pause; this request does not reset it.",
+                            file=sys.stderr,
+                        )
+                    else:
+                        try:
+                            reset_hunt_counters(hunt_root)
+                        except Exception as exc:
+                            print(f"[bug_hunt_continue] hunt start reset failed: {exc}", file=sys.stderr)
+                        advance_rank_pass(hunt_root, None, fresh=True)
             except Exception as exc:
                 print(f"[bug_hunt_continue] hunt start rank failed: {exc}", file=sys.stderr)
             print(json.dumps({}), flush=True)

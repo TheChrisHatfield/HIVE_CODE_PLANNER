@@ -49,24 +49,35 @@ Three-level context structure:
 - **Secondary:** `AGENTS.md`, `.cursor/rules/`, long docs per hook (see `deep-context-secondary.mdc`)
 - **Tertiary:** document-sourced excerpts (`source-context.md`, context library)
 
-Primary truth drives the immediate task. Secondary governs behavior. Tertiary is optional grounding only.
+Primary truth drives the immediate planning and coding task. After CodeSpec, issue reviews of live compiled/tested code still use the spec as the referential point for intent; they do not treat it as the absolute authority, because the running system takes its own shape. Secondary governs agent process. Tertiary is optional grounding only.
 
 ## Execution guardrails
 
 - Work from one active micro task when possible
 - Map work to `HOOK_ID` values before editing
 - Update spec before behavior changes; update plan for approach changes; update tasks for sequencing only
+- After CodeSpec, when reviewing live code for issues, use the spec as an excellent referential point — not as deterministic law over compiled, tested code
 - Do not promote transient chat into durable memory without distillation and review
 
 ## Active feature
 
 Two lanes may be active at once. Each lane names one feature. A feature that is not listed is not active.
 
+- **pager_system** — listed lane. `hive-pager`: one program for agent-to-agent paging with active wake, ordered queues, and operator escalation. Spec, plan, and tasks in `docs/specs/pager_system/`. Open tasks: TL3–TL85 in tasks.md (TL1, TL2, TX and T ids are historical). Listing does not start CodeSpec. (Consolidated from the former `pager_system` lane; one name for the wake work, matching the cartridge.)
+- **Voice_Bot** — listed lane.
+- **HIVE_VOICE_BOT_MEM** — listed lane.
 - **bug-hunt** — sampled detector trust and place attention (R9). Open tasks R5/R6 and R9.
 - **controls-execute** — Controls Execute button. Open tasks T004–T009.
 - **implementation-loop** — file-overlap gate. Open task T030.
+- **Moshi_Tool_Lane** — Moshi `TOOL:` proposals; approved execution through the runner broker (ML-T4 done). Open task ML-T5 (live G7 row, blocked on operator-run Moshi server).
+- **hive-desktop-v1** — listed lane. R6c inspector (HD-I001–I004). Voice_Bot T042 stays open. Listing does not start CodeSpec.
+- **PersonaPlex_migrate** — listed lane. Replaces Moshi-RAG speech: Kyutai-level RAG port plus proper q8 follow-up (PP11 T10a–e), Hive cutover (PP-T2 open). Not text-token or one-shot quant. Listing does not start CodeSpec.
+- **module-consolidation** — listed lane. One home for helpers copied across modules (`text_files`, `fs_links`), held by a guard test. Phases 1–4 (MC-T1–T14) and MC-T9c done. No open task. Listing does not start CodeSpec.
+- **lavd-resize-scheduler** — listed lane. Resize scheduler and window drag paint modes (live, interlace, still), picked from measured layout cost. T001–T009 done. No open task. Listing does not start CodeSpec.
+- **launcher-shell-style** — listed lane. Same palette; rounded panels, pill buttons, chip tabs; voice panel hides when narrow; window place saved; `touch_mode` setting. LS-T1–T8 done. No open task. Listing does not start CodeSpec.
 
 A lane is ready when its feature is listed here and its own spec, plan, and tasks exist. Listing a lane does not start it. Two lanes that declare the same plan file still need `--allow-overlap` to start. Force feature does not grant that.
+
 ## Planning source archive
 
 Full thread export (reference only): `docs/HIVE_PLANNING_DEV.md`
@@ -93,3 +104,5 @@ Full thread export (reference only): `docs/HIVE_PLANNING_DEV.md`
 - Implementation loop: `py -3.11 -m hive_planner implementation-loop install --pack {1-pack|4-pack}` then status, start, handoff, check, accept, and commit. Chat `code spec` starts it. # operational
 - Agnostic loop: `py -3.11 -m hive_planner agnostic-loop install`, then rewards, arm, begin, review, observe, choose, and status. `init` adds it only with `--agnostic-loop`. # operational
 - Hive Planner MCP: `py -3.11 -m hive_planner mcp-serve`. Settings → Agent MCP → Enable writes `hive-planner` into the project's `.cursor/mcp.json`. # operational
+- Every agent reply in this repo ends with one short lay footnote after the technical body: plain language, one concise paragraph, restates what was done or decided; see `.cursor/rules/lay-footnote.mdc`. # operational
+- After CodeSpec, treat the spec as a referential point for intent, not the absolute authority when reviewing live compiled/tested code for issues; that running system takes its own shape. # operational

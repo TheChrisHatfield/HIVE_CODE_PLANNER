@@ -72,6 +72,7 @@ CLUSTER_KEYS = ("members", "mode", "display", "silo", "gateway", "opens")  # R10
 CLUSTER_MODES = ("all", "any")  # all: every member gets a copy; any: one member, the readiest
 AGENT_ID_PREFIX = "ag-"  # R102: agent ids are ag-<8 hex>, derived from the session id
 SCHEMA_VERSION = 1
+HELD_CHECK_S = 15.0  # how often a blocked `wait` looks for held pages that may now be delivered
 LOCK_WAIT_S = 5.0  # bounded retry for the per-slot lock (R3)
 LOG_LOCK_WAIT_S = 2.0  # pager.log append lock; held only for one write
 RECORD_KINDS = frozenset({"page", "reply", "ping", "repage", "escalation", "cancel", "release",
@@ -1061,18 +1062,23 @@ def _promote_after_write(root: Path, config: dict) -> None:
         _log(root, "promote_deferred", error=str(exc))
 
 
-def _promote_ready(root: Path, config: dict, now: dt.datetime) -> int:
-    """Promote queued pages whose dependency is acked or whose wake window reopened (R23, R49)."""
+def _promote_ready(root: Path, config: dict, now: dt.datetime, only: str | None = None) -> int:
+    """Promote queued pages whose dependency is acked or whose wake window reopened (R23, R49). `only` limits
+    it to one slot's pages."""
     latest = _global_latest(root)
     promoted = 0
+    full: set[str] = set()  # slots at their wake limit: their other held pages are not tried one by one
     for page_id, (slot, rec) in latest.items():
-        if rec["status"] != "queued":
+        if rec["status"] != "queued" or slot in full or (only and slot != only):
             continue
         if rec.get("after"):
             dep = latest.get(rec["after"])
             if dep is None or dep[1]["status"] != "acked":
                 continue
         ack_by = _iso(now + dt.timedelta(seconds=rec.get("ack_within") or config["timing"]["ack_within_s"]))
+        if not _wake_allowed(root, slot, config["timing"], now, _wakes(config, slot)):
+            full.add(slot)
+            continue
         # The wake limit is re-checked under the slot lock, so concurrent promotions cannot exceed it.
         if _transition_if(root, slot, page_id, frozenset({"queued"}), "pending", ack_by=ack_by,
                           guard=lambda s=slot: _wake_allowed(root, s, config["timing"], now, _wakes(config, s))) is None:
@@ -1080,6 +1086,22 @@ def _promote_ready(root: Path, config: dict, now: dt.datetime) -> int:
         _log(root, "promote", id=page_id, slot=slot)
         promoted += 1
     return promoted
+
+
+def release_due(root: Path, slot: str) -> None:
+    """Deliver this slot's held pages once their wake window has reopened (R49). The daemon and every ack do
+    this too, but a project with only chat hooks has no daemon, and once its chats go quiet nothing else acks:
+    a held page stayed held for good. So whoever is waiting for the slot checks as well. Never raises."""
+    try:
+        records, _ = read_slot(slot_mailbox(root, slot))
+        if not any(r["status"] == "queued" for r in latest_states(records).values()):
+            return
+        config = load_config(root)
+        # still over the limit is the common case, and costs only this one check
+        if _wake_allowed(root, slot, config["timing"], _now(), _wakes(config, slot)):
+            _promote_ready(root, config, _now(), only=slot)
+    except (PagerError, OSError):
+        pass  # checked again shortly
 
 
 def _block_dependents(root: Path, page_id: str) -> list[str]:
@@ -1340,7 +1362,11 @@ def wait(root: Path, name: str, timeout: float, one: bool = False) -> list[dict]
     _check_timeout(timeout)
     _, slot = _resolve(root, name)
     deadline = time.monotonic() + timeout
+    checked = None
     while True:
+        if checked is None or time.monotonic() - checked >= HELD_CHECK_S:
+            release_due(root, slot)
+            checked = time.monotonic()
         try:
             taken = _take(root, slot, max(0.05, min(_lock_wait_s(root), deadline - time.monotonic())), one)
         except LockBusy:
@@ -1938,6 +1964,9 @@ def main(argv: list[str] | None = None) -> int:
     join_p.add_argument("--force", action="store_true", help="take over a bound slot, or move from this chat's slot")
     leave_p = sub.add_parser("leave", help="remove this chat's slot binding (mail stays)")
     leave_p.add_argument("--session", default=None, help="default: CLAUDE_CODE_SESSION_ID")
+    for seal_p in (join_p, leave_p):
+        seal_p.add_argument("--operator-confirm", action="store_true",
+                            help="the user said yes to entering or leaving a seal (R115)")
     who_p = sub.add_parser("whoami", help="this chat's agent id, slot and listener (R102)")
     who_p.add_argument("--session", default=None, help="default: CLAUDE_CODE_SESSION_ID")
     sub.add_parser("roster", help="every slot with its agent id, running chat, listener and unread (R102)")
@@ -2099,14 +2128,18 @@ def main(argv: list[str] | None = None) -> int:
                 if not args.json:
                     print(f"hooks in {payload['settings']}: added {', '.join(payload['added']) or 'none'}; "
                           f"already there {', '.join(payload['kept']) or 'none'}")
-                    if payload["added"]:
+                    if payload["repaired"]:
+                        print(f"repointed to this checkout (old path was gone): {', '.join(payload['repaired'])}")
+                    if payload["added"] or payload["repaired"]:
                         print("Approve them in /hooks. Chats load hooks when they start, so start a new chat "
                               "(or restart a running one) before it joins.")
                     return EXIT_OK
             elif args.command == "leave":
-                payload = {"left": onboard.leave(root, onboard.current_session(args.session))}
+                payload = {"left": onboard.leave(root, onboard.current_session(args.session),
+                                                 operator_confirm=args.operator_confirm)}
             else:
-                payload = onboard.join(root, args.slot, onboard.current_session(args.session), force=args.force)
+                payload = onboard.join(root, args.slot, onboard.current_session(args.session), force=args.force,
+                                       operator_confirm=args.operator_confirm)
                 hooks = onboard.hooks_installed(root)
                 if not args.json:
                     print(onboard.join_text(root, payload, hooks))

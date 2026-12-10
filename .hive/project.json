@@ -8,5 +8,5 @@
   "spec_kit_enabled": true,
   "continual_learning_enabled": true,
   "cl_source": "vendored",
-  "cl_runtime": "cursor"
+  "cl_runtime": "ide"
 }

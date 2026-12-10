@@ -598,6 +598,22 @@ def _resume_abandoned(state: dict) -> bool:
     return not _pid_alive(pid)
 
 
+def hunt_waiting(root: Path) -> bool:
+    """True while a stop hook is inside its pause for a running hunt.
+
+    That hook holds the token by its process id. A hunt request that resets
+    the token during the wait ends the running hunt: the waiting hook no
+    longer finds its id and starts no pass.
+    """
+    state = _read_state(Path(root) / CONTINUE_REL)
+    if not isinstance(state, dict):
+        return False
+    pid = state.get("resume_pid")
+    if isinstance(pid, bool) or not isinstance(pid, int):
+        return False
+    return not _resume_abandoned(state)
+
+
 def _fill_pause(root: Path, state: dict) -> None:
     if "pause_seconds" not in state or _coerce_pause(state.get("pause_seconds")) is None:
         script_pause = pause_from_script(root)
@@ -803,11 +819,19 @@ def main() -> int:
 
                 if is_bug_hunt_request(prompt):
                     hunt_root = find_hunt_root()
-                    try:
-                        reset_hunt_counters(hunt_root)
-                    except Exception as exc:
-                        print(f"[bug_hunt_continue] hunt start reset failed: {exc}", file=sys.stderr)
-                    advance_rank_pass(hunt_root, None, fresh=True)
+                    if hunt_waiting(hunt_root):
+                        # A hunt is between two passes. Its token, queue, and
+                        # counts stay as they are.
+                        print(
+                            "[bug_hunt_continue] a hunt is waiting its pause; this request does not reset it.",
+                            file=sys.stderr,
+                        )
+                    else:
+                        try:
+                            reset_hunt_counters(hunt_root)
+                        except Exception as exc:
+                            print(f"[bug_hunt_continue] hunt start reset failed: {exc}", file=sys.stderr)
+                        advance_rank_pass(hunt_root, None, fresh=True)
             except Exception as exc:
                 print(f"[bug_hunt_continue] hunt start rank failed: {exc}", file=sys.stderr)
             print(json.dumps({}), flush=True)

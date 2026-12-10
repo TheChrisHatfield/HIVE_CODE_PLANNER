@@ -5,7 +5,7 @@ meta:status: active
 
 # Feature Micro Brief: Voice_Bot
 
-**Hook:** `workflow.blueprint_first`, `voice.experience`, `integration.strategy`, `agent.handoff`, `agent.sessions`, `agent.events`, `agent.permissions`, `voice.interruption`, `voice.results`, `editor.context`, `cursor.native_chat`, `cursor.acp`, `security.boundaries`, `resource.constraints`, `research.capabilities`, `change.validation`  
+**Hook:** `workflow.blueprint_first`, `voice.experience`, `integration.strategy`, `agent.handoff`, `agent.sessions`, `agent.events`, `agent.permissions`, `voice.interruption`, `voice.results`, `editor.context`, `cursor.native_chat`, `cursor.acp`, `security.boundaries`, `resource.constraints`, `research.capabilities`, `runtime.inspect`, `change.validation`  
 **Holistic link:** [Holistic Context](../00_holistic.md)  
 **Macro link:** [Macro Architecture](../10_macro.md)
 
@@ -39,6 +39,8 @@ HIVE shall provide a continuous spoken conversation that can load the active car
 | Progress, approval, result, and cancellation events | Claiming success from a completed turn alone |
 | Native-chat capability investigation | Production edits before permission and stale-buffer checks pass |
 | Hive `voice` extra ships Moshi and Pipecat; `ensure-runtime` installs them (R30) | Requiring a separate Moshi/Pipecat install outside Hive |
+| Local Moshi-RAG chat LLM is operator llama.cpp on `:8002` CPU (R41); q8 child caps `max_tokens=96` / `temperature=0`; Hive autostarts the loopback reference encoder on GPU 1 (D1) | Importing llama.cpp into HIVE; WSL vLLM on GPU 0; autostarting `llama-server`; stripping R40 labels |
+| Speech-server replacement owned by [`PersonaPlex_migrate`](../../specs/PersonaPlex_migrate/spec.md) (R52) | Grafting ARC onto 7B; rewriting historic G7 as that server |
 
 ## Proposed boundary
 
@@ -62,6 +64,7 @@ Outputs include transcript events, task identifiers, progress and permission eve
 
 - Moshi is the primary voice conversation layer on every host where a Moshi server runs, Windows included (spec R36, R37). Typed input is the fallback.
 - Moshi is the primary communication tool, chosen for multi-duplex conversation. Hive Code Planner is the add-on host. Moshi supplies audio and text through the `VoiceAdapter` boundary.
+- Cursor `mcp-serve` may drive the **running launcher** (talk, hang-up, typed submit, home buttons) through a loopback control plane; it never sends Moshi `0x00` itself (spec R6b). A talk action shares one `correlation_id` with `hive_inspect_trace` (hive-desktop R6c / T058).
 - Moshi has no public text-injection input in `moshi` 0.2.13. HIVE narration routes through `speak()` (OD-2, spec R36).
 - While an R6 approval is pending, Moshi `0x02` text is posted to `POST /v1/reply`. It is never a new task (R36).
 - Open decisions: OD-1 (who starts the Moshi server), OD-2 (narration path). Tasks T049–T056 in `tasks.md`.
@@ -103,6 +106,10 @@ Outputs include transcript events, task identifiers, progress and permission eve
 - `VoiceAdapter.speak` is no-audio on the typed path; Pipecat cancellation stays independent of playback (R32, T024).
 - Production edits require evidence-register G6 `pass` and config `edits_enabled: true` (R33, T025).
 - Live G6 `session/request_permission` is recorded only by `voice-bot live-permission` (R34, T026). The probe always cancels. After the first gated refuse, HIVE cancels the session and stops the child (T027). Fixture turns never write G6 pass.
+- The loopback RAG LLM that does not answer is started by Hive when `llm_autostart` is on and `LLAMA_SERVER_EXE` and `LLAMA_GGUF_PATH` name files; otherwise the gate refuses as before (R53a).
+- A saved microphone whose Windows USB number changed still opens; one that is gone falls back to the system default with a notice (R53b).
+- A cold speech-child start has 600 s, and the Connecting percent keeps moving through it (R53c, R53e). A hang-up is not logged as a server error (R53d).
+- The speech child holds 12.5 frames a second on the live path; measured 2026-12-08 on this PC (R53f).
 
 ## Validation
 

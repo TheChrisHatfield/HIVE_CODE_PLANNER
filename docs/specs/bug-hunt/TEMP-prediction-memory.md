@@ -88,25 +88,11 @@ Transcript search: the design lives in chat `b997d166`. Call `call-d4a8f4a5` is 
 
 Ad hoc log for any composer tab in this repo. Do not merge into `AGENTS.md`.
 
-- Last capture composer `b8bb10b2-232a-4a78-ad3f-9570b95ba7f2` from `glass.realtimeVoice.callTurns/b8bb10b2-232a-4a78-ad3f-9570b95ba7f2/call-62be081b-e7c3-4a96-a4da-f90d718a4bb5`. Written when that call ends, including an automatic drop. #…
-- So, okay so the, the fixed slope gives it a, basically gives it a ground truth to always maintain stability, and then the, the memory gives it a, is a flexible adaptivity, and the Thompson sampling gives it exploration versus exploitatio…
-- Yeah but it is a, it is a feed, it, it's not, it's an, it's an emergent feedback system. 'Cause it, literally it is a feedback system. It's just not coded at, it's the, it's not coded as a feedback system, but if you look at the mechanis…
-- So it's almost like system one and system, system two. One is like the, the, the, the, um, the weight slope is system two 'cause it's a slow learner, and you can consider system one combination between Thompson sampling or a derivation o…
-- So, s, for the, so basically the, how does the memory system, the memory, how does the memory system work?
-- Well you can, you have the information there. You can figure it out.
-- Go into it and figure it out. You got it. You know what you're doing.
-- So what is, so explain it, explain that in lay terms.
-- And how does this relate to Thompson sampling?
-- And how does the, the, the weight slopes work?
-- But shouldn't they be, at certain intervals, shouldn't they be reinjected to, to, to rebalance out the system?
-- Is this a unique system, or does, it's just mirroring something that already exists?
-- So what are some of the emergent properties that can come out of this system?
-- What, what does that mean in terms of, in lay terms?
-- So what is this, okay for a system like this running in that type of loop? I'm trying to fi, wrap my brain around it. What does it mean in terms of hunting for bugs? Like, how can this system evolve in, in terms of what it, can it develo…
-- Please speak in plain language.
-- You don't have to use analogies. You can just speak concisely without using a whole lot of jargon.
-- So what are some of the emergent, some of the emergent things that can happen over time?
-- So, what does that mean?
-- But doesn't the exploitation, like
-- So how can we, how can we, how can we engineer it so that it, it has that, that ability to determine, okay here's an area, cause that's important in terms of looking for bugs.
+- Last capture composer `d83b6ba6-6fe8-45e6-a909-81958d2a0a22` from `glass.realtimeVoice.callTurns/d83b6ba6-6fe8-45e6-a909-81958d2a0a22/call-e65e0312-3431-466b-9a1a-ddd1efad2e2b`. Written when that call ends, including an automatic drop. #…
+- So what was the answer regarding, um
+- Personal price. What was the, what was the answer, um, regarding personal Plex? Whether, whether we should use Quinn or Personal Plex if we were have the, um, a retrieval system similar complexity? Who should it be routed to?
+- So, so what would, if we wanted to have the same abilities as Perplexity, and let's say, let's, let's say if we wanted to, we're talking to, um, Personal Plex, and we asked it a question, how would that route? Would it send a signal to Q…
+- So, how, so how, if I'm asking the, um, like Hivebot a question, how does it, and it's like say if it's something that's, that's recent events, how does it acquire that information?
+- Can you add that to
+- Can you add that to spec?
 <!-- call-end-capture:end -->

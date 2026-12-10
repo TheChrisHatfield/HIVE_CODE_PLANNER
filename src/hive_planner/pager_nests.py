@@ -22,11 +22,14 @@ import datetime as dt
 import json
 import os
 import re
+import time
 from pathlib import Path
 
 from . import pager, pager_onboard
 
 _NEST_LOCK = "_nests"
+_OUTBOX_WAIT_S = 10.0  # how long an answer waits for the sender's outbox row ...
+_FRESH_PAGE_S = 60.0  # ... when the page it answers arrived within this long
 
 
 def _outbox(root: Path) -> Path:
@@ -218,8 +221,27 @@ def _sent_by(root: Path, page_id: str) -> dict | None:
     return None
 
 
-def _target(remote_root: Path, remote: dict, me: str, target: str | None, reply_to: str | None) -> tuple[str, str]:
-    """('cluster' | 'slot', name) in the other Nest, or a refusal (R108 sealing)."""
+def _just_arrived(page: dict) -> bool:
+    when = pager._parse_or_none(page.get("ts_utc"))
+    return when is not None and (pager._now() - when).total_seconds() < _FRESH_PAGE_S
+
+
+def _sent_row(remote_root: Path, reply_to: str, parent: dict | None) -> dict | None:
+    """The other Nest's outbox row for `reply_to`. It is written just after the page is delivered, so a quick
+    answer can get here first: for a page that has only just arrived, wait for the row instead of refusing."""
+    sent = _sent_by(remote_root, reply_to)
+    if sent is None and parent is not None and _just_arrived(parent):
+        deadline = time.monotonic() + _OUTBOX_WAIT_S
+        while sent is None and time.monotonic() < deadline:
+            time.sleep(0.1)
+            sent = _sent_by(remote_root, reply_to)
+    return sent
+
+
+def _target(remote_root: Path, remote: dict, me: str, target: str | None, reply_to: str | None,
+            parent: dict | None = None) -> tuple[str, str]:
+    """('cluster' | 'slot', name) in the other Nest, or a refusal (R108 sealing). `parent` is the page being
+    answered, as this Nest received it."""
     gateway = remote["nest"]["gateway"]
     if target is None:
         if not gateway:
@@ -231,7 +253,8 @@ def _target(remote_root: Path, remote: dict, me: str, target: str | None, reply_
     slot = remote["_names"].get(target)
     if slot is None:
         raise pager.PagerError(f"the other Nest has no cluster or slot {target!r}")
-    sent = _sent_by(remote_root, reply_to) if reply_to else None
+    answers_it = parent is not None and parent.get("from") == slot
+    sent = _sent_row(remote_root, reply_to, parent if answers_it else None) if reply_to else None
     if sent and sent.get("from") == slot and sent.get("to_nest") == me:
         # an answer to the slot that paged this Nest; that may be the person there (its operator slot, R114),
         # which the other Nest's own outbox proves wrote the page
@@ -282,7 +305,7 @@ def send(root: Path, address: str, sender: str, body: str, *, as_cluster: str | 
     if as_cluster is not None:
         if as_cluster not in config["clusters"] or from_slot not in config["clusters"][as_cluster]["expanded"]:
             raise pager.PagerError(f"{from_slot!r} is not inside cluster {as_cluster!r}, so it cannot send as it")
-    thread = None
+    thread = parent = None
     if reply_to:
         _, parent = pager._lookup(root, reply_to)
         if parent.get("from_nest") != peer:
@@ -291,7 +314,7 @@ def send(root: Path, address: str, sender: str, body: str, *, as_cluster: str | 
         # Each repo holds only the pages delivered to it, so a conversation across two is judged on both:
         # without this it ran to twice the hop limit, and closing it here did not stop replies from here.
         pager._thread_gate(root, thread, config["timing"], extra_hops=pager._hops(remote_root, thread))
-    kind, name = _target(remote_root, remote, me, target, reply_to)
+    kind, name = _target(remote_root, remote, me, target, reply_to, parent)
     common = dict(reply_to=reply_to, thread=thread, from_nest=me, **kwargs)
     if kind == "cluster":
         from hive_planner import pager_clusters

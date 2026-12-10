@@ -321,14 +321,31 @@ def _own_slot(root: Path, session: str) -> str:
 
 
 def join(root: Path, name: str, session: str, *, mode: str = "all", operator_confirm: bool = False) -> dict:
-    """The calling chat's slot joins the cluster; a missing cluster is created with `mode`."""
+    """The calling chat's slot joins the cluster; a missing cluster is created with `mode`. A chat that is not
+    on the pager yet joins it first, under its agent id, so one request does both."""
     if mode not in pager.CLUSTER_MODES:
         raise pager.PagerError(f"mode must be one of {', '.join(pager.CLUSTER_MODES)}")
-    slot = _own_slot(root, session)
-    result = _set_members(root, name, lambda listed, config: listed + ([slot] if slot not in listed else []),
-                          create_mode=mode, operator_confirm=operator_confirm)
+    config = pager.load_config(root)
+    slot = pager_onboard.bound_slot_for(config, session)
+    onboarded = not slot
+    if onboarded:
+        if name not in config["clusters"]:  # a name that cannot be a cluster is refused before anything changes
+            pager._check_slot_name(name)
+            owner = config["_names"].get(name)
+            if owner is not None:
+                raise pager.PagerError(f"cluster name {name!r} is already used by slot {owner!r}")
+        slot = pager_onboard.join(root, None, session)["slot"]
+    try:
+        result = _set_members(root, name, lambda listed, config: listed + ([slot] if slot not in listed else []),
+                              create_mode=mode, operator_confirm=operator_confirm)
+    except pager.PagerError as exc:
+        if not onboarded:
+            raise
+        raise pager.PagerError(f"{exc} (This chat did join the pager, as {slot!r}; only the cluster step was "
+                               "refused.)") from exc
     pager._log(root, "cluster_join", cluster=name, slot=slot)
-    return {**result, "slot": slot}
+    extra = {"joined_pager": True, "hooks": pager_onboard.hooks_installed(root)} if onboarded else {}
+    return {**result, "slot": slot, **extra}
 
 
 def leave(root: Path, name: str, session: str, *, operator_confirm: bool = False) -> dict:

@@ -18,6 +18,6 @@ Do not edit moshi-rag-src.
 | `LMModel(..., quantize=)` then `replace_linear_with_qlinear(self)` | moshi-rag | yes |
 | `StreamingTransformer` layer-by-layer `to(device)` then replace | moshi-rag | yes; `quantize` is an explicit arg, not leaked into `StreamingTransformerLayer` |
 | Replace **before** `CUDAGraphed(forward_codes)` | serve: QLinear at `LMModel.__init__`; graphs in `LMGen._init_streaming_state` | same order (G97) |
-| QLinear ctor on **meta** | avoid | `get_moshi_lm` uses real device when `quantize=True` (PP-T10c) |
+| QLinear ctor on **meta** | avoid | `get_moshi_lm` inits q8 on **CPU** (not meta, not CUDA), loads safetensors on CPU, then `model.to(device)` (PP-T10c; 16 GiB OOM if empty q8 + state dict both sit on CUDA) |
 
 Export (replace once after bf16) remains **PP-T10b**. Loader int8 skip remains **PP-T10c**.

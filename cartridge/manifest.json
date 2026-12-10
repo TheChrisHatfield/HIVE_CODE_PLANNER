@@ -1,8 +1,8 @@
 {
   "schema_version": "cartridge.v1",
-  "cartridge_id": "ctx-2026-07-14-shared-graph-memory-v1",
-  "title": "Cartridge context for shared-graph-memory-v1",
-  "created_at": "2026-07-14T23:10:46.372188+00:00",
+  "cartridge_id": "ctx-2026-12-09-pager_system",
+  "title": "Cartridge context for pager_system",
+  "created_at": "2026-12-09T06:15:54.318939+00:00",
   "source": {
     "type": "context-library",
     "compiler": "hive_planner",
@@ -15,7 +15,7 @@
     "agents_md": false
   },
   "features": [
-    "shared-graph-memory-v1"
+    "pager_system"
   ],
   "status": "draft",
   "source_context": {
@@ -27,35 +27,29 @@
     "max_excerpts": 8
   },
   "stats": {
-    "documents": 3,
-    "chunks": 89,
-    "embeddings": 89,
+    "documents": 44,
+    "chunks": 1286,
+    "embeddings": 702,
     "selected_chunks": 8,
-    "selected_documents": 2,
+    "selected_documents": 3,
     "retrieval_mode": "hybrid",
     "delta_sync": {
-      "holistic": "updated",
-      "macro": "updated",
-      "micro": "written"
+      "holistic": "skipped (draft or manual banner)",
+      "macro": "skipped (draft or manual banner)",
+      "micro": "missing"
     },
     "pack_sync": {
       "source_map": "updated",
-      "research_summary": "updated",
-      "memory": "updated",
-      "specseed": "written",
+      "research_summary": "missing",
+      "memory": "skipped",
+      "specseed": "missing",
       "rules_seed": "disabled"
     },
-    "pack_files": 9
+    "pack_files": 3
   },
   "files": [
-    "cartridge/holistic.md",
-    "cartridge/macro.md",
     "cartridge/mappings/source-map.json",
-    "cartridge/memory.md",
-    "cartridge/micro/shared-graph-memory-v1.md",
-    "cartridge/research-summary.md",
     "cartridge/source-context.md",
-    "cartridge/specs/shared-graph-memory-v1.specseed.md",
     "cartridge/manifest.json"
   ]
 }

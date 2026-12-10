@@ -1,0 +1,12 @@
+---
+description: Start the ground-truth mine when the user says okay runner ground truth on mine
+alwaysApply: true
+---
+
+# Runner ground truth on mine
+
+**Hook:** `planning.rosetta`
+
+When the user asks to run this mine in any chat on this repo — the message is or clearly requests it, including "okay runner ground truth on mine", "ok runner ground truth on mine", "runner ground truth on mine", "ground truth on mine", "run ground truth on mine", "runner ground truth mine", "/ground-truth-on-mine", "/runner-ground-truth-on-mine" — read `.cursor/commands/ground-truth-on-mine.md` and execute that script in this turn. If that file is missing, read `scripts/ground-truth-on-mine.md`. Start the mine in this turn. Do not reply with instructions for how to invoke the command. Do not paste the script back. Do not write findings into `AGENTS.md`, the spec, the cartridges, or code unless the same message asked you to record them.
+
+Match intent, not only an exact string: "okay, runner, ground truth on mine" or "run the ground truth mine" are start signals. A question about the command itself (whether it works, where the file is, how to call it) is not a start signal.

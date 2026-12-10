@@ -71,3 +71,5 @@ extensions/hive-voice-bot/test/edh/fixture/.hive/voice-bot/evidence/
 
 # hive-pager local runtime state (R62); only the archive export is committed
 .hive/pager/
+# Local hook wiring for hive-pager (not shared; Claude Code only auto-ignores files it saves)
+.claude/settings.local.json

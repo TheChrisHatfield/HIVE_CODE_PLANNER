@@ -133,3 +133,68 @@ def test_contract_finding_reaches_rank_queue(tmp_path: Path) -> None:
         files=[root / "src" / "ui.py", root / "src" / "implementation_loop.py"],
     )
     assert result["top"] == "src/implementation_loop.py"
+
+
+def _annotated(root: Path, folder: str) -> None:
+    (root / folder).mkdir(parents=True, exist_ok=True)
+    (root / folder / "ui.py").write_text(
+        "# hive-contract: edge=flow key=feature_id rule=^[A-Za-z0-9_-]+$ role=upstream\n",
+        encoding="utf-8",
+    )
+    (root / folder / "impl.py").write_text(
+        "# hive-contract: edge=flow key=feature_id rule=^[A-Za-z0-9_]+$ role=downstream\n",
+        encoding="utf-8",
+    )
+
+
+def test_annotation_scan_does_not_enter_package_or_vcs_folders(tmp_path: Path) -> None:
+    """The scan walked every folder under the root, package and .git trees included."""
+    root = tmp_path / "repo"
+    for folder in ("node_modules/pkg", ".git/hooks", ".venv/Lib", "site-packages/x"):
+        _annotated(root, folder)
+    assert discover_edges(root) == []
+    _annotated(root, "app")
+    edges = discover_edges(root)
+    assert len(edges) == 1
+    assert edges[0]["upstream_path"] == "app/ui.py"
+
+
+def test_annotation_scan_reads_only_the_files_it_is_given(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    _annotated(root, "app")
+    _annotated(root, "other")
+    (root / "other" / "ui.py").write_text(
+        "# hive-contract: edge=second key=name rule=^[a-z-]+$ role=upstream\n", encoding="utf-8"
+    )
+    (root / "other" / "impl.py").write_text(
+        "# hive-contract: edge=second key=name rule=^[a-z]+$ role=downstream\n", encoding="utf-8"
+    )
+    assert len(discover_edges(root)) == 2
+    given = [root / "app" / "ui.py", root / "app" / "impl.py"]
+    edges = discover_edges(root, files=given)
+    assert [edge["upstream_path"] for edge in edges] == ["app/ui.py"]
+    assert len(detect_contract_findings(root, files=given)) == 1
+    assert discover_edges(root, files=[]) == []
+
+
+def test_rank_pass_hands_its_candidate_list_to_the_annotation_scan(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """One pass walked the tree for candidates, then the scan walked it twice more."""
+    from hive_planner import bug_hunt
+
+    source = Path(__file__).parent / "fixtures" / "bug_hunt" / "contract_mismatch"
+    root = tmp_path / "repo"
+    shutil.copytree(source, root)
+    seen: dict[str, object] = {}
+    real = bug_hunt.detect_contract_findings
+
+    def spy(root_arg, edges=None, **kwargs):
+        seen.update(kwargs)
+        return real(root_arg, edges, **kwargs)
+
+    monkeypatch.setattr(bug_hunt, "detect_contract_findings", spy)
+    result = advance_rank_pass(root, fresh=True)
+    assert result["top"] == "src/implementation_loop.py"
+    given = {Path(item).name for item in seen["files"]}
+    assert {"ui.py", "implementation_loop.py"} <= given

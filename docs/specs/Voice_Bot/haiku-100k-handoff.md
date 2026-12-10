@@ -32,28 +32,25 @@ Budget: ~**100k tokens per Haiku chat** (formulated prompt + Haiku’s reads + r
 
 ## Rules (baked into every formulated prompt)
 
-- One micro-task per turn. Spec before behavior. No `AGENTS.md` product rules. Commits only if asked.
+- **Execution mode (operator 2026-11-19):** Work through the open checklist in **normal agent flow** — multiple related steps per chat are OK. Do **not** force one micro-task per turn or stop after a single grep unless blocked. Optional `CONTINUE Voice_Bot` at end when handing off to another chat; not required every turn.
+- Spec before behavior. No `AGENTS.md` product rules. Commits only if asked.
 - **Operator 2026-11-12:** R33 latch and **real `voice-bot live-write` are authorized on this host** (`D:\DRIVE_DOWNLOADS\HIVE_CODE_PLANNER`). `edits_enabled: true` already set; do not flip latch on other machines without explicit OK.
 - Do not re-prove T001–T040, G0–G6 register rows, fake-ACP T047 tests, or full pytest/npm unless your edit can regress them.
-- **Every Haiku turn must end with a filled Continue block.** Stop when budget is low; do not start the next backlog item in the same turn.
+- **Continue block:** Optional at end of turn when switching chats or budget is low. Batch mode may skip it when the next agent can read `next-haiku-prompt.md` directly.
 
 ## § Prompt (source of truth for the next paste; Cursor rewrites Done/Next on continue)
 
-Voice_Bot next micro-task (from chat ending 2026-11-14 (Cursor — T056 live clips, evidence rows, RunPod inventory)). Repo: D:\DRIVE_DOWNLOADS\HIVE_CODE_PLANNER. Python: py -3.11.
+Voice_Bot — q8 stall gap_ms attribution (recv ~2× step). Repo: D:\DRIVE_DOWNLOADS\HIVE_CODE_PLANNER. Python: py -3.11. Verdict: read-only=READY full-agent=READY.
 
-Verdict carried over: read-only=READY full-agent=NOT READY
+**Execution:** Normal multi-step flow; complete open checklist when practical. No one-micro-task-per-turn. Optional CONTINUE when switching chats.
 
-Done last chat: Three operator clips transcribed via pinned faster-whisper 1.2.1 + FasterWhisperAdapter; evidence-register rows T056-live-clip and T056-live-clip-2 added; clip-20261114-195013-527434 transcript saved (one word error speech-to-text→speech-to-sex); RunPod read: pod t13xqwp4ilb953 RUNNING $3.19/hr US-KS-2 ports 8002/8011/8998, no volume mounted, list-network-volumes empty (irfh4yaasw not visible on account); recommended stop pod when not doing live Moshi; user has not yet confirmed stop.
+**Done (skip):** recv+step counters; loop probe live in dist log; backlog diagnosis (depth rises, gap~80ms step~75ms); portable sync; q8 restart + install confirmation line; 30s talk + grep interpreted.
 
-Do not redo: G7-q8 evidence row; deployment-gaps session 9 block; full stack bootstrap; moshi-probe --record on old pod; tests/test_voice_record_clip.py (5 pass); T033-S1 pin row; pinned transcriptions of clips 194246-619207, 194802-158013, 195013-527434; rows T056-live-clip and T056-live-clip-2; RunPod inventory unless pod state may have changed.
+**Open:** Attribute `gap_ms_mean` to moshi-rag asyncio tasks (channel/Opus/loop sleep); optional `voice_audio_inspect` q8 loop parse + evidence row.
 
-This chat, one micro-task only: Add evidence-register row T056-live-clip-3 for clip-20261114-195013-527434.wav (partial transcript, note word error and no WER); verify 7-column table row below T056-live-clip-2.
+**Blocked:** none if child logs `q8 loop probe installed wrapped=True`.
 
-First action: Open docs/specs/Voice_Bot/evidence-register.md at T056-live-clip-2 and insert T056-live-clip-3 row matching format.
-
-Context: read only the sections named in Open next from docs/specs/Voice_Bot/{spec.md,tasks.md,evidence-register.md,deployment-gaps.md}. Do not load full spec.md or src/ trees.
-
-Do First action only; emit the Continue block again at end of turn. Never start the next micro-task in the same turn. If this chat nears ~100k context, stop after the current micro-task and end with a filled Continue block so Cursor can generate the next paste.
+First: read `channel.py` + `_step_loop`; tail dist log `q8 loop` vs recv/step.
 
 Every turn MUST end with a filled block exactly in this shape:
 
@@ -71,6 +68,116 @@ Files changed: <paths>
 Blocked: <or none>
 First action: <one line>
 
+```
+
+### Last Continue (Cursor 2026-11-19 — loop probe live + backlog verdict)
+
+```
+CONTINUE Voice_Bot
+Last chat: 2026-11-19 (talk window; q8 restart; loop probe live; backlog diagnosis)
+Budget left: unknown
+Verdict: read-only=READY full-agent=READY
+G0–G6: not evaluated this chat
+Done this chat:
+- Confirmed post-sync import path; 30s+ talk; grep q8 loop vs recv/step after q8 restart (PID 55804).
+- Verdict steady state: input queue backlog (depth_mean/max rise); gap_ms_mean ~80–100 with step_ms ~75 → event-loop scheduling dominates wall time alongside saturated step loop.
+- Added startup `q8 loop probe installed wrapped=True` in scripts/moshi_q8_server.py (portable copy); updated next-haiku-prompt.md.
+Open next: Attribute gap_ms to moshi-rag channel/step-loop tasks; optional voice_audio_inspect q8 loop parse + evidence-register.
+Do not redo: recv/step rate proof; loop probe unit tests; portable SHA sync; interpret depth vs gap table from log ~946–1110.
+Files changed: scripts/moshi_q8_server.py, dist/HivePlannerPortable/_internal/scripts/moshi_q8_server.py, docs/specs/Voice_Bot/next-haiku-prompt.md, docs/specs/Voice_Bot/haiku-100k-handoff.md
+Blocked: none
+First action: Read moshi-rag channel.py recv/output loops vs ServerState._step_loop; grep dist moshi-server.log tail for q8 loop.
+```
+
+### Last Continue (Cursor 2026-11-19 — batch handoff + portable sync)
+
+```
+CONTINUE Voice_Bot
+Last chat: 2026-11-19 (operator: batch mode; handoff)
+Budget left: unknown
+Verdict: read-only=READY full-agent=READY
+Done: Relaxed handoff rules; portable sync for loop probe; voice talk started; child PID 32388 on portable script; updated next-haiku-prompt + haiku rules.
+Open: Speech window + grep q8 loop; interpret; optional inspect parse.
+Blocked: q8 loop count 0 in log until speech after load.
+First: grep dist moshi-server.log; hive_inspect_audio.
+```
+
+### Last Continue (Cursor 2026-11-19 — handoff loop probe + recv arc)
+
+```
+CONTINUE Voice_Bot
+Last chat: 2026-11-19 (recv arc, inspect parse, loop probe, handoff)
+Budget left: unknown
+Verdict: read-only=READY full-agent=READY
+G0–G6: not evaluated this chat
+Done this chat:
+- Proved q8 recv present in dist log (12.5/s vs step 6.4/s); added q8_recv parse + MCP confirm + evidence row.
+- Read moshi-rag step loop; added install_loop_probe (64 pytest passed); updated spec + handoff docs.
+Open next: Sync portable _internal for loop probe; q8 restart; 30s talk; grep q8 loop vs recv/step.
+Do not redo: recv missing diagnosis; recv parser; evidence row; loop probe code; pytest 64 passed.
+Files changed: voice_audio_inspect.py, voice_moshi_generation.py, moshi_q8_server.py, test_voice_* , evidence-register.md, spec.md, next-haiku-prompt.md, haiku-100k-handoff.md
+Blocked: no q8 loop lines until post-sync child restart.
+First action: Diff/copy dist _internal vs repo for install_loop_probe; restart q8; talk + grep log.
+```
+
+### Last Continue (Cursor 2026-11-19 — handoff after restart + inspect_audio)
+
+```
+CONTINUE Voice_Bot
+Last chat: 2026-11-19 (moshi-rag read; q8 restart; operator talk; hive_inspect_audio)
+Budget left: unknown
+Verdict: read-only=READY full-agent=READY
+G0–G6: not evaluated this chat
+Done this chat:
+- Explained recv vs step: unbounded input_queue; recv real-time; step one frame per gather — earlier “2× GPU” was wrong for current run (median step 78 ms).
+- Restarted q8 via GUI voice.talk; live log under dist portable; inspect: steps 6.36/s, recv_audio ≈ half frames_sent, no q8 recv lines in log.
+- Wrote next-haiku-prompt.md + haiku § Prompt for missing recv counter.
+Open next: Prove/fix missing `q8 recv` in dist log; timed talk comparing recv vs step.
+Do not redo: portable rebuild; channel/batch_runner; pytest voice trio -q (58 passed); talk until recv logs.
+Files changed: docs/specs/Voice_Bot/next-haiku-prompt.md, docs/specs/Voice_Bot/haiku-100k-handoff.md
+Blocked: q8 recv not in dist moshi-server.log this session.
+First action: Grep install_recv_counter in dist _internal moshi_q8_server.py vs repo.
+```
+
+### Last Continue (Cursor 2026-11-19 — live recv vs step + batched-loop handoff)
+
+```
+CONTINUE Voice_Bot
+Last chat: 2026-11-19 (live recv vs step; moshi-rag batched loop identified)
+Budget left: unknown
+Verdict: read-only=READY full-agent=READY
+G0–G6: not evaluated this chat
+Done this chat:
+- Confirmed q8 child on portable `moshi_q8_server.py`; live talk: recv ~12.5/s, steps ~6.4/s, underruns 135; counters not artifact.
+- Identified pacing in moshi-rag `ServerState._step_loop` / `batch_runner`, not PyPI `recv_loop`.
+- Updated spec.md q8 step/recv bullets; refreshed `next-haiku-prompt.md` and haiku § Prompt.
+Open next: Read moshi-rag channel recv → `input_queue` and `batch_runner.run_step`; explain recv 2× step (queue, batch size, blocking).
+Do not redo: portable rebuild; q8 restart; live talk recv/step unless after fix; pytest voice trio -q (58 passed); stock moshi recv_loop as model.
+Files changed: docs/specs/Voice_Bot/spec.md, docs/specs/Voice_Bot/next-haiku-prompt.md, docs/specs/Voice_Bot/haiku-100k-handoff.md
+Blocked: none
+First action: Grep `input_queue.put` in `D:\DRIVE_DOWNLOADS\moshi-rag-src\moshi\moshi\inference_utils\channel.py` and read `batch_runner.py` `run_step`.
+```
+
+### Last Continue (Cursor 2026-11-19 — timed stall + install_recv_counter)
+
+```
+CONTINUE Voice_Bot
+Last chat: 2026-11-19 (mic path, live MCP probe, 96.9s timed test, server recv counter)
+Budget left: unknown
+Verdict: read-only=READY full-agent=READY (Moshi child restart only; portable rebuild already done by operator)
+G0–G6: not evaluated this chat
+Done this chat:
+Verified sphn OpusStreamWriter returns one non-empty packet per 1920-sample block (library test).
+Mic InputStream 24 kHz, callback queues blocks (maxsize 200, drop on full); feed_mic sends only full 1920-sample frames.
+Live MCP: voice.talk/hangup, hive_inspect_audio, hive_agent_live on GUI pid 29608 port 50443.
+Timed test window 96.9s (03:57:22.42–03:58:59.33): frames_sent +1212 → 12.5/s; q8 steps +624 → 6.4/s; recv_audio +622 → 6.4/s; underruns +334 → 3.4/s. Client at real-time; Moshi steps ~half rate → stall is server-side receive→step path, not mic/GPU step ms (~78).
+Added install_recv_counter (wraps sphn.OpusStreamReader.append_bytes, logs `q8 recv count=... rate=.../s pcm_samples=...`); wired in scripts/moshi_q8_server.py after install_step_counter; 3 tests in test_voice_moshi_step_counter.py.
+Operator already ran portable rebuild (`scripts\build_portable.ps1` or equivalent); dist/HivePlannerPortable should include recv counter—do not rebuild unless source changed again after that build.
+Open next: Restart Moshi q8 child only (old process may still be pre-rebuild; kill pid or GUI hang-up + stack restart so child loads new `_internal`). Repeat timed voice.talk: tail `dist/HivePlannerPortable/.hive/voice-bot/moshi-server.log` for `q8 recv` vs `q8 step count` in same window; compare with GUI frames_sent delta. If recv ≈12.5/s and step ≈6.4/s, loss is inside server PCM→step loop (not WebSocket client send). Optionally parse `q8 recv` in hive_inspect_audio.
+Do not redo: scripts\build_portable.ps1 or full portable rebuild (operator already rebuilt); manual copy of scripts into dist; sphn 1920 packet probe; pytest tests/test_voice_moshi_step_counter.py tests/test_voice_audio_inspect.py tests/test_voice_moshi_conversation.py -q (58 passed); timed 96.9s baseline unless after live recv lines; reread voice_moshi.py 1055–1180 for blocksize unless code changes
+Files changed: src/hive_planner/voice_moshi_generation.py, scripts/moshi_q8_server.py, tests/test_voice_moshi_step_counter.py, docs/specs/Voice_Bot/haiku-100k-handoff.md
+Blocked: `q8 recv` log lines until Moshi child restarts from post-rebuild portable; hive_inspect_audio does not surface recv rate yet
+First action: Confirm q8 child command line points at `dist/HivePlannerPortable/_internal/scripts/moshi_q8_server.py`; restart that child; MCP voice.talk + 30s speech + grep log for `q8 recv` and `q8 step count`
 ```
 
 ### Last Continue (Cursor 2026-11-13 — T042 slice 5a)

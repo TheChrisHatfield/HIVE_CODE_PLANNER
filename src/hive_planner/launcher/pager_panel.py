@@ -125,6 +125,7 @@ def snapshot(root: Path) -> dict:
         config = pager.load_config(root)
         rows = pager_onboard.roster(root)
         nest = pager_nests.show(root)
+        chats = pager_onboard.open_chats(root)
     except (pager.PagerError, OSError) as exc:
         return {"error": str(exc), "root": str(root)}
     agents = {r["slot"]: {"slot": r["slot"], "id": r["id"], "display": r["display"], "bound": r["bound"],
@@ -144,11 +145,17 @@ def snapshot(root: Path) -> dict:
                                                            if agents.get(s, {}).get("active")),
                          "size": len(body["expanded"])})
     peers = [{**p, "gap": pager_nests.handshake_gap(p)} for p in nest["peers"]]
-    return {"root": str(root), "agents": list(agents.values()), "clusters": clusters,
+    return {"root": str(root), "agents": list(agents.values()), "clusters": clusters, "chats": chats,
             "nest": {"name": nest["nest"], "enabled": nest["enabled"], "gateway": nest["gateway"],
                      "named": bool(config["nest"]["name"])},
             "peers": peers,
             "settings": {"self_join": config["onboard"]["self_join"], "prune_auto": config["prune"]["auto"]}}
+
+
+def chat_label(chat: dict) -> str:
+    """One open chat in the picker: its title, its agent id (titles can repeat), and whether it has joined."""
+    where = f"joined as {chat['slot']}" if chat["slot"] else "not joined"
+    return f"{_short(chat['name'] or 'chat', LABEL_NAME)}  ({chat['id']})  · {where}"
 
 
 def signature(snap: dict) -> str:
@@ -317,6 +324,10 @@ class PagerPanel:
         self.new_name = tk.StringVar(value="")
         self.new_mode = tk.StringVar(value="all")
         self.new_silo = tk.BooleanVar(value=False)
+        self.chat_pick = tk.StringVar(value="")
+        self.join_name = tk.StringVar(value="")
+        self._chats: dict[str, dict] = {}  # picker label -> chat
+        self._chat_combo: ttk.Combobox | None = None
         self.self_join = tk.StringVar(value="request")
         self.prune_auto = tk.StringVar(value="safe")
         self.nest_on = tk.BooleanVar(value=False)
@@ -346,6 +357,25 @@ class PagerPanel:
         summary.pack(side="left", fill="x", expand=True)
         # wraps to the room it really has: a fixed wrap was cut off at the launcher's narrowest
         summary.bind("<Configure>", lambda e: summary.configure(wraplength=max(120, e.width - 8)))
+
+        chat_row = tk.Frame(panel, bg=COLORS["card"])
+        chat_row.pack(fill="x", padx=12, pady=2)
+        tk.Label(chat_row, text="Open chat", width=12, anchor="w", bg=COLORS["card"], fg=COLORS["fg"],
+                 font=FONT).pack(side="left")
+        self._chat_combo = ttk.Combobox(chat_row, textvariable=self.chat_pick, state="readonly", width=46)
+        self._chat_combo.pack(side="left", fill="x", expand=True)
+        attach_hover_tooltip(self._chat_combo, "Chats running in this project right now.")
+        join_row = tk.Frame(panel, bg=COLORS["card"])
+        join_row.pack(fill="x", padx=12, pady=(2, 8))
+        tk.Label(join_row, text="Name it", width=12, anchor="w", bg=COLORS["card"], fg=COLORS["fg"],
+                 font=FONT).pack(side="left")
+        name_box = tk.Entry(join_row, textvariable=self.join_name, width=16, font=FONT, **ENTRY_LOOK)
+        name_box.pack(side="left", padx=(0, 6))
+        attach_hover_tooltip(name_box, "Optional, e.g. builder. Blank uses the chat's agent id.")
+        primary_button(join_row, "Join pager", self.on_join,
+                       tooltip="Sign the picked chat up to the pager, the same as asking it to join.")
+        secondary_button(join_row, "Leave pager", self.on_leave,
+                         tooltip="Take the picked chat off the pager. Its mail stays.")
 
         new_row = tk.Frame(panel, bg=COLORS["card"])
         new_row.pack(fill="x", padx=12, pady=2)
@@ -503,7 +533,8 @@ class PagerPanel:
         settings_changed = any(snap.get(k) != self.snap.get(k) for k in ("root", "settings", "nest"))
         if snap.get("root"):
             if self._project and snap["root"] != self._project:
-                for var in (self.pick, self.into, self.peer_pick, self.peer_name, self.peer_folder, self.new_name):
+                for var in (self.pick, self.into, self.peer_pick, self.peer_name, self.peer_folder, self.new_name,
+                            self.chat_pick, self.join_name):
                     var.set("")  # another project: nothing chosen in the last one carries over
             self._project = snap["root"]
         self._sig, self.snap = sig, snap
@@ -521,7 +552,16 @@ class PagerPanel:
                 self._combos[0].configure(values=names)
                 self._combos[1].configure(values=[c["name"] for c in snap["clusters"]])
             self._load_settings(snap, fields=settings_changed)
+        self._load_chats(snap.get("chats", []))
         self.draw()
+
+    def _load_chats(self, chats: list[dict]) -> None:
+        """Fill the open-chat picker, keeping the same chat picked when its label changes (it just joined)."""
+        picked = self._chats.get(self.chat_pick.get(), {}).get("session")
+        self._chats = {chat_label(c): c for c in chats}
+        self.chat_pick.set(next((label for label, c in self._chats.items() if c["session"] == picked), ""))
+        if self._chat_combo is not None and self._chat_combo.winfo_exists():
+            self._chat_combo.configure(values=list(self._chats))
 
     # -- drawing ----------------------------------------------------------------------------------------
 
@@ -537,7 +577,7 @@ class PagerPanel:
             self.agents_canvas.configure(height=draw_agents(self.agents_canvas, snap["agents"], width, agent_r()))
         else:
             self.agents_canvas.create_text(12, 20, anchor="w", font=FONT, fill=COLORS["muted"],
-                                           text="No agents yet. In a chat, ask it to join the pager.")
+                                           text="No agents yet. Pick an open chat above and press Join pager.")
             self.agents_canvas.configure(height=40)
         if snap["clusters"]:
             spots, height = layout_clusters(snap["clusters"], width, hex_r(),
@@ -581,6 +621,62 @@ class PagerPanel:
         self.refresh(force=True)
         return True
 
+    def _picked_chat(self) -> dict | None:
+        chat = self._chats.get(self.chat_pick.get())
+        if chat is None:
+            messagebox.showwarning("Pager", "Pick an open chat first. If the list is empty, open a Claude Code chat "
+                                            "in this project and press Refresh.")
+        return chat
+
+    def on_join(self) -> None:
+        from hive_planner import pager, pager_onboard
+
+        chat = self._picked_chat()
+        if chat is None:
+            return
+        name = self.join_name.get().strip() or None
+        done: dict = {}
+
+        def sign_up(root: Path) -> None:
+            config = pager.load_config(root)  # read now: the list on screen may be a few seconds old
+            mine = pager_onboard.bound_slot_for(config, chat["session"])
+            if mine:
+                raise pager.PagerError(f"That chat is already on the pager as {mine!r}. To rename it, press "
+                                       "Leave pager first.")
+            holder = config["slots"].get(name or "", {}).get("session")
+            if holder and holder != chat["session"]:  # in window words: there is no --force to pass here
+                raise pager.PagerError(f"The name {name!r} belongs to another chat. Pick a different name.")
+            done.update(pager_onboard.join(root, name, chat["session"], by_operator=True,
+                                           operator_confirm=True), root=root)  # the user pressed it (R115)
+
+        if not self._run(sign_up):
+            return
+        self.join_name.set("")
+        self.pick.set(done["slot"])  # ready to Add to a cluster
+        joined = f"Joined as {done['slot']!r}."
+        if pager_onboard.hooks_installed(done["root"]):
+            messagebox.showinfo("Pager", f"{joined} Send that chat any message once; after it replies, pages can "
+                                         "wake it.")
+        elif messagebox.askyesno("Pager", f"{joined}\n\nPages cannot wake it yet: this project has no pager hooks. "
+                                          "Install them now? (adds them to .claude/settings.local.json)"):
+            if self.root_of() != done["root"]:  # the project switched while the question was open
+                messagebox.showwarning("Pager", "The active project changed, so no hooks were installed.")
+            elif self._run(pager_onboard.install_hooks):
+                messagebox.showinfo("Pager", "Hooks installed. Restart that chat and approve them in /hooks.")
+
+    def on_leave(self) -> None:
+        from hive_planner import pager, pager_onboard
+
+        chat = self._picked_chat()
+        if chat is None:
+            return
+
+        def sign_off(root: Path) -> None:
+            if not pager_onboard.leave(root, chat["session"], operator_confirm=True):
+                raise pager.PagerError("That chat is not on the pager.")
+
+        self._run(sign_off)
+
     def on_create(self) -> None:
         from hive_planner import pager_clusters
 
@@ -609,11 +705,23 @@ class PagerPanel:
             self._run(lambda root: pager_clusters.add(root, pair[1], [pair[0]], operator_confirm=True))
 
     def on_remove(self) -> None:
-        from hive_planner import pager_clusters
+        from hive_planner import pager, pager_clusters
 
         pair = self._member_and_cluster()
-        if pair:
-            self._run(lambda root: pager_clusters.remove(root, pair[1], [pair[0]], operator_confirm=True))
+        if not pair:
+            return
+        member, cluster = pair
+
+        def take_out(root: Path) -> None:
+            config = pager.load_config(root)
+            body = config["clusters"].get(cluster)
+            name = config["_names"].get(member, member)
+            # removing what is not there would succeed and change nothing: say so instead
+            if body is not None and name not in body["members"] + body["children"]:
+                raise pager.PagerError(f"{member!r} is not in cluster {cluster!r}, so nothing was removed.")
+            pager_clusters.remove(root, cluster, [member], operator_confirm=True)
+
+        self._run(take_out)
 
     def on_gateway(self) -> None:
         from hive_planner import pager_clusters
@@ -635,7 +743,8 @@ class PagerPanel:
         if self.snap.get("root") != shown:  # the project switched while the question was open
             messagebox.showwarning("Pager", "The active project changed, so nothing was deleted.")
             return
-        self._run(lambda root: pager_clusters.delete(root, cluster, operator_confirm=True))
+        if self._run(lambda root: pager_clusters.delete(root, cluster, operator_confirm=True)):
+            self.into.set("")  # the deleted cluster must not stay picked for the next Add
 
     # -- Settings ---------------------------------------------------------------------------------------
 

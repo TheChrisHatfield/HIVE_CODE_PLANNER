@@ -45,7 +45,7 @@ A person enables the loop on a Hive project, picks a pack, and can see whether a
 
 ### US2 — One task, several passes (P1)
 
-After the start phrase, the coordinator gives one open task to the coder, then the checker, then the reviewer. Each returns before the next starts. The coordinator commits only after the checker and the reviewer pass.
+After the start phrase, the coordinator gives one open task to the coder, then the checker. Each returns before the next starts. The coordinator commits after the checker passes. Review is outside the loop.
 
 **Independent test:** installed 4-pack command and role files describe that order, the handoff file, the 10-pass cap, and commit ownership. `check` writes a checker `result.md` entry from `build` / `test:quick`. Status tracks round trips in `state.json`.
 
@@ -69,9 +69,9 @@ Saying the start phrase in a project chat starts the loop in that turn. Home **L
 
 ### US6 — Python strict coordinator (P1)
 
-The agent must not commit, increment round trips, or write the handoff by hand. Python owns those gates and the checker command (`check`). Cursor still implements and reviews.
+The agent must not commit, increment round trips, or write the handoff by hand. Python owns those gates and the checker command (`check`). Cursor still implements. Review is outside the loop.
 
-**Independent test:** `start` blocks unrelated dirty paths; `handoff` stops at 10 round trips; `commit` refuses without checker and reviewer `pass` (4-pack: those passes must follow the last coder); a valid commit checks the task box and leaves `.hive/implementation-loop/` unstaged.
+**Independent test:** `start` blocks unrelated dirty paths; `handoff` stops at 10 round trips; `commit` refuses without checker `pass` (4-pack: that pass must follow the last coder); a valid commit checks the task box and leaves `.hive/implementation-loop/` unstaged.
 
 ## Requirements
 
@@ -130,7 +130,7 @@ The NOTICE names the MIT license, copyright Mr. Das 2026, and `https://github.co
 
 ### R3 — Roles and passes
 
-A 4-pack has four passes. A 1-pack has one pass, the coordinator, which also implements, checks, and reviews.
+A 4-pack has coder, check, and commit. A 1-pack has one pass, the coordinator, which implements, checks, and commits. Review is outside the loop.
 
 | Pass | May edit product code | May commit | Must do |
 |------|----------------------|------------|---------|
@@ -145,20 +145,19 @@ The coordinator writes `.hive/implementation-loop/handoff.md` before each delega
 
 `result.md` is a list of role outcomes for the **current** task. Each entry has `task`, `role`, `outcome`, `evidence`, and `question` when `outcome` is `fail`. A later pass **appends**. It does not overwrite. The coordinator replaces `result.md` when the next task's handoff is written, and when a new feature's first handoff is written. The coordinator accepts a pass only when an entry for that task and role exists with `pass`, `fail`, or `needs-sign-off`. A missing result is a failed pass.
 
-Python `implementation-loop check` is the checker infrastructure: it runs `build` and `test:quick` from `commands.json`, then the wiring audit when that project enforces it, and **appends** a checker `result.md` entry. Cursor still implements and reviews. Bug hunt stays a separate loop. The 1-pack coordinator does not write `coder.md`, `checker.md`, or `reviewer.md`; it still calls `check` for the checker result and writes its own reviewer entry.
+Python `implementation-loop check` is the checker infrastructure: it runs `build` and `test:quick` from `commands.json`, then the wiring audit when that project enforces it, and **appends** a checker `result.md` entry. Cursor still implements. Bug hunt stays a separate loop. The 1-pack coordinator does not write `coder.md`, `checker.md`, or `reviewer.md`; it calls `check` for the checker result, then `commit`. It does not write a reviewer entry as a loop gate.
 
-A role with a blocking question returns `fail` with `question` set. The coordinator asks the human, then re-hands the same role. That re-handoff counts as one round trip. The 10-pass cap is checked **before every** delegation, including a re-handoff. Checker or reviewer `fail` without `question` returns to the coder, then checker, then reviewer. `needs-sign-off` pauses for the human and does not start the coder.
+A role with a blocking question returns `fail` with `question` set. The coordinator asks the human, then re-hands the same role. That re-handoff counts as one round trip. The 10-pass cap is checked **before every** delegation, including a re-handoff. Checker `fail` without `question` returns to the coder, then checker. Review and `needs-sign-off` are not loop gates. A passing check is what advances the task.
 
 Order for each open task in a 4-pack:
 
 1. Coder implements and leaves the work uncommitted.
 2. Checker runs via `implementation-loop check` (Home **Loop check**). On fail, the coder runs again. Repeat until the checker passes.
-3. Reviewer runs.
-4. Coordinator updates the task, resets the round-trip count, commits, and pushes only as R5 allows.
+3. Coordinator updates the task, resets the round-trip count, commits, and pushes only as R5 allows. Review is outside this loop.
 
 One round trip is one delegation plus its return, including a clarification handoff. `state.json` field `round_trips` increments on each one. At 10, the coordinator stops and asks the human before another pass. A new chat reads `state.json` and continues the count. The count resets to `0` only when the task is committed and the next task begins.
 
-The coder records assumptions on that task in `tasks.md`. The coordinator is the only pass that checks the task box, and only after the checker and reviewer results are `pass`.
+The coder records assumptions on that task in `tasks.md`. The coordinator is the only pass that checks the task box, and only after the checker result is `pass`.
 
 ### R4 — What may change during a task
 
@@ -178,7 +177,7 @@ The coordinator commits on the current non-trunk branch after a task passes. The
 
 Commit the task's product files, `tasks.md`, and any approved `plan.md` edit. Leave `.hive/implementation-loop/` runtime files unstaged.
 
-At loop **start**, paths declared in the feature plan's `## File targets` table are treated as feature-scoped baseline work and do not block. The coordinator computes a deterministic dirty-scope confidence: `1.0/high` when no outside paths are dirty, `0.85/medium` when outside paths are documentation-only, and `0.25/low` when outside paths include executable source, tests, configuration, hooks, or package files. High and medium confidence start automatically; low confidence waits for the human's `--allow-dirty` choice. The result reports the score, tier, reasons, and both dirty groups. Paths under `.hive/implementation-loop/` are expected runtime dirt. The loop does not stash or discard any changes. Pre-existing product dirt is excluded from the task commit; the active feature's `plan.md` and `tasks.md` remain intentional commit inputs.
+At loop **start**, paths declared in the feature plan's `## File targets` table are treated as feature-scoped baseline work and do not block. The coordinator computes a deterministic dirty-scope confidence: `1.0/high` when no outside paths are dirty, `0.85/medium` when outside paths are documentation-only, and `0.25/low` when outside paths include executable source, tests, configuration, hooks, or package files. High and medium confidence start automatically; low confidence waits for the human's `--allow-dirty` choice. A persistent dirty-override preference lives in `.hive/implementation-loop/settings.json` as `{"dirty_override": "block" | "allow"}`. `block` is the default. `allow` makes low-confidence starts proceed without the per-run flag, as if `--allow-dirty` was passed. The preference is set with `implementation-loop settings --dirty-override block|allow` and read with `implementation-loop settings`. A missing or unreadable file means `block`. The override never stashes or discards changes and never skips the declared-file overlap gate. The result reports the score, tier, reasons, and both dirty groups. Paths under `.hive/implementation-loop/` are expected runtime dirt. The loop does not stash or discard any changes. Pre-existing product dirt is excluded from the task commit; the active feature's `plan.md` and `tasks.md` remain intentional commit inputs.
 
 When `origin` exists and `commands.json` has `"push": true` (the install default when `origin` exists), the coordinator pushes that branch. The first pushed task opens one pull request for the feature when `gh` can see a GitHub remote. Later task commits update that same pull request. The PR URL is stored in `state.json`.
 
@@ -194,7 +193,7 @@ Each `##` section that contains a checkbox is a slice. A heading with no checkbo
 
 At the end of a slice run `test:full`. On failure, set `status` to `blocked`, keep the commits, add no repair task, and ask the human.
 
-The coordinator continues to the next task when the reviewer passed and no assumption is unresolved. It pauses when the reviewer marked `needs-sign-off`, or when a task line still has `Assumption: unresolved`. Assumptions are marked `Assumption:` on the task line.
+The coordinator continues to the next task when the checker passed and no assumption is unresolved. It pauses when a task line still has `Assumption: unresolved`. Assumptions are marked `Assumption:` on the task line. Review and sign-off run outside this loop.
 
 When no unchecked tasks remain, the coordinator sets `status` to `complete`, appends `YYYY-MM-DD | completed=N | feature-id` to `retrospective.log` (header comment does not count; only date lines count), and asks for pull-request approval only when `pr_url` is set. Otherwise it asks for local merge approval. It does not add new tasks.
 
@@ -235,10 +234,10 @@ Python enforces coordinator rules. It does not edit product code and does not wr
 | Command | Does |
 |---------|------|
 | `implementation-loop start --feature <id>` | Readiness must be ready. Dirty paths declared in the feature plan's `## File targets` table, plus that feature's spec/plan/tasks files, are accepted as baseline. The JSON result identifies `feature_scope`, `related_dirty`, `unrelated_dirty`, `dirty_confidence`, `dirty_confidence_tier`, `dirty_confidence_reasons`, and `dirty_auto_start`. High/medium confidence starts automatically; low confidence blocks until `--allow-dirty` is chosen. Paths under `.hive/` are expected dirt. Declared file overlap with the feature already in the loop blocks (`--allow-overlap` after the human agrees). `--force-feature` and `--allow-dirty` do not skip that overlap block. Sets `status` to `running`, `feature`, `branch`, and `current_task` to the first open checkbox. A different running feature blocks unless `--force-feature`. `status` `blocked` (push or slice `test:full` failure) blocks start unless `--force-feature` after the human agrees. When every box is already checked, sets `complete`, appends the retrospective line if missing, and does not start work. |
-| `implementation-loop handoff --role <role>` | Writes `handoff.md` for the **current** task (not merely the first open checkbox). Replaces `result.md` on the first coder/coordinator handoff of a task. Increments `round_trips`. At 10, blocks unless `--continue-after-cap`. The role name is not rejected for belonging to the other pack (role names are case-insensitive). Checker requires last coder `pass`. Reviewer requires last checker `pass` **after** the last coder (a recode invalidates the previous checker). Checker or reviewer `fail` without `question` requires the next handoff to be `coder`; after that coder result, checker then reviewer are allowed again. A `fail` with `question` re-hands the same role. Checker or reviewer `needs-sign-off` forbids a coder handoff. Current branch must match `state.branch`. Detached `HEAD` is not a branch. Feature comes from `state.json`. Controls passes the role for the step on the CodeSpec block. |
-| `implementation-loop check` | Runs the checker infrastructure for the current task. 4-pack: last coder outcome must be `pass`; checker or reviewer `fail` without `question` still returns to the coder first. 1-pack: loop must be running. Runs `build`, then `test:quick`, then `wiring-audit check` when that project enforces the audit. Appends a checker `result.md` entry (`pass` or `fail`) with command evidence. `ok` is false and the CLI exits 2 when the checker outcome is `fail` (the entry is still written). Does not increment `round_trips`, does not edit product code, and does not write a reviewer entry. Then `accept --role checker` as today. |
+| `implementation-loop handoff --role <role>` | Writes `handoff.md` for the **current** task (not merely the first open checkbox). Replaces `result.md` on the first coder/coordinator handoff of a task. Increments `round_trips`. At 10, blocks unless `--continue-after-cap`. The role name is not rejected for belonging to the other pack (role names are case-insensitive). Checker requires last coder `pass`. Reviewer requires last checker `pass` **after** the last coder (a recode invalidates the previous checker). Checker `fail` without `question` requires the next handoff to be `coder`; after that coder result, checker is allowed again. A `fail` with `question` re-hands the same role. Reviewer `needs-sign-off` does not forbid coder handoff or commit. Current branch must match `state.branch`. Detached `HEAD` is not a branch. Feature comes from `state.json`. Controls passes the role for the step on the CodeSpec block. |
+| `implementation-loop check` | Runs the checker infrastructure for the current task. 4-pack: last coder outcome must be `pass`; checker `fail` without `question` still returns to the coder first. 1-pack: loop must be running. Runs `build`, then `test:quick`, then `wiring-audit check` when that project enforces the audit. Appends a checker `result.md` entry (`pass` or `fail`) with command evidence. `ok` is false and the CLI exits 2 when the checker outcome is `fail` (the entry is still written). Does not increment `round_trips`, does not edit product code, and does not write a reviewer entry. Then `accept --role checker` as today. |
 | `implementation-loop accept --role <role>` | Passes only when `result.md` has an entry for this task and role with `outcome` `pass`, `fail`, or `needs-sign-off`. Missing is a failed pass (exit 2). A role is not rejected for belonging to the other pack. `needs-sign-off` sets `slice_signoff`. Checker or reviewer `fail` without `question` sets `next_role` to `coder`. A `fail` with `question` sets `next_role` to the same role. Controls accepts the latest result for the current task. |
-| `implementation-loop commit` | Refuses when the current branch is trunk or is not `state.branch`. Requires last checker and last reviewer `pass` for the current task. In 4-pack, that checker `pass` must be after the last coder, and that reviewer `pass` after the last checker. Blocks on `Assumption: unresolved`, `needs-sign-off`, or a dirty repo-root `AGENTS.md` (not a nested copy such as the continual-learning plugin file). Checks off the **current** task, commits new product files plus `tasks.md` and changed `plan.md`, leaves `.hive/` unstaged, skips paths dirty at `start` and tool caches, resets `round_trips` to 0. If `git add` or `git commit` fails, restore the previous `tasks.md` checkbox and do not keep a partial checkoff. Message is `implementation-loop <feature> <task-id-or-slug>`. Does not merge, force-push, or push to trunk. When `push` is true and `origin` exists, pushes the current branch; on failure keeps the commit, sets `blocked`, does not advance `current_task`, and does not retry. After the first successful push, if `pr_url` is empty, run `gh pr create` when `gh` is available; store the URL in `state.json`. If `gh` is missing, leave `pr_url` empty and do not raise. Slice-end `test:full` failure (including a missing executable or a malformed command string) keeps the commit, sets `blocked`, and does not advance `current_task` or append a retrospective line. `handoff` and `accept` treat role names as case-insensitive. Advance to the next task (or `complete`) only after push and slice `test:full` succeed. When completed-feature count is at least 5 more than `last_retrospective_n`, write `docs/proposals/implementation-loop-candidates.md` if missing (`# operational` and `# behavioral`), set `last_retrospective_n`, and set `next_role` to `retrospective`. |
+| `implementation-loop commit` | Refuses when the current branch is trunk or is not `state.branch`. Requires last checker `pass` for the current task. In 4-pack, that checker `pass` must be after the last coder. Does not require reviewer `pass` or wait on `needs-sign-off`. Blocks on `Assumption: unresolved`. Root `AGENTS.md` dirt does not block commit (decision 2026-11-09). Checks off the **current** task, commits new product files plus `tasks.md` and changed `plan.md`, leaves `.hive/` unstaged, skips paths dirty at `start` and tool caches, resets `round_trips` to 0. If `git add` or `git commit` fails, restore the previous `tasks.md` checkbox and do not keep a partial checkoff. Message is `implementation-loop <feature> <task-id-or-slug>`. Does not merge, force-push, or push to trunk. When `push` is true and `origin` exists, pushes the current branch; on failure keeps the commit, sets `blocked`, does not advance `current_task`, and does not retry. After the first successful push, if `pr_url` is empty, run `gh pr create` when `gh` is available; store the URL in `state.json`. If `gh` is missing, leave `pr_url` empty and do not raise. Slice-end `test:full` failure (including a missing executable or a malformed command string) keeps the commit, sets `blocked`, and does not advance `current_task` or append a retrospective line. `handoff` and `accept` treat role names as case-insensitive. Advance to the next task (or `complete`) only after push and slice `test:full` succeed. When completed-feature count is at least 5 more than `last_retrospective_n`, write `docs/proposals/implementation-loop-candidates.md` if missing (`# operational` and `# behavioral`), set `last_retrospective_n`, and set `next_role` to `retrospective`. |
 
 ### R11 — File overlap before start or switch
 
@@ -254,7 +253,7 @@ Controls **Allow overlap** on the CodeSpec block passes `--allow-overlap` to Sta
 
 Exit `0` on success. Exit `2` on a gate block. JSON stdout includes `ok`, `action`, `feature`, `task`, `role`, `round_trips`, `blocked_reason`. When the block is overlap, `dirty` is absent and `overlap` is the shared path list.
 
-Installed coordinator and command text tell the agent to call these commands. The agent still runs coder and reviewer passes. Python runs the checker command gates and appends the checker `result.md` entry.
+Installed coordinator and command text tell the agent to call these commands. The agent still runs the coder pass. Python runs the checker command gates and appends the checker `result.md` entry. Review is not a loop gate.
 
 ### R12 — Bounded blocker diagnosis and repair handoff
 
@@ -274,6 +273,18 @@ bounded; it does not bypass a gate or edit product code.
   ambiguous behavior, and unrecognized failures remain human-escalated.
 - A task allows at most four repair/check cycles. Each cycle is independent
   and waits nine seconds before the repair handoff. A pass never auto-commits.
+- Checker **fail** or **stall** auto-pings the same chat: `check` writes
+  `.hive/implementation-loop/continue.json` (`active` true on fail, false on
+  pass) and a `check.pid` while pytest is running. The stop hook
+  `.cursor/hooks/implementation_loop_continue.py` emits `followup_message`
+  when the loop is `running` and the checker failed or the pid is still live
+  (stall). It does not ping after four exhausted repair cycles. It does not
+  skip overlap. Dirty override stays `settings.json` `allow`/`block`.
+- After a **passing `commit`**, if open tasks remain, `commit` writes
+  `continue.json` (`active` true, `reason` `next-task`, `pause_seconds` 0).
+  The same stop hook pings this chat to implement `state.json` `current_task`.
+  Do not wait for the human to type continue. A completed feature writes
+  `active` false (`reason` `complete`) and does not ping.
 - A blocker is resolved only when the normal checker and wiring audit pass.
   The record is cleared only after that pass. A record whose feature or task
   does not match the current loop is ignored and cleared on the next task.
@@ -282,11 +293,21 @@ bounded; it does not bypass a gate or edit product code.
 
 The dirty-tree gate must distinguish a declared file conflict from unrelated
 work that can be validated safely. Direct overlap with a feature target remains
-a hard block handled by R11. For unrelated paths, `start` runs the configured
-`test:quick` command as a bounded preflight when the command is available.
+a hard block handled by R11. For unrelated paths, `start` runs a bounded preflight cascade (the `build` command, or `test:quick` when no `build` is configured; see the cascade rule below).
 
 - A passing preflight may raise the dirty-scope result to `medium` and allow
   automatic start when no hard-risk path is present.
+- Hard-risk classification runs before the documentation-only shortcut. A
+  secret-named document (for example `secrets.md`, `tokens.txt`, `.env.local`,
+  or `secrets.json`) is start-blocking, not documentation-only.
+- The preflight is a cascade of four loops, each acting as one neuron. Each
+  loop runs one bounded check: the `build` command, or `test:quick` when no
+  `build` command is configured. A loop fires the next loop only on pass.
+  Nine seconds pause between consecutive loops. A failed loop stops the
+  cascade fail-closed and is not retried. An unresolved command (no `build`
+  and no `test:quick`) stops at loop 1 without a pause. Each loop's reason is
+  recorded in the result. A failed or timed-out preflight stays `low` and
+  needs explicit `--allow-dirty`.
 - Workspace infrastructure paths such as `.cursor/**`, `.github/**`,
   `pyproject.toml`, and package manifests are reviewable risk, not automatic
   hard blocks. When they are unrelated to the feature, a passing bounded
@@ -295,9 +316,13 @@ a hard block handled by R11. For unrelated paths, `start` runs the configured
   coordinator and later commit cannot mistake them for feature changes.
 - A failed, missing, malformed, or timed-out preflight remains `low` and
   requires explicit `--allow-dirty`.
-- Root `AGENTS.md`, authentication or secret material, destructive-operation
-  configuration, and unresolved command errors remain hard-risk paths and are
-  never auto-approved by the preflight.
+- Authentication or secret material, destructive-operation configuration, and
+  unresolved command errors remain hard-risk paths and are never auto-approved
+  by the preflight.
+- Root `AGENTS.md` is documentation-class (decision 2026-11-09). Its dirt is
+  not start-blocking and does not need the preflight: it yields `medium` and
+  auto-starts. `commit` does not refuse on it, and it is never staged by the
+  task commit (it was dirty at start, so it is baseline).
 - The result records the dirty-path categories, preflight command and outcome,
   and the reason for the decision. It does not stage, discard, or rewrite
   unrelated files.
@@ -346,7 +371,7 @@ a hard block handled by R11. For unrelated paths, `start` runs the configured
 
 - A project with a finished spec, plan, and task list can be installed and reported ready.
 - A project missing any R1 input is reported blocked, with the missing input named.
-- The installed 4-pack script gives each task a coder pass, a Python checker (`build` / `test:quick` / wiring audit), a reviewer pass, then one commit.
+- The installed 4-pack script gives each task a coder pass, a Python checker (`build` / `test:quick` / wiring audit), then one commit after checker pass.
 - The installed script forbids merge and deploy in every pack.
 - Five completed features produce a proposal file the human must approve before memory or role files change.
 - `tests/test_implementation_loop.py` covers install, readiness, the trigger phrase, pack handling, and the prohibitions in the installed text.

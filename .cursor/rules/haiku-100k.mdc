@@ -1,0 +1,20 @@
+---
+description: Formulate Claude Haiku 100k prompts and next-chat continue prompts from Voice_Bot handoff markdown
+alwaysApply: true
+---
+
+# Haiku 100k trigger
+
+When the user asks to formulate a Claude Haiku prompt, continue a Haiku Voice_Bot chat, or run this handoff in any chat on this repo — including **haiku handoff**, "haiku 100k", "formulate haiku prompt", "haiku continue", "next haiku prompt", "/haiku-100k" — read `.cursor/commands/haiku-100k.md` and execute that script in this turn. If that file is missing, read `docs/specs/Voice_Bot/haiku-100k-handoff.md` and still output a paste-ready Haiku prompt. Do the formulation in this turn. Do not reply with instructions for how to invoke the command. Do not paste the command script back. Do not implement Voice_Bot in this chat unless the same message also asked for implementation.
+
+Match intent, not only an exact string: "make the haiku prompt", "generate the next haiku chat prompt", or pasting a `CONTINUE Voice_Bot` block and asking for the next prompt are start signals.
+
+A question about the command itself (whether it works, where the file is, how to call it) is not a start signal.
+
+**Script:** `py -3.11 scripts/haiku_handoff.py --continue-file <file>` builds the next prompt (Haiku API when `ANTHROPIC_API_KEY` is set, else template). Use it for **Continue**.
+
+**Near ~100k:** when this chat is close to the context limit, finish the current micro-task, emit its Continue block, and run the script automatically. Cursor cannot read the exact token count, so a long chat is the signal.
+
+**Start** (no Continue block): output `=== PASTE INTO HAIKU ===` from `docs/specs/Voice_Bot/haiku-100k-handoff.md` § Prompt, and require Haiku to fill a Continue block every turn.
+
+**Continue** (user pasted `CONTINUE Voice_Bot` or Haiku’s last reply): update that markdown’s § Prompt Done/Next from the feedback, then output a new `=== PASTE INTO HAIKU ===` for a **new** Haiku chat.

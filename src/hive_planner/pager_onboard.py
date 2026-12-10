@@ -92,7 +92,8 @@ def _brackets(line: str) -> int:
 
 def _key_lines(lines: list[str], start: int, end: int, key: str) -> list[int]:
     """Indexes of every line of `key = ...` inside a table, continuation lines of a multi-line array included."""
-    pattern = re.compile(rf"^\s*{re.escape(key)}\s*=")
+    name = re.escape(key)
+    pattern = re.compile(rf"""^\s*(?:{name}|"{name}"|'{name}')\s*=""")  # TOML lets a key be quoted
     out: list[int] = []
     i = start + 1
     while i < end:
@@ -138,7 +139,23 @@ def set_session_text(text: str, name: str, session: str | None) -> str:
     `wake` command among them), so no caller can skip the check."""
     if session is not None and not SESSION_RE.match(session):
         raise pager.PagerError(f"session id {session!r} has characters a binding cannot hold")
-    return set_key_text(text, "slots", name, "session", None if session is None else f'"{session}"')
+    edited = set_key_text(text, "slots", name, "session", None if session is None else f'"{session}"')
+    if session is None and _still_bound(edited, name):
+        # an inline or dotted binding has no line of its own to remove: say so, never report a removal that
+        # did not happen
+        raise pager.PagerError(
+            f"cannot remove the binding of slot {name!r}: it is not written as a [slots.{name}] section in "
+            f"{pager.CONFIG_NAME}, so nothing was changed. Write it as `[slots.{name}]` with `session = ...` "
+            "under it, or delete the session by hand")
+    return edited
+
+
+def _still_bound(text: str, name: str) -> bool:
+    try:
+        body = tomllib.loads(text).get("slots", {}).get(name)
+    except tomllib.TOMLDecodeError:
+        return False  # _write_config refuses the text with its own message
+    return isinstance(body, dict) and bool(body.get("session"))
 
 
 def _write_config(root: Path, text: str) -> dict:
@@ -228,14 +245,52 @@ def remove_table_text(text: str, name: str, table: str = "slots") -> str:
     return nl.join(lines) + nl if lines else ""
 
 
-def join(root: Path, name: str | None, session: str, *, force: bool = False, auto: bool = False) -> dict:
+def _seals_held(config: dict, slots: list[str]) -> set[str]:
+    """Every sealed cluster that any of these slots is inside."""
+    return {seal for slot in slots for seal in pager.silos_of(config, slot)}
+
+
+def open_chats(root: Path, sessions_dir: Path | None = None) -> list[dict]:
+    """The chats running in this project now, from Claude Code's live-session registry, with the slot each one
+    holds (None: not on the pager). The launcher's Join pager button picks from these. A chat in a subfolder
+    that has its own pager belongs there, not here."""
+    base = sessions_dir or pager._claude_sessions_dir()
+    here = root.resolve()
+    config = pager.load_config(root)
+    found: dict[str, dict] = {}
+    for entry in sorted(base.glob("*.json")) if base.is_dir() else []:
+        try:
+            data = json.loads(entry.read_text(encoding="utf-8"))
+            session, pid, cwd = data["sessionId"], data["pid"], data["cwd"]
+            if not (isinstance(session, str) and isinstance(pid, int) and isinstance(cwd, str) and cwd.strip()):
+                continue
+            folder = Path(cwd).resolve()
+        except (OSError, ValueError, KeyError, TypeError):
+            continue  # another program's file, or one being written this instant
+        if folder != here and here not in folder.parents:
+            continue
+        # only a pager between the chat and this project takes the chat; one above the project does not
+        if here in pager.discover_root(folder).parents:
+            continue
+        if not SESSION_RE.match(session) or not pager._pid_alive(pid):
+            continue
+        name = data.get("name")
+        found[session] = {"session": session, "name": name.strip()[:40] if isinstance(name, str) else "",
+                          "id": pager.agent_id(session), "slot": bound_slot_for(config, session)}
+    return sorted(found.values(), key=lambda c: (c["name"].lower(), c["id"]))
+
+
+def join(root: Path, name: str | None, session: str, *, force: bool = False, auto: bool = False,
+         operator_confirm: bool = False, by_operator: bool = False) -> dict:
     """Bind slot `name` to `session`, creating the slot when needed (R101). With no name the slot is named
     after the chat's agent id (R102).
 
     Refused, unless `force`, when the slot is bound to another chat or this chat is bound to another slot;
     with `force` the slot is taken over and this chat's old binding is removed (one slot per chat).
     Refused when onboard.self_join is `off` (R103): then an operator binds slots by hand. `auto` marks a
-    join made by the session hook (self_join = auto), for the log."""
+    join made by the session hook (self_join = auto), for the log. A join that takes this chat into a seal, or
+    out of one it is in, needs the user's permission (R115): `operator_confirm`. `force` does not give it.
+    `by_operator` is the person binding a chat from the launcher, which `self_join = off` still allows."""
     if not (session or "").strip():
         raise pager.PagerError("no chat session id: run this inside a chat, or pass the chat's id with --session "
                                "(MCP: the `session` argument)")
@@ -245,7 +300,7 @@ def join(root: Path, name: str | None, session: str, *, force: bool = False, aut
         raise pager.PagerError(f"the {name} slot is reserved and cannot be joined")
     with pager._slot_lock(root, _CONFIG_LOCK):
         config = pager.load_config(root)
-        if config["onboard"]["self_join"] == "off":
+        if config["onboard"]["self_join"] == "off" and not by_operator:
             raise pager.PagerError(f"self-join is off (onboard.self_join in {pager.CONFIG_NAME}); "
                                    "an operator binds slots by hand")
         canonical = config["_names"].get(name)
@@ -265,6 +320,11 @@ def join(root: Path, name: str | None, session: str, *, force: bool = False, aut
         if others and not force:
             raise pager.PagerError(f"this chat is already slot {others[0]!r}; run `leave` first, or pass --force "
                                    "to move")
+        held = others + ([name] if holder == session else [])
+        before, after = _seals_held(config, held), pager.silos_of(config, name)
+        crossed = [f"puts this chat inside the sealed cluster {s!r}" for s in sorted(after - before)]
+        crossed += [f"takes this chat out of the sealed cluster {s!r}" for s in sorted(before - after)]
+        _ask_user(crossed, operator_confirm)
         text = _read_text(root)
         for old in others:
             text = set_session_text(text, old, None)
@@ -346,11 +406,21 @@ def auto_join(root: Path, session: str, source: str = "startup") -> dict | None:
         return None
 
 
-def leave(root: Path, session: str) -> list[str]:
-    """Remove this chat's binding from every slot that holds it. The slots and their mail stay."""
+def _ask_user(found: list[str], operator_confirm: bool) -> None:
+    from .pager_clusters import ask_user  # imported here: pager_clusters imports this module
+
+    ask_user(found, operator_confirm)
+
+
+def leave(root: Path, session: str, *, operator_confirm: bool = False) -> list[str]:
+    """Remove this chat's binding from every slot that holds it. The slots and their mail stay. Leaving from
+    inside a seal needs the user's permission (R115): otherwise a sealed chat could leave, join under a new
+    name, and be outside it."""
     with pager._slot_lock(root, _CONFIG_LOCK):
         config = pager.load_config(root)
         held = sorted(s for s, body in config["slots"].items() if body.get("session") == session)
+        _ask_user([f"takes this chat out of the sealed cluster {s!r}" for s in sorted(_seals_held(config, held))],
+                  operator_confirm)
         if held:
             text = _read_text(root)
             for slot in held:
@@ -391,15 +461,37 @@ def settings_path(root: Path, shared: bool = False) -> Path:
     return root / ".claude" / ("settings.json" if shared else "settings.local.json")
 
 
+def _hooks_in(entries: object) -> list[dict]:
+    """Every hook object under one event; anything shaped wrong in a hand-edited file is skipped."""
+    out: list[dict] = []
+    for entry in entries if isinstance(entries, list) else []:
+        inner = entry.get("hooks") if isinstance(entry, dict) else None
+        out += [hook for hook in (inner if isinstance(inner, list) else []) if isinstance(hook, dict)]
+    return out
+
+
+def _args(hook: dict) -> list:
+    args = hook.get("args")
+    return args if isinstance(args, list) else []
+
+
+def _gone(arg: object, script: str) -> bool:
+    """True when `arg` is a full path to this hook script and no file is there (the checkout moved). A path
+    with a variable in it is left alone: only Claude Code can expand it."""
+    path = str(arg)
+    return (path.replace("\\", "/").endswith(f"/{script}") and os.path.isabs(path)
+            and not any(mark in path for mark in "$%") and not os.path.isfile(path))
+
+
 def _has_script(entries: object, script: str, mode: list[str]) -> bool:
     """True when an entry under one event already runs this hook script (in this mode)."""
-    for entry in entries if isinstance(entries, list) else []:
-        for hook in (entry.get("hooks") or []) if isinstance(entry, dict) else []:
-            if not isinstance(hook, dict):
-                continue
-            words = " ".join([str(hook.get("command", "")), *(str(a) for a in hook.get("args") or [])])
-            if script in words and all(m in words.split() for m in mode):
-                return True
+    for hook in _hooks_in(entries):
+        args = _args(hook)
+        if any(_gone(a, script) for a in args):
+            continue
+        words = " ".join([str(hook.get("command", "")), *(str(a) for a in args)])
+        if script in words and all(m in words.split() for m in mode):
+            return True
     return False
 
 
@@ -410,13 +502,15 @@ def hooks_installed(root: Path) -> bool:
             data = json.loads(settings_path(root, shared).read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             continue
-        if isinstance(data, dict) and _has_script((data.get("hooks") or {}).get("Stop"), "pager_listen_hook.py", []):
+        events = data.get("hooks") if isinstance(data, dict) else None
+        if isinstance(events, dict) and _has_script(events.get("Stop"), "pager_listen_hook.py", []):
             return True
     return False
 
 
 def install_hooks(root: Path, *, shared: bool = False) -> dict:
-    """Register the three chat hooks once per project; hooks already present are kept (R101)."""
+    """Register the three chat hooks once per project; hooks already present are kept (R101). A hook whose
+    script path no longer exists is pointed at this checkout."""
     path = settings_path(root, shared)
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
@@ -424,7 +518,9 @@ def install_hooks(root: Path, *, shared: bool = False) -> dict:
         raise pager.PagerError(f"cannot read {path}: {exc}; fix it by hand first") from exc
     if not isinstance(data, dict):
         raise pager.PagerError(f"{path} is not a JSON object; fix it by hand first")
-    hooks = data.setdefault("hooks", {})
+    if data.get("hooks") is None:
+        data["hooks"] = {}
+    hooks = data["hooks"]
     if not isinstance(hooks, dict):
         raise pager.PagerError(f"`hooks` in {path} is not an object; fix it by hand first")
     missing = sorted({script for script, _, _ in HOOK_SCRIPTS.values() if not (scripts_dir() / script).is_file()})
@@ -433,21 +529,26 @@ def install_hooks(root: Path, *, shared: bool = False) -> dict:
                                "a Hive Planner source checkout")
     folder = scripts_dir().as_posix()
     python = _python()
-    added, kept = [], []
+    added, kept, repaired = [], [], []
     for event, (script, mode, extra) in HOOK_SCRIPTS.items():
         entries = hooks.setdefault(event, [])
         if not isinstance(entries, list):
             raise pager.PagerError(f"`hooks.{event}` in {path} is not a list; fix it by hand first")
+        for hook in _hooks_in(entries):
+            if any(_gone(a, script) for a in _args(hook)):
+                hook["args"] = [f"{folder}/{script}" if _gone(a, script) else a for a in _args(hook)]
+                repaired.append(event)
         if _has_script(entries, script, mode):
             kept.append(event)
             continue
         entries.append({"hooks": [{"type": "command", "command": python[0],
                                    "args": [*python[1:], f"{folder}/{script}", *mode, HOOK_HINT], **extra}]})
         added.append(event)
-    if added:
+    if added or repaired:
         path.parent.mkdir(parents=True, exist_ok=True)
         _replace_whole(path, (json.dumps(data, indent=2) + "\n").encode("utf-8"))  # Claude Code reads it
-    return {"settings": str(path), "added": added, "kept": kept}
+    return {"settings": str(path), "added": added, "kept": [e for e in kept if e not in repaired],
+            "repaired": repaired}
 
 
 def join_text(root: Path, result: dict, hooks: bool) -> str:
