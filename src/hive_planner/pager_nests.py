@@ -50,7 +50,8 @@ def _same_folder(a: Path | str, b: Path | str) -> bool:
 def _peer_view(root: Path, me: str, name: str, body: dict) -> dict:
     """What this Nest knows of one linked peer: reachable, its real name, and whether it links back."""
     peer_root = Path(body["root"])
-    view = {"nest": name, "root": body["root"], "reachable": False, "name_matches": False, "links_back": False}
+    view = {"nest": name, "root": body["root"], "reachable": False, "name_matches": False, "links_back": False,
+            "enabled": False, "handshake": False}
     if not (peer_root / pager.CONFIG_NAME).is_file():
         return view
     try:
@@ -58,15 +59,26 @@ def _peer_view(root: Path, me: str, name: str, body: dict) -> dict:
     except pager.PagerError as exc:
         return {**view, "error": str(exc)}
     back = theirs["nests"].get(me)
-    return {**view, "reachable": True, "name_matches": nest_name(peer_root, theirs) == name,
-            "links_back": bool(back) and _same_folder(back["root"], root)}
+    view.update(reachable=True, name_matches=nest_name(peer_root, theirs) == name,
+                links_back=bool(back) and _same_folder(back["root"], root), enabled=theirs["nest"]["enabled"])
+    view["handshake"] = view["name_matches"] and view["links_back"] and view["enabled"]  # R109
+    return view
+
+
+def handshake_gap(view: dict) -> str:
+    """Why a peer's handshake does not hold, in a few words (R110 Nest map); '' when it holds."""
+    for key, words in (("reachable", "not reachable"), ("name_matches", "name changed"),
+                       ("links_back", "no link back"), ("enabled", "switched off there")):
+        if not view.get(key):
+            return words
+    return ""
 
 
 def show(root: Path) -> dict:
     config = pager.load_config(root)
     me = nest_name(root, config)
     return {"nest": me, "root": str(Path(root).resolve()), "gateway": config["nest"]["gateway"],
-            "clusters": sorted(config["clusters"]),
+            "enabled": config["nest"]["enabled"], "clusters": sorted(config["clusters"]),
             "peers": [_peer_view(root, me, n, b) for n, b in sorted(config["nests"].items())]}
 
 
@@ -110,9 +122,12 @@ def unlink(root: Path, peer: str) -> dict:
 
 
 def configure(root: Path, *, name: str | None = None, gateway: str | None = None,
-              clear_gateway: bool = False) -> dict:
-    """Set this Nest's name or gateway. Renaming breaks peers' links until they link the new name."""
+              clear_gateway: bool = False, enabled: bool | None = None) -> dict:
+    """Set this Nest's name, gateway or communication switch (R109). Renaming breaks peers' links until they
+    link the new name."""
     def change(text: str) -> str:
+        if enabled is not None:
+            text = pager_onboard.set_key_text(text, "nest", "", "enabled", "true" if enabled else "false")
         if name is not None:
             text = pager_onboard.set_key_text(text, "nest", "", "name", json.dumps(pager._check_slot_name(name)))
         if clear_gateway:
@@ -139,7 +154,8 @@ def is_address(root: Path, address: str) -> bool:
     if ":" in address:
         return True
     cfg = pager.load_config(root)
-    return address in cfg["nests"] and address not in cfg["slots"] and address not in cfg["clusters"]
+    # a local name always wins: a slot, any of its aliases, or a cluster
+    return address in cfg["nests"] and address not in cfg["_names"] and address not in cfg["clusters"]
 
 
 def _note_sent(root: Path, rows: list[dict]) -> None:
@@ -196,6 +212,8 @@ def send(root: Path, address: str, sender: str, body: str, *, as_cluster: str | 
     config = pager.load_config(root)
     me = nest_name(root, config)
     peer, target = parse_address(address)
+    if not config["nest"]["enabled"]:
+        raise pager.PagerError("Nest communication is off in this repo; turn it on in Settings or `nest set --on`")
     link_row = config["nests"].get(peer)
     if link_row is None:
         raise pager.PagerError(f"no linked Nest {peer!r}; link it with `nest link {peer} <folder>`")
@@ -209,6 +227,8 @@ def send(root: Path, address: str, sender: str, body: str, *, as_cluster: str | 
     if not back or not _same_folder(back["root"], root):
         raise pager.PagerError(f"Nest {peer!r} does not take pages from {me!r}: it must link back "
                                f"(`nest link {me} {Path(root).resolve().as_posix()}` in that repo, or link --both)")
+    if not remote["nest"]["enabled"]:
+        raise pager.PagerError(f"Nest {peer!r} has Nest communication switched off")
     from_slot = pager.resolve_slot(config, sender)
     bound = pager.bound_slot()
     if bound and from_slot != bound:

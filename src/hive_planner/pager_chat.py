@@ -1,0 +1,349 @@
+"""hive-pager Messages (pager_system R111): the mailboxes read as text-message conversations for the end user.
+
+Every slot mailbox is append-only and a page's newest line holds its status, so one pass over the mailboxes
+gives each page once: its first line (when it was sent, its seq for read receipts) and its newest status. Copies
+of one group page (the same `cluster` batch tag) become one message with several recipients.
+
+Conversations:
+  cluster:<name>  a cluster's group chat: its group pages, and every page on a thread one of them started
+  dm:<a>|<b>      two slots paging each other directly (the operator is `You`)
+  nest:<peer>     pages that came in from another repo's Nest
+  alerts          escalations and closes the pager wrote to the operator
+The operator, the person at the launcher, sends with trust `human`: the launcher is its own confirmation."""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+from . import pager
+
+ME = pager.OPERATOR_SLOT
+MESSAGE_KINDS = ("page", "reply", "ping")
+ALERT_KINDS = ("escalation", "close")
+
+
+# --- reading ----------------------------------------------------------------------------------------------
+
+
+_HISTORY_NAME = re.compile(r"^(?P<slot>.+)-\d{4}-\d{2}$")
+
+
+def _history(root: Path) -> dict[str, list[Path]]:
+    """Each slot's compacted months (R105: prune moves old closed pages to history/<slot>-<YYYY-MM>.jsonl), so a
+    conversation keeps its older messages for as long as the pager keeps them (prune.history_days)."""
+    folder = pager.store_paths(root)["store"] / "history"
+    found: dict[str, list[Path]] = {}
+    for path in sorted(folder.glob("*.jsonl")) if folder.is_dir() else []:
+        match = _HISTORY_NAME.match(path.stem)
+        if match and match["slot"] != pager.ARCHIVE_SLOT:
+            found.setdefault(match["slot"], []).append(path)
+    return found
+
+
+_HISTORY_CACHE: dict[str, tuple[tuple[int, int], list[dict]]] = {}
+
+
+def _history_records(paths: list[Path]) -> list[dict]:
+    """The records of these history files. A file is parsed again only when its size or time changed: the
+    Messages window reads on every mailbox change, and months of history must not be parsed each time."""
+    records = []
+    for path in paths:
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        mark = (stat.st_size, stat.st_mtime_ns)
+        cached = _HISTORY_CACHE.get(str(path))
+        if cached is None or cached[0] != mark:
+            parsed = []
+            try:
+                lines = path.read_text(encoding="utf-8").splitlines()
+            except (OSError, UnicodeDecodeError):
+                lines = []
+            for line in lines:
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue  # a torn line in a history file: skip it, the rest still reads
+                if isinstance(rec, dict) and rec.get("id"):
+                    parsed.append(rec)
+            cached = _HISTORY_CACHE[str(path)] = (mark, parsed)
+        records.extend(cached[1])
+    return records
+
+
+def _mailboxes(root: Path) -> list[str]:
+    folder = pager.store_paths(root)["slots"]
+    live = {p.stem for p in folder.glob("*.jsonl")} if folder.is_dir() else set()
+    return sorted((live | set(_history(root))) - {pager.ARCHIVE_SLOT})
+
+
+def signature(root: Path) -> tuple:
+    """Changes whenever a mailbox, a read cursor or the config changes (the window redraws only then)."""
+    folder = pager.store_paths(root)["slots"]
+    marks = []
+    for path in sorted(folder.glob("*")) if folder.is_dir() else []:
+        if path.suffix in (".jsonl", ".cursor"):
+            try:
+                stat = path.stat()
+            except OSError:
+                continue
+            marks.append((path.name, stat.st_size, stat.st_mtime_ns))
+    try:
+        cfg = (root / pager.CONFIG_NAME).stat().st_mtime_ns
+    except OSError:
+        cfg = 0
+    return cfg, tuple(marks)
+
+
+def _copies(root: Path) -> list[dict]:
+    """Each page in each mailbox once: sent time and seq from its first line, status from its newest."""
+    copies = []
+    history = _history(root)
+    for slot in _mailboxes(root):
+        try:
+            live, _ = pager.read_slot(pager.slot_mailbox(root, slot))
+        except pager.PagerError:
+            live = []  # a corrupt mailbox is the pager's to report; the chat shows the rest
+        # older months first: a page compacted twice (a crash between the two writes) merges by id below
+        records = _history_records(history.get(slot, [])) + live
+        cursor = pager.read_cursor(root, slot)
+        first: dict[str, dict] = {}
+        last: dict[str, dict] = {}
+        for rec in records:
+            first.setdefault(rec["id"], rec)
+            last[rec["id"]] = rec
+        for page_id, head in first.items():
+            newest = last[page_id]
+            copies.append({"id": page_id, "mailbox": slot, "from": head.get("from"), "to": head.get("to"),
+                           "kind": head.get("kind"), "status": newest.get("status"), "ts": head.get("ts_utc"),
+                           "seq": head.get("seq", 0), "thread": head.get("thread") or page_id,
+                           "reply_to": head.get("reply_to"), "cluster": head.get("cluster"),
+                           "from_cluster": head.get("from_cluster"), "from_nest": head.get("from_nest"),
+                           "body": head.get("body") or "", "trust": head.get("trust"),
+                           "read": newest.get("status") == "acked" or cursor >= int(head.get("seq") or 0)})
+    return copies
+
+
+def _receipt(recipients: list[dict]) -> str:
+    """What the sender sees under its newest message (R111)."""
+    if any(r["status"] in ("cancelled", "blocked") for r in recipients):
+        return "Not delivered"
+    if all(r["read"] for r in recipients):
+        return "Read"
+    if all(r["status"] == "queued" for r in recipients):
+        return "Queued"
+    return "Delivered"
+
+
+def messages(root: Path) -> list[dict]:
+    """Every message once, oldest first, each with its conversation key."""
+    groups: dict[str, list[dict]] = {}
+    for copy in _copies(root):
+        key = f"batch:{copy['cluster']}" if copy["cluster"] else f"id:{copy['id']}"
+        groups.setdefault(key, []).append(copy)
+    out = []
+    for copies in groups.values():
+        head = min(copies, key=lambda c: (c["ts"] or "", c["seq"]))
+        recipients = [{"slot": c["to"], "status": c["status"], "read": c["read"], "id": c["id"]} for c in copies]
+        out.append({**{k: head[k] for k in ("id", "from", "kind", "ts", "thread", "reply_to", "from_cluster",
+                                            "from_nest", "body", "trust")},
+                    "cluster": head["cluster"].split("/", 1)[0] if head["cluster"] else None,
+                    "to": sorted({c["to"] for c in copies}), "recipients": recipients,
+                    "open": any(c["status"] in pager.SLOT_WORK_STATES for c in copies),
+                    "receipt": _receipt(recipients)})
+    out.sort(key=lambda m: (m["ts"] or "", m["id"]))
+    cluster_threads = {m["thread"]: m["cluster"] for m in out if m["cluster"]}
+    for m in out:
+        m["conv"] = _conv_of(m, cluster_threads)
+    return out
+
+
+def _conv_of(m: dict, cluster_threads: dict) -> str:
+    if m["kind"] in ALERT_KINDS or (m["from"] == ME and m["to"] == [ME]):
+        return "alerts"
+    if m["cluster"]:
+        return f"cluster:{m['cluster']}"
+    if m["thread"] in cluster_threads:
+        return f"cluster:{cluster_threads[m['thread']]}"
+    if m["from_nest"]:
+        return f"nest:{m['from_nest']}"
+    pair = sorted({m["from"], *m["to"]})
+    return "dm:" + "|".join(pair if len(pair) > 1 else pair * 2)
+
+
+# --- conversations ----------------------------------------------------------------------------------------
+
+
+def _name(config: dict, slot: str) -> str:
+    if slot == ME:
+        return "You"
+    body = config["slots"].get(slot) or {}
+    return body.get("display") or slot
+
+
+def conversations(root: Path) -> list[dict]:
+    """The list on the left: newest first, then every cluster that has no message yet."""
+    config = pager.load_config(root)
+    convs: dict[str, dict] = {}
+    for m in messages(root):
+        conv = convs.setdefault(m["conv"], {"key": m["conv"], "last_ts": None, "preview": "", "waiting": 0,
+                                            "count": 0})
+        conv["count"] += 1
+        conv["last_ts"] = m["ts"]
+        sender = _name(config, m["from"]) if not m["from_nest"] else f"{m['from']}@{m['from_nest']}"
+        conv["preview"] = f"{sender}: {m['body']}" if m["conv"].startswith("cluster:") else m["body"]
+        if ME in m["to"] and m["open"] and m["from"] != ME:
+            conv["waiting"] += 1
+    for name in config["clusters"]:
+        convs.setdefault(f"cluster:{name}", {"key": f"cluster:{name}", "last_ts": None, "preview": "",
+                                             "waiting": 0, "count": 0})
+    rows = [{**conv, **describe(config, conv["key"])} for conv in convs.values()]
+    rows.sort(key=lambda c: (c["last_ts"] is None, "" if c["last_ts"] is None else _neg(c["last_ts"]), c["title"]))
+    return rows
+
+
+def _neg(ts: str) -> str:
+    """Sort key that puts the newest ISO time first."""
+    return "".join(chr(0x10FFFF - ord(ch)) for ch in ts)
+
+
+def describe(config: dict, key: str) -> dict:
+    """Title, subtitle, members and whether (and where) the operator may send in this conversation."""
+    kind, _, rest = key.partition(":")
+    if kind == "cluster":
+        body = config["clusters"].get(rest)
+        members = body["expanded"] if body else []
+        flags = (" · silo" if body and body["silo"] else "") + (f" · gateway {body['gateway']}"
+                                                                   if body and body["gateway"] else "")
+        return {"kind": "cluster", "title": rest, "members": members,
+                "names": {s: _name(config, s) for s in members},
+                "subtitle": (", ".join(_name(config, s) for s in members) or "no members") + flags,
+                "target": rest if body else None,
+                "readonly": None if body else "This cluster no longer exists."}
+    if kind == "dm":
+        a, _, b = rest.partition("|")
+        b = b or a  # a malformed key names one slot: read it as that slot with itself
+        if ME in (a, b):
+            other = b if a == ME else a
+            known = other in config["slots"]
+            return {"kind": "dm", "title": _name(config, other), "members": [other],
+                    "subtitle": other if _name(config, other) != other else "agent",
+                    "target": other if known and other != ME else None,
+                    "readonly": None if known else "This agent is no longer on the pager."}
+        return {"kind": "dm", "title": f"{_name(config, a)} & {_name(config, b)}", "members": [a, b],
+                "subtitle": "two agents", "target": None,
+                "readonly": "Two agents' direct chat: you can read it, not write in it."}
+    if kind == "nest":
+        return {"kind": "nest", "title": f"Nest {rest}", "members": [], "subtitle": "another repo",
+                "target": None, "readonly": "Pages from another Nest are answered by its agents' gateway."}
+    if kind == "new":
+        target = rest
+        is_cluster = target in config["clusters"]
+        return {"kind": "cluster" if is_cluster else "dm", "title": target, "members": [],
+                "subtitle": "new message", "target": target, "readonly": None}
+    return {"kind": "alerts", "title": "Pager alerts", "members": [], "subtitle": "escalations and closes",
+            "target": None, "readonly": "Alerts come from the pager itself."}
+
+
+def conversation(root: Path, key: str) -> dict:
+    """One conversation, oldest message first, with who sent each and the receipt on the operator's newest."""
+    config = pager.load_config(root)
+    if key.startswith("new:"):
+        target = key[4:]
+        if target in pager.RESERVED:
+            raise pager.PagerError(f"{target!r} is the pager's own slot, not someone to message")
+        if target not in config["clusters"] and target not in config["_names"]:
+            raise pager.PagerError(f"there is no agent or cluster called {target!r}")
+        # an alias names the same agent: its chat is the slot's own one
+        key = f"cluster:{target}" if target in config["clusters"] else dm_key(config["_names"][target])
+    rows = [m for m in messages(root) if m["conv"] == key]
+    for m in rows:
+        m["mine"] = m["from"] == ME
+        m["sender"] = (f"{m['from']}@{m['from_nest']}" if m["from_nest"] else _name(config, m["from"]))
+        if m["from_cluster"]:
+            m["sender"] += f" (for {m['from_cluster']})"
+        m["system"] = m["conv"] == "alerts"
+    mine = [m for m in rows if m["mine"]]
+    for m in rows:
+        m["show_receipt"] = bool(mine) and m is mine[-1]
+    return {"key": key, **describe(config, key), "messages": rows}
+
+
+def dm_key(slot: str) -> str:
+    """The key of your (the operator's) private chat with one agent (R113)."""
+    return "dm:" + "|".join(sorted({ME, slot}))
+
+
+def only_member(chat: dict, member: str) -> dict:
+    """A cluster chat narrowed to one member (R113): what that member said, and what you sent to the cluster.
+    Nothing is changed in the pager; the receipt moves to your newest message still in view."""
+    # A page from another Nest names that Nest's slot, which may share a local member's name: not this member.
+    rows = [dict(m) for m in chat["messages"] if (m["from"] == member and not m["from_nest"]) or m["mine"]]
+    mine = [m for m in rows if m["mine"]]
+    for m in rows:
+        m["show_receipt"] = bool(mine) and m is mine[-1]
+    return {**chat, "messages": rows, "member": member}
+
+
+# --- sending ----------------------------------------------------------------------------------------------
+
+
+def send(root: Path, key: str, body: str) -> dict:
+    """Send as the operator into a conversation (R111): to its cluster or agent, on its thread, answering the
+    newest open page the operator received there."""
+    body = body.strip()
+    if not body:
+        raise pager.PagerError("type a message first")
+    chat = conversation(root, key)
+    if chat["readonly"] or not chat["target"]:
+        raise pager.PagerError(chat["readonly"] or "nobody to send to in this conversation")
+    rows = chat["messages"]
+    answer = next((m for m in reversed(rows) if ME in m["to"] and not m["mine"] and m["kind"] != "escalation"),
+                  None)
+    human = dict(trust="human", operator_confirm=True)
+    # A closed thread (R48) takes no more pages: writing in its chat starts a new thread, as a new text would.
+    # The hop limit guards against agents paging each other in a loop; a message from the person is the person
+    # in the loop, so at the limit it opens a fresh thread instead of being refused (and escalated to itself).
+    limit = pager.load_config(root)["timing"]["hop_limit"]
+
+    def spent(t: str | None) -> bool:
+        return bool(t) and (pager._closed(root, t) or pager._hops(root, t) >= limit - 1)
+
+    thread = rows[-1]["thread"] if rows else None
+    if spent(thread):
+        thread = None
+    if answer is not None and spent(answer["thread"]):
+        answer = None
+    if chat["kind"] == "cluster":
+        from . import pager_clusters
+
+        out = pager_clusters.page_cluster(root, chat["target"], ME, body, thread=thread, **human)
+        _settle(root, rows)
+        return {"conv": chat["key"], "records": out["records"], "skipped": out["skipped"]}
+    if answer is not None:
+        record = pager.page(root, chat["target"], ME, body, reply_to=next(
+            r["id"] for r in answer["recipients"] if r["slot"] == ME), **human)
+    else:
+        record = pager.page(root, chat["target"], ME, body, thread=thread, **human)
+    _settle(root, rows)
+    return {"conv": chat["key"], "records": [record], "skipped": []}
+
+
+_SETTLE_FROM = frozenset({"pending", "delivered", "overdue"})
+
+
+def _settle(root: Path, rows: list[dict]) -> list[str]:
+    """You answered in this chat: the pages it holds for you are handled (acked), so its waiting count clears
+    and the pager stops treating them as open (R111). Only your own mailbox is touched, page by page under its
+    lock; a page whose state already moved (acked, cancelled, escalated) is left as it is."""
+    settled = []
+    for m in rows:
+        if m["mine"] or ME not in m["to"] or not m["open"]:
+            continue
+        for r in m["recipients"]:
+            if r["slot"] == ME and pager._transition_if(root, ME, r["id"], _SETTLE_FROM, "acked", ack_by=None):
+                settled.append(r["id"])
+    return settled

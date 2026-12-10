@@ -8,7 +8,7 @@ MAX_GROUP_TITLE = 40
 
 # Actions added after an update go next to this existing action, so a saved
 # layout still shows them in the same group (not at the end of the last group).
-PLACEMENT_ANCHORS: dict[str, str] = {"install_browser_ext": "features"}
+PLACEMENT_ANCHORS: dict[str, str] = {"install_browser_ext": "features", "pager": "codespec"}
 
 HOME_ACTIONS: dict[str, dict[str, Any]] = {
     "ci_check": {
@@ -66,7 +66,11 @@ HOME_ACTIONS: dict[str, dict[str, Any]] = {
         "primary": False,
         "tooltip": "Open Controls on a CodeSpec block. CodeSpec codes a finished spec through Enable, Start, Handoff, Check, Accept, and Commit. Loop controls still opens the same tab.",
     },
-    "load_sources": {
+    "pager": {
+        "label": "Pager & clusters",
+        "primary": False,
+        "tooltip": "Open Controls at the pager: see which agents are active, group them into clusters, and see which other repos' Nests are linked.",
+    },    "load_sources": {
         "label": "Load Sources…",
         "primary": False,
         "tooltip": "Add PDF, text, or markdown files—or a public GitHub repository—for AI agents to reference while planning.",
@@ -129,7 +133,7 @@ DEFAULT_HOME_GROUPS: list[dict[str, Any]] = [
             "explore",
         ],
     },
-    {"id": "loops", "title": "Loops", "actions": ["loop_controls", "codespec"]},
+    {"id": "loops", "title": "Loops", "actions": ["loop_controls", "codespec", "pager"]},
     {"id": "sources", "title": "Sources", "actions": ["load_sources"]},
     {
         "id": "memory",

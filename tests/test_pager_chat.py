@@ -1,0 +1,443 @@
+"""hive-pager R111: the pager read as text-message conversations (src/hive_planner/pager_chat.py)."""
+
+from __future__ import annotations
+
+import datetime as dt
+import tkinter as tk
+from pathlib import Path
+
+import pytest
+
+from hive_planner import pager
+from hive_planner import pager_chat as chat
+from hive_planner import pager_clusters as clusters
+from hive_planner.launcher import messages_window as mw
+
+
+@pytest.fixture(autouse=True)
+def _no_session_env(monkeypatch):
+    for key in ("CLAUDE_CODE_SESSION_ID", "HIVE_PAGER_SESSION", "HIVE_PAGER_SLOT"):
+        monkeypatch.delenv(key, raising=False)
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> Path:
+    (tmp_path / pager.CONFIG_NAME).write_text(
+        '[slots.main]\ndisplay = "Main"\n[slots.dev]\n[slots.qa]\n', encoding="utf-8")
+    clusters.create(tmp_path, "core", members=["main", "dev", "qa"])
+    return tmp_path
+
+
+def test_a_group_page_is_one_message_in_the_cluster_chat(repo: Path):
+    out = clusters.page_cluster(repo, "core", "main", "standup in 5")
+    assert len(out["records"]) == 2  # dev and qa each hold a copy
+    convo = chat.conversation(repo, "cluster:core")
+    assert [m["body"] for m in convo["messages"]] == ["standup in 5"]
+    msg = convo["messages"][0]
+    assert msg["to"] == ["dev", "qa"] and msg["sender"] == "Main" and not msg["mine"]
+    assert convo["subtitle"] == "dev, Main, qa" and convo["target"] == "core" and convo["readonly"] is None
+
+
+def test_replies_on_a_cluster_thread_join_the_group_chat(repo: Path):
+    rec = clusters.page_cluster(repo, "core", "main", "who takes the bug?")["records"][0]
+    pager.page(repo, "main", rec["to"], "me", reply_to=rec["id"])
+    bodies = [m["body"] for m in chat.conversation(repo, "cluster:core")["messages"]]
+    assert bodies == ["who takes the bug?", "me"]
+    assert not any(c["key"].startswith("dm:") for c in chat.conversations(repo))
+
+
+def test_direct_pages_make_a_read_only_chat_between_two_agents(repo: Path):
+    pager.page(repo, "dev", "qa", "ready for review")
+    conv = next(c for c in chat.conversations(repo) if c["key"] == "dm:dev|qa")
+    assert conv["title"] == "dev & qa" and conv["readonly"] and conv["preview"] == "ready for review"
+    with pytest.raises(pager.PagerError, match="read it, not write"):
+        chat.send(repo, "dm:dev|qa", "hi")
+
+
+def test_the_operator_is_you_and_receipts_follow_the_cursor(repo: Path):
+    sent = chat.send(repo, "new:dev", "please run the tests")
+    rec = sent["records"][0]
+    assert rec["trust"] == "human" and rec["from"] == pager.OPERATOR_SLOT
+    convo = chat.conversation(repo, "dm:dev|operator")
+    msg = convo["messages"][-1]
+    assert msg["mine"] and msg["sender"] == "You" and msg["show_receipt"] and msg["receipt"] == "Delivered"
+    assert convo["title"] == "dev" and convo["target"] == "dev"
+    pager.wait(repo, "dev", 1)  # dev takes it: its cursor passes the page
+    assert chat.conversation(repo, "dm:dev|operator")["messages"][-1]["receipt"] == "Read"
+
+
+def test_sending_answers_the_newest_page_to_the_operator(repo: Path):
+    asked = pager.page(repo, pager.OPERATOR_SLOT, "dev", "may I push?")
+    conv = next(c for c in chat.conversations(repo) if c["key"] == "dm:dev|operator")
+    assert conv["waiting"] == 1
+    back = chat.send(repo, "dm:dev|operator", "yes")["records"][0]
+    assert back["reply_to"] == asked["id"] and back["thread"] == asked["thread"]
+
+
+def test_sending_into_a_cluster_chat_keeps_its_thread(repo: Path):
+    first = clusters.page_cluster(repo, "core", "main", "plan?")["records"][0]
+    out = chat.send(repo, "cluster:core", "go with plan B")
+    assert {r["to"] for r in out["records"]} == {"main", "dev", "qa"}
+    assert all(r["thread"] == first["thread"] for r in out["records"])
+    assert [m["body"] for m in chat.conversation(repo, "cluster:core")["messages"]] == ["plan?", "go with plan B"]
+
+
+def test_answering_in_a_chat_settles_its_waiting_pages_only(repo: Path):
+    """Review B1: a reply clears that chat's waiting count (the pages are acked), and only that chat's."""
+    pager.page(repo, pager.OPERATOR_SLOT, "dev", "q1")
+    pager.page(repo, pager.OPERATOR_SLOT, "dev", "q2")
+    pager.page(repo, pager.OPERATOR_SLOT, "qa", "elsewhere")
+    chat.send(repo, "dm:dev|operator", "yes to both")
+    waiting = {c["key"]: c["waiting"] for c in chat.conversations(repo)}
+    assert waiting["dm:dev|operator"] == 0 and waiting["dm:operator|qa"] == 1
+    states = {r["body"]: r["status"] for r in pager.read_slot(pager.slot_mailbox(repo, "operator"))[0]}
+    assert states == {"q1": "acked", "q2": "acked", "elsewhere": "pending"}
+    sent = chat.send(repo, "cluster:core", "status?")["records"][0]
+    pager.page(repo, pager.OPERATOR_SLOT, sent["to"], "fine", reply_to=sent["id"])
+    assert {c["key"]: c["waiting"] for c in chat.conversations(repo)}["cluster:core"] == 1
+    chat.send(repo, "cluster:core", "thanks")
+    assert {c["key"]: c["waiting"] for c in chat.conversations(repo)}["cluster:core"] == 0
+
+
+def test_a_member_filter_leaves_out_another_nests_agent_of_the_same_name(repo: Path):
+    """Review B2."""
+    convo = {"messages": [
+        {"from": "dev", "from_nest": None, "mine": False, "body": "local"},
+        {"from": "dev", "from_nest": "voice", "mine": False, "body": "remote"},
+    ]}
+    assert [m["body"] for m in chat.only_member(convo, "dev")["messages"]] == ["local"]
+
+
+@pytest.mark.parametrize("target, words", [("operator", "pager's own slot"), ("archive", "pager's own slot"),
+                                           ("nobody", "no agent or cluster")])
+def test_a_new_chat_with_a_reserved_or_unknown_name_is_refused_cleanly(repo: Path, target, words):
+    """Review B3: refused with a PagerError (shown in the window), never a crash."""
+    with pytest.raises(pager.PagerError, match=words):
+        chat.send(repo, f"new:{target}", "x")
+
+
+def test_compacted_pages_stay_in_the_chat(repo: Path):
+    """Review B5: prune moves old closed pages to history/; Messages still shows them, in order."""
+    from hive_planner import pager_prune
+
+    old = pager.page(repo, "qa", "dev", "last month")
+    pager.wait(repo, "qa", 1)
+    pager.ack(repo, "qa", old["seq"])
+    pager.page(repo, "qa", "dev", "today")  # the newest record always stays in the mailbox
+    moved = pager_prune._compact(repo, "qa", pager._now() + dt.timedelta(days=30), pager._now())
+    assert moved >= 1 and list((pager.store_paths(repo)["store"] / "history").glob("qa-*.jsonl"))
+    bodies = [m["body"] for m in chat.conversation(repo, "dm:dev|qa")["messages"]]
+    assert bodies == ["last month", "today"]
+
+
+def test_writing_after_a_thread_closed_starts_a_new_thread(repo: Path):
+    """Review B10: a closed thread never locks a chat."""
+    first = chat.send(repo, "cluster:core", "first")["records"][0]
+    pager.close_thread(repo, first["thread"])
+    again = chat.send(repo, "cluster:core", "after close")["records"]
+    assert again and again[0]["thread"] != first["thread"]
+    asked = pager.page(repo, pager.OPERATOR_SLOT, "dev", "q")
+    pager.close_thread(repo, asked["thread"])
+    back = chat.send(repo, "dm:dev|operator", "still here")["records"][0]
+    assert back["thread"] != asked["thread"] and back["reply_to"] is None
+    bodies = [m["body"] for m in chat.conversation(repo, "cluster:core")["messages"]]
+    assert bodies == ["first", "after close"]  # one chat, whatever threads it spans
+
+
+def test_a_long_chat_never_hits_the_hop_limit_for_the_person(repo: Path):
+    """Review B11: the hop limit stops agent loops, not a person texting a cluster for a while."""
+    limit = pager.load_config(repo)["timing"]["hop_limit"]
+    threads = set()
+    for i in range(limit + 5):
+        out = chat.send(repo, "cluster:core", f"message {i}")
+        threads.add(out["records"][0]["thread"])
+    assert len(threads) >= 2  # moved on to a fresh thread instead of being refused
+    assert not [m for m in chat.messages(repo) if m["conv"] == "alerts"]  # and nothing escalated
+    assert len(chat.conversation(repo, "cluster:core")["messages"]) == limit + 5
+
+
+def test_a_new_chat_by_alias_is_the_agents_own_chat(tmp_path: Path):
+    (tmp_path / pager.CONFIG_NAME).write_text('[slots.dev]\naliases = ["builder"]\n', encoding="utf-8")
+    assert chat.send(tmp_path, "new:builder", "hi")["conv"] == "dm:dev|operator"
+
+
+def test_empty_clusters_are_listed_and_blank_messages_refused(repo: Path):
+    clusters.create(repo, "ops")
+    keys = [c["key"] for c in chat.conversations(repo)]
+    assert "cluster:ops" in keys and "cluster:core" in keys
+    with pytest.raises(pager.PagerError, match="type a message"):
+        chat.send(repo, "cluster:ops", "   ")
+
+
+def test_conversations_are_newest_first(repo: Path):
+    pager.page(repo, "dev", "qa", "older")
+    clusters.page_cluster(repo, "core", "main", "newer")
+    keys = [c["key"] for c in chat.conversations(repo)]
+    assert keys.index("cluster:core") < keys.index("dm:dev|qa")
+
+
+def test_alerts_have_their_own_read_only_chat(repo: Path):
+    pager._escalate(repo, "dev missed a page")
+    convo = chat.conversation(repo, "alerts")
+    assert convo["messages"][0]["system"] and convo["readonly"]
+
+
+def test_signature_changes_with_a_new_page(repo: Path):
+    before = chat.signature(repo)
+    pager.page(repo, "dev", "qa", "x")
+    assert chat.signature(repo) != before
+
+
+# --- the window (launcher/messages_window.py) ----------------------------------------------------------------
+
+
+def test_time_lines_read_like_a_phone():
+    now = dt.datetime(2026, 12, 9, 18, 0).astimezone()
+    assert mw.separator_text(now.replace(hour=15, minute=41), now) == "Today 3:41 PM"
+    assert mw.separator_text(now - dt.timedelta(days=1), now).startswith("Yesterday ")
+    assert mw.separator_text(now - dt.timedelta(days=3), now).startswith("Sunday ")
+    assert mw.separator_text(now - dt.timedelta(days=30), now).startswith("Nov 9, 2026 at ")
+    assert mw.list_time(now - dt.timedelta(days=30), now) == "11/9/26"
+    assert mw.initials("dev & qa") == "DQ" and mw.initials("Planner") == "PL"
+
+
+def test_runs_group_one_senders_messages_and_break_after_fifteen_minutes():
+    t0 = dt.datetime(2026, 12, 9, 12, 0, tzinfo=dt.timezone.utc)
+    rows = [{"from": "a", "ts": (t0 + dt.timedelta(minutes=m)).isoformat()} for m in (0, 1, 30)]
+    rows.insert(2, {"from": "b", "ts": (t0 + dt.timedelta(minutes=2)).isoformat()})
+    marks = mw.layout_runs(rows)
+    assert [m["time_line"] for m in marks] == [True, False, False, True]
+    assert [(m["first"], m["last"]) for m in marks] == [(True, False), (False, True), (True, True), (True, True)]
+
+
+@pytest.fixture(scope="module")
+def tk_root():
+    from hive_planner.launcher import theme
+    from hive_planner.portable_runtime import clear_stale_tk_library_env
+
+    clear_stale_tk_library_env()
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip(f"no Tk: {exc}")
+    root.withdraw()
+    theme.apply_ttk_style(root)
+    yield root
+    root.destroy()
+
+
+def _bubbles(canvas: tk.Canvas, colour: str) -> int:
+    return sum(1 for i in canvas.find_all() if canvas.type(i) == "polygon" and canvas.itemcget(i, "fill") == colour
+               and canvas.itemcget(i, "smooth") not in ("0", "", "false"))
+
+
+def test_the_window_lists_chats_draws_bubbles_and_sends(tk_root, repo: Path):
+    clusters.page_cluster(repo, "core", "main", "status?")
+    pager.page(repo, pager.OPERATOR_SLOT, "dev", "may I push?")
+    win = mw.MessagesWindow(tk_root, lambda: repo)
+    try:
+        win.win.geometry("900x600")
+        win.win.update()
+        assert {c["key"] for c in win.convs} >= {"cluster:core", "dm:dev|operator"}
+        win.select("cluster:core")
+        win.win.update()
+        assert _bubbles(win.chat_canvas, mw.THEIRS) >= 1 and _bubbles(win.chat_canvas, mw.MINE) == 0
+        win._draft.set("all good, ship it")
+        win.on_send()
+        win.win.update()
+        assert win.chat["messages"][-1]["body"] == "all good, ship it" and win._draft.get() == ""
+        assert _bubbles(win.chat_canvas, mw.MINE) >= 1
+        texts = [win.chat_canvas.itemcget(i, "text") for i in win.chat_canvas.find_all()
+                 if win.chat_canvas.type(i) == "text"]
+        assert "Delivered" in texts and "Today " in " ".join(texts)
+        win.select("dm:dev|operator")
+        win._draft.set("yes")
+        win.on_send()
+        assert pager.load_config(repo) and win.chat["messages"][-1]["reply_to"]
+    finally:
+        win.win.destroy()
+
+
+def test_a_read_only_chat_hides_the_compose_bar(tk_root, repo: Path):
+    pager.page(repo, "dev", "qa", "between us")
+    win = mw.MessagesWindow(tk_root, lambda: repo)
+    try:
+        win.select("dm:dev|qa")
+        win.win.update()
+        assert not win.pill.winfo_ismapped() and "read it" in win.readonly_label.cget("text")
+    finally:
+        win.win.destroy()
+
+
+def test_touch_mode_scrolls_by_drag_and_sizes_for_a_finger(tk_root, repo: Path):
+    """R112: the Messages popup follows the launcher's touch mode."""
+    from hive_planner.launcher import theme
+
+    for i in range(30):
+        pager.page(repo, pager.OPERATOR_SLOT, "dev", f"line {i}")
+    theme.set_touch_mode(tk_root, True)
+    win = mw.MessagesWindow(tk_root, lambda: repo)
+    try:
+        win.win.geometry("700x420")
+        win.select("dm:dev|operator")
+        win.win.update()
+        assert int(win.pill.cget("height")) == 52
+        send = win.pill.find_withtag("send")[0]
+        x1, _, x2, _ = win.pill.coords(send)
+        assert x2 - x1 >= 42  # a finger-sized send button
+        win.chat_canvas.event_generate("<Enter>")
+        assert theme._target_for_widget(win.chat_canvas) is win.chat_canvas  # drag to scroll reaches the chat
+        win.list_canvas.event_generate("<Enter>")
+        assert theme._target_for_widget(win.list_canvas) is win.list_canvas
+        picked = win.current
+        theme._drag_scroll.dragging = True  # a finger drag ends over another row: nothing is picked
+        win._on_list_click(type("E", (), {"y": 80})())
+        assert win.current == picked
+    finally:
+        theme._drag_scroll.reset()
+        theme.set_touch_mode(tk_root, False)
+        win.win.destroy()
+
+
+def test_only_member_narrows_a_cluster_chat_and_dm_key_names_the_private_chat(repo: Path):
+    first = clusters.page_cluster(repo, "core", "main", "who is free?")["records"]
+    dev_copy = next(r for r in first if r["to"] == "dev")
+    pager.page(repo, "main", "dev", "I am", reply_to=dev_copy["id"])
+    chat.send(repo, "cluster:core", "thanks all")
+    convo = chat.conversation(repo, "cluster:core")
+    narrowed = chat.only_member(convo, "dev")
+    assert [m["body"] for m in narrowed["messages"]] == ["I am", "thanks all"]
+    assert narrowed["messages"][-1]["show_receipt"] and len(convo["messages"]) == 3  # the chat itself is kept
+    assert chat.dm_key("dev") == "dm:dev|operator" and chat.dm_key("qa") == "dm:operator|qa"
+
+
+def _tap_tag(canvas: tk.Canvas, tag: str, handler) -> None:
+    """Run a release handler as if the finger lifted over the first item carrying `tag`."""
+    item = canvas.find_withtag(tag)[0]
+    canvas.gettags = lambda which, _i=item, _c=canvas: tk.Canvas.gettags(_c, _i)
+    try:
+        handler()
+    finally:
+        del canvas.gettags
+
+
+def test_member_chips_filter_and_open_a_private_chat(tk_root, repo: Path):
+    """R113: one member of a cluster, on its own."""
+    first = clusters.page_cluster(repo, "core", "main", "who is free?")["records"]
+    pager.page(repo, "main", "dev", "I am", reply_to=next(r for r in first if r["to"] == "dev")["id"])
+    win = mw.MessagesWindow(tk_root, lambda: repo)
+    try:
+        win.win.geometry("900x600")
+        win.select("cluster:core")
+        win.win.update()
+        labels = [win.chips.itemcget(i, "text") for i in win.chips.find_all() if win.chips.type(i) == "text"]
+        assert labels == ["All", "dev", "Main", "qa"]  # display names, as in the header
+        _tap_tag(win.chips, "chip:dev", win._on_chip)
+        assert win.member == "dev"
+        bubbles = [win.chat_canvas.itemcget(i, "text") for i in win.chat_canvas.find_all()
+                   if win.chat_canvas.type(i) == "text" and win.chat_canvas.itemcget(i, "width") not in ("0", "")]
+        assert "I am" in bubbles and "who is free?" not in bubbles
+        win.win.update()
+        assert "Showing dev only" in win.readonly_label.cget("text") and win.pill.winfo_ismapped()
+        win.win.update()
+        _tap_tag(win.chips, "chip:private", win._on_chip)
+        assert win.current == "new:dev" and win.chat["target"] == "dev" and win.member is None
+        assert not win.chips.winfo_ismapped()  # no chips in a private chat
+        win._draft.set("just you")
+        win.on_send()
+        assert win.current == "dm:dev|operator"
+        win.select("cluster:core")
+        win.win.update()
+        _tap_tag(win.chat_canvas, "slot:dev", win._on_member_tap)  # tap dev's avatar in the group chat
+        assert win.current == "dm:dev|operator" and win.chat["messages"][-1]["body"] == "just you"
+    finally:
+        win.win.destroy()
+
+
+def test_switching_project_drops_the_last_projects_chat(tk_root, repo: Path, tmp_path: Path):
+    """Review B4: the window follows the launcher's active project."""
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / pager.CONFIG_NAME).write_text("[slots.ops]\n", encoding="utf-8")
+    clusters.create(other, "crew", members=["ops"])
+    roots = [repo]
+    win = mw.MessagesWindow(tk_root, lambda: roots[0])
+    try:
+        win.select("cluster:core")
+        roots[0] = other
+        win.reload()
+        assert win.current == "cluster:crew" and win.chat["title"] == "crew"
+    finally:
+        win.win.destroy()
+
+
+def test_member_chips_are_finger_sized_in_touch_mode(tk_root, repo: Path):
+    from hive_planner.launcher import theme
+
+    theme.set_touch_mode(tk_root, True)
+    win = mw.MessagesWindow(tk_root, lambda: repo)
+    try:
+        win.select("cluster:core")
+        win.win.update()
+        chip = win.chips.find_withtag("chip:dev")[0]
+        _, y1, _, y2 = win.chips.bbox(chip)
+        assert y2 - y1 >= 44
+        theme._drag_scroll.dragging = True
+        _tap_tag(win.chips, "chip:dev", win._on_chip)
+        assert win.member is None  # a drag that ends on a chip picks nothing
+    finally:
+        theme._drag_scroll.reset()
+        theme.set_touch_mode(tk_root, False)
+        win.win.destroy()
+
+
+def test_new_message_to_an_agent_starts_a_chat(tk_root, repo: Path):
+    win = mw.MessagesWindow(tk_root, lambda: repo)
+    try:
+        win._new_target.set("qa")
+        win._start_new()
+        assert win.current == "new:qa" and win.chat["target"] == "qa"
+        win._draft.set("hello qa")
+        win.on_send()
+        assert win.current == "dm:operator|qa" and win.chat["messages"][-1]["body"] == "hello qa"
+    finally:
+        win.win.destroy()
+
+
+def test_a_failed_read_is_tried_again_on_the_next_tick(tk_root, repo: Path, monkeypatch):
+    """Review: the window keeps no signature from a read that failed, so it does not stay stuck on the error."""
+    from hive_planner import pager_chat
+
+    real = pager_chat.conversations
+    calls = {"n": 0}
+
+    def flaky(root):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise pager.PagerError("config half written")
+        return real(root)
+
+    monkeypatch.setattr(pager_chat, "conversations", flaky)
+    win = mw.MessagesWindow(tk_root, lambda: repo)
+    try:
+        assert "half written" in win._error.get()
+        win.reload()
+        assert calls["n"] == 2 and win.convs and win._error.get() == ""
+    finally:
+        win.win.destroy()
+
+
+def test_the_not_delivered_note_survives_the_send(tk_root, repo: Path, monkeypatch):
+    """Review: select() clears old errors, so the note about this send is written after it, not wiped."""
+    from hive_planner import pager_chat
+
+    monkeypatch.setattr(pager_chat, "send", lambda root, key, text: {"conv": "cluster:core",
+                                                                     "skipped": [{"slot": "qa"}]})
+    win = mw.MessagesWindow(tk_root, lambda: repo)
+    try:
+        win.select("cluster:core")
+        win._draft.set("hello")
+        win.on_send()
+        assert win._error.get() == "Not delivered to: qa"
+    finally:
+        win.win.destroy()

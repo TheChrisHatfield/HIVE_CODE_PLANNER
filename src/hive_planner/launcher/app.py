@@ -2425,6 +2425,7 @@ class HivePlannerApp:
             "install_browser_ext": self._on_install_browser_extension,
             "loop_controls": self._on_open_loop_controls,
             "codespec": self._on_open_codespec,
+            "pager": self._on_open_pager,
             # Use the unified document loader for both Sources entry points.
             # The legacy source4s dialog does not expose GitHub repositories.
             "load_sources": self._on_load_cartridge,
@@ -2775,8 +2776,48 @@ class HivePlannerApp:
         self._alias_primary_controls_instance()
         self._refresh_controls_remove_buttons()
 
+        self._pager_card = self._pager_panel_for().build_controls(body)  # pager_system R110
         self._sync_controls_for_active()
         self._bind_page_wheel(body, canvas)
+
+    def _pager_root(self) -> Path | None:
+        """The active project folder for the pager cards, or None when none is linked."""
+        if not self.config.active_project:
+            return None
+        root = Path(self.config.active_project)
+        return root if root.is_dir() else None
+
+    def _pager_panel_for(self):
+        from hive_planner.launcher.pager_panel import PagerPanel
+
+        panel = getattr(self, "_pager_panel", None)
+        if panel is None:
+            panel = self._pager_panel = PagerPanel(self._pager_root, self._on_open_messages)
+        return panel
+
+    def _on_open_messages(self, key: str | None = None) -> None:
+        """The Controls pager card's `Messages…`: a popup with the pager as a text-message chat (R111)."""
+        from hive_planner.launcher.messages_window import open_messages
+
+        open_messages(self, key)
+
+    def _on_open_pager(self) -> None:
+        """Home `Pager & clusters`: the Controls tab, scrolled to the pager card (R110)."""
+        self._on_open_loop_controls()
+        card_ = getattr(self, "_pager_card", None)
+        canvas = getattr(self, "_controls_canvas", None)
+        if card_ is None or canvas is None:
+            return
+
+        def scroll() -> None:
+            try:
+                body_h = max(1, card_.master.winfo_height())
+                canvas.yview_moveto(card_.winfo_y() / body_h)
+            except tk.TclError:
+                pass
+
+        canvas.after_idle(scroll)
+        self._pager_panel_for().refresh(force=True)
 
     def _new_controls_instance_vars(self) -> dict:
         from hive_planner.bug_hunt import DEFAULT_ITERATIONS, DEFAULT_PAUSE_SECONDS
@@ -4051,6 +4092,8 @@ class HivePlannerApp:
             )
             if console_win.is_console_visible():
                 self.console_btn.config(text="Hide console")
+
+        self._pager_panel_for().build_settings(body)  # pager_system R110: the active project's pager options
 
         display = card(body)
         card_title(display, "Display")

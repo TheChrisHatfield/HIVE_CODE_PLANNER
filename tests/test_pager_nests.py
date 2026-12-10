@@ -14,9 +14,9 @@ from hive_planner import pager_nests as nests
 from hive_planner import pager_prune
 from hive_planner.pager_listen import listen
 
-PLANNER = ('[nest]\nname = "planner"\ngateway = "core"\n'
+PLANNER = ('[nest]\nname = "planner"\ngateway = "core"\nenabled = true\n'
            '[slots.main]\nsession = "s-main"\n[slots.dev]\n[slots.solo]\n')
-VOICE = ('[nest]\nname = "voice"\ngateway = "bots"\n'
+VOICE = ('[nest]\nname = "voice"\ngateway = "bots"\nenabled = true\n'
          '[slots.main]\n[slots.bot1]\nsession = "s-bot1"\n[slots.bot2]\n[slots.lone]\n')
 
 
@@ -99,9 +99,8 @@ def test_a_link_back_to_another_folder_is_not_trusted(two, tmp_path: Path):
     a, b = two
     fake = tmp_path / "impostor"
     fake.mkdir()
-    (fake / pager.CONFIG_NAME).write_text('[nest]\nname = "planner"\n[slots.x]\n', encoding="utf-8")
     (fake / pager.CONFIG_NAME).write_text(
-        f'[nest]\nname = "planner"\n[slots.x]\n[nests.voice]\nroot = "{b.as_posix()}"\n', encoding="utf-8")
+        f'[nest]\nname = "planner"\nenabled = true\n[slots.x]\n[nests.voice]\nroot = "{b.as_posix()}"\n', encoding="utf-8")
     with pytest.raises(pager.PagerError, match="does not take pages"):
         nests.send(fake, "voice:bots", "x", "pretending")
 
@@ -188,3 +187,42 @@ def test_prune_reports_unreachable_nests_and_trims_the_outbox(two):
     assert nests._outbox(a).read_text(encoding="utf-8") == ""
     (b / pager.CONFIG_NAME).unlink()
     assert pager_prune.plan(a, scope="safe")["unreachable_nests"] == ["voice"]
+
+
+def test_the_communication_switch_must_be_on_at_both_ends(two, capsys):
+    a, b = two
+    assert nests.show(a)["enabled"] and nests.show(a)["peers"][0]["handshake"]
+    nests.configure(b, enabled=False)
+    peer = nests.show(a)["peers"][0]
+    assert not peer["handshake"] and nests.handshake_gap(peer) == "switched off there"
+    with pytest.raises(pager.PagerError, match="switched off"):
+        nests.send(a, "voice:bots", "dev", "x")
+    assert pager.main(["--root", str(b), "nest", "set", "--on"]) == 0
+    capsys.readouterr()
+    nests.configure(a, enabled=False)
+    assert "enabled = false" in (a / pager.CONFIG_NAME).read_text(encoding="utf-8")
+    with pytest.raises(pager.PagerError, match="communication is off in this repo"):
+        nests.send(a, "voice:bots", "dev", "x")
+    (a / "pyproject.toml").write_text('[project]\nname = "scratch"\n', encoding="utf-8")
+    assert mcp_server._tool_pager_nest({"root": str(a), "action": "set", "enabled": True})["enabled"] is True
+    assert nests.send(a, "voice:bots", "dev", "back on")["records"][0]["to"] == "bot1"
+
+
+def test_a_local_alias_named_like_a_nest_stays_local(two):
+    """Review B9: an alias is a local name, and a local name wins over a linked Nest's name."""
+    a, b = two
+    text = (a / pager.CONFIG_NAME).read_text(encoding="utf-8").replace(
+        "[slots.solo]\n", '[slots.solo]\naliases = ["voice"]\n')
+    (a / pager.CONFIG_NAME).write_text(text, encoding="utf-8")
+    assert not nests.is_address(a, "voice") and nests.is_address(a, "voice:bots")
+
+
+def test_linking_does_not_switch_communication_on(tmp_path: Path):
+    a, b = tmp_path / "one", tmp_path / "two"
+    for folder, name in ((a, "one"), (b, "two")):
+        folder.mkdir()
+        (folder / pager.CONFIG_NAME).write_text(f'[nest]\nname = "{name}"\n[slots.x]\n', encoding="utf-8")
+    nests.link(a, "two", b, both=True)
+    assert nests.show(a)["enabled"] is False
+    with pytest.raises(pager.PagerError, match="off in this repo"):
+        nests.send(a, "two", "x", "hi")

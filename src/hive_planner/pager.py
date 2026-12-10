@@ -243,13 +243,18 @@ def _parse_nests(own: object, peers: object) -> tuple[dict, dict]:
     The name defaults to the repo folder's name (pager_nests.nest_name); the gateway, a cluster or slot that
     receives pages sent to the Nest as a whole, is checked when a page arrives, so a renamed cluster never
     makes the config unreadable."""
-    nest = {"name": None, "gateway": None}
+    nest = {"name": None, "gateway": None, "enabled": False}
     if own is not None:
         if not isinstance(own, dict):
             raise PagerError("nest must be a table")
         for key, value in own.items():
             if key not in nest:
-                raise PagerError(f"unknown nest key {key!r}; allowed: name, gateway")
+                raise PagerError(f"unknown nest key {key!r}; allowed: name, gateway, enabled")
+            if key == "enabled":  # R109: communication with other repos, off until switched on
+                if not isinstance(value, bool):
+                    raise PagerError("nest.enabled must be true or false")
+                nest[key] = value
+                continue
             if not isinstance(value, str):
                 raise PagerError(f"nest.{key} must be a string")
             nest[key] = _check_slot_name(value) if key == "name" else value
@@ -1826,6 +1831,9 @@ def main(argv: list[str] | None = None) -> int:
     n_set.add_argument("--name", default=None)
     n_set.add_argument("--gateway", default=None, help="cluster or slot that takes pages sent to the whole Nest")
     n_set.add_argument("--no-gateway", action="store_true")
+    n_onoff = n_set.add_mutually_exclusive_group()
+    n_onoff.add_argument("--on", action="store_true", help="turn Nest communication with other repos on (R109)")
+    n_onoff.add_argument("--off", action="store_true", help="turn it off")
     hooks_p = sub.add_parser("install-hooks", help="register the chat hooks once per project (R101)")
     hooks_p.add_argument("--shared", action="store_true", help=".claude/settings.json instead of settings.local.json")
     args = parser.parse_args(argv)
@@ -1837,11 +1845,10 @@ def main(argv: list[str] | None = None) -> int:
                 payload = nests.show(root)
                 if not args.json:
                     print(f"nest {payload['nest']}  gateway={payload['gateway'] or '-'}  "
-                          f"clusters={', '.join(payload['clusters']) or '-'}")
+                          f"clusters={', '.join(payload['clusters']) or '-'}  "
+                          f"communication={'on' if payload['enabled'] else 'off'}")
                     for peer in payload["peers"]:
-                        state = ("ok" if peer["reachable"] and peer["name_matches"] and peer["links_back"]
-                                 else "unreachable" if not peer["reachable"]
-                                 else "name differs" if not peer["name_matches"] else "does not link back")
+                        state = nests.handshake_gap(peer) or "ok"
                         print(f"  -> {peer['nest']:<16} {state:<18} {peer['root']}")
                     return EXIT_OK
             elif args.action == "link":
@@ -1849,7 +1856,8 @@ def main(argv: list[str] | None = None) -> int:
             elif args.action == "unlink":
                 payload = nests.unlink(root, args.peer)
             else:
-                payload = nests.configure(root, name=args.name, gateway=args.gateway, clear_gateway=args.no_gateway)
+                payload = nests.configure(root, name=args.name, gateway=args.gateway, clear_gateway=args.no_gateway,
+                                          enabled=True if args.on else False if args.off else None)
             _emit(args, True, payload)
             return EXIT_OK
         if args.command == "cluster":  # R106

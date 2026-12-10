@@ -1841,7 +1841,8 @@ def _tool_pager_nest(arguments: dict[str, Any]) -> dict[str, Any]:
         if action == "set":
             return pager_nests.configure(root, name=_optional_str(args.get("name")),
                                          gateway=_optional_str(args.get("gateway")),
-                                         clear_gateway=bool(args.get("clear_gateway")))
+                                         clear_gateway=bool(args.get("clear_gateway")),
+                                         enabled=args["enabled"] if isinstance(args.get("enabled"), bool) else None)
         raise pager.PagerError(f"unknown nest action {action!r}")
 
     return _pager_call(arguments, run)
@@ -1879,11 +1880,12 @@ TOOLS.extend([
                              "silo": {"type": "boolean"}, "gateway": {"type": "string"},
                              "clear_gateway": {"type": "boolean"}, "session": {"type": "string"}}, ["action"])},
     {"name": "pager_nest", "description": "This repo's Nest (all its clusters) and links to other repos' Nests. "
-                                          "action: show, link (peer, folder, both), unlink, set (name, gateway). "
+                                          "action: show, link (peer, folder, both), unlink, set (name, gateway, "
+                                          "enabled: Nest communication on or off). "
                                           "Page another Nest with pager_page to '<nest>:<cluster>'.",
      "inputSchema": _schema({"action": {"type": "string"}, "peer": {"type": "string"}, "folder": {"type": "string"},
                              "both": {"type": "boolean"}, "name": {"type": "string"}, "gateway": {"type": "string"},
-                             "clear_gateway": {"type": "boolean"}}, ["action"])},
+                             "clear_gateway": {"type": "boolean"}, "enabled": {"type": "boolean"}}, ["action"])},
     {"name": "pager_prune", "description": "Pager cleanup plan (stale bindings, retired slots, orphan files); "
                                            "apply=true carries it out.",
      "inputSchema": _schema({"apply": {"type": "boolean"}, "idle_days": {"type": "integer"}})},

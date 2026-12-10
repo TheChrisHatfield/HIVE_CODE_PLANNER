@@ -661,6 +661,12 @@ class _DragScroll:
 _drag_scroll = _DragScroll()
 
 
+def touch_dragging() -> bool:
+    """True while a finger press has become a scroll. A widget that acts on release checks this first, so a
+    drag that ends over a row or a canvas item does not also pick it (pager_system R112)."""
+    return _drag_scroll.dragging
+
+
 def _has_own_drag(widget: tk.Misc) -> bool:
     if widget.winfo_class() in _DRAG_OWNERS:
         return True

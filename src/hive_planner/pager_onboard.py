@@ -130,6 +130,32 @@ def _write_config(root: Path, text: str) -> dict:
     return config
 
 
+def set_options(root: Path, table: str, values: dict) -> dict:
+    """Set top-level options such as [onboard] self_join or [prune] auto (R110 Settings). Each value becomes a
+    TOML literal (None removes the key); the whole file is checked before it is replaced."""
+    with pager._slot_lock(root, _CONFIG_LOCK):
+        text = _read_text(root)
+        for key, value in values.items():
+            text = set_key_text(text, table, "", key, None if value is None else json.dumps(value))
+        return _write_config(root, text)
+
+
+def save_settings(root: Path, *, self_join: str, prune_auto: str, nest_enabled: bool,
+                  nest_name: str | None) -> dict:
+    """The launcher's Pager settings in one write (R110): all of them land, or none does. `nest_name` None keeps
+    the name, "" removes it (the Nest is then called after its folder)."""
+    if nest_name:
+        pager._check_slot_name(nest_name)
+    with pager._slot_lock(root, _CONFIG_LOCK):
+        text = _read_text(root)
+        text = set_key_text(text, "onboard", "", "self_join", json.dumps(self_join))
+        text = set_key_text(text, "prune", "", "auto", json.dumps(prune_auto))
+        text = set_key_text(text, "nest", "", "enabled", "true" if nest_enabled else "false")
+        if nest_name is not None:
+            text = set_key_text(text, "nest", "", "name", json.dumps(nest_name) if nest_name else None)
+        return _write_config(root, text)  # checked whole before the file is replaced
+
+
 def _read_text(root: Path) -> str:
     path = root / pager.CONFIG_NAME
     try:
