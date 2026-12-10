@@ -47,11 +47,13 @@ R13 corrects where the queue points, in the same module and hook path. `bug_like
 
 R14 changes how place attention learns and how much it counts, in the same rebuild, draw, and discard loop. `rebuild_place` keys a vote by the folder the file sits in, measures it against the repo's own bug rate, decays it by 0.97, and holds the mean to −1 through 1 with no floor at 0. A saved place value is a prior, not an offset. `rank_queue_score` adds the place draw times 8 outside the activity squash. The six weights and trust are unchanged: a frozen-block check on this repo's rows found no update rule that made the six weights rank better than their seed. `place-local.json` carries a version mark so first-folder values are not read at the new grain. Outcome rows store `change`.
 
+R15 makes the rest of the chain behave the same way. Trust is the second rate posterior through the same `_rebuild_rate`: it votes only on rows that carried a finding, is measured against the repo's bug rate, is signed, and starts at a mild prior of 0.25. The trust and place bells are the standard error of a rate (`_rate_spread`), the surprise scale is the excess of recent empties over the log's own share, and `ROW_DECAY` is 0.97 so the six mean moves less between passes than its own draw width. A closed-window record whose trust was written under the R9 rule keeps its slopes and reads its trust as the seed.
+
 ## File targets
 
 | File | Change |
 |------|--------|
-| `src/hive_planner/bug_hunt.py` | R10 scoring plus R12 detection integration, candidate qualification, coverage bonus, and persistence; R13 likelihood terms, change weights, fingerprints, settled order, and hit lines; R14 place folder, place vote and mean, place step, place file mark, and `change` on outcome rows |
+| `src/hive_planner/bug_hunt.py` | R10 scoring plus R12 detection integration, candidate qualification, coverage bonus, and persistence; R13 likelihood terms, change weights, fingerprints, settled order, and hit lines; R14 place folder, place vote and mean, place step, place file mark, and `change` on outcome rows; R15 trust as a rate posterior, rate draw widths, excess-empty surprise, decay 0.97 |
 | `src/hive_planner/bug_hunt_continue.py` | direct override, recovery state, and validated R12 coverage handoff; R13 change candidates and focus note |
 | `src/hive_planner/sandbox_rank_detect.py`, `scripts/sandbox_rank_detect.py` | R13 fix-commit subject match |
 | `src/hive_planner/contract_adaptation.py` | R13 annotation scan over a given file list, and a pruned walk when called alone |

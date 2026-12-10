@@ -187,8 +187,8 @@ def test_rebuild_mean_uses_seed_decay_and_both_positive_outcomes() -> None:
     hop = {"signals": [0, 0, 1, 0, 0, 0], "outcome": "committed"}
     newer_mean, evidence = rebuild_mean([hop, {**row, "outcome": "committed"}])
     older_mean, _older_evidence = rebuild_mean([{**row, "outcome": "committed"}, hop])
-    # Newest voted row has weight 1 and the older row has weight 0.9.
-    assert newer_mean[1] - older_mean[1] == pytest.approx(0.1 / (2.0 + 1.9))
+    # Newest voted row has weight 1 and the older row has weight 0.97 (R15).
+    assert newer_mean[1] - older_mean[1] == pytest.approx(0.03 / (2.0 + 1.97))
     assert evidence > 2.0
 
 
@@ -1030,11 +1030,14 @@ def test_rank_queue_score_mixes_trust_and_place_not_a_fixed_bonus() -> None:
     from hive_planner.bug_hunt import PLACE_STEP, rank_queue_score, rebuild_mean, score_signals
 
     six = score_signals([0, 1, 0, 0, 0, 0])
+    from hive_planner.bug_hunt import TRUST_STEP
+
     assert rank_queue_score(six, 0) == six
-    assert rank_queue_score(six, 1, trust_draw=2.0) == six + 2.0
-    assert rank_queue_score(six, 4, trust_draw=2.0) == six + 2.0
+    # The trust draw is held to [-1, 1] and multiplied by the trust step (R15).
+    assert rank_queue_score(six, 1, trust_draw=0.5) == pytest.approx(six + 0.5 * TRUST_STEP)
+    assert rank_queue_score(six, 4, trust_draw=2.0) == pytest.approx(six + TRUST_STEP)
     assert rank_queue_score(six, 1, trust_draw=-3.0, place_draw=0.5) == pytest.approx(
-        six - 3.0 + 0.5 * PLACE_STEP
+        six - TRUST_STEP + 0.5 * PLACE_STEP
     )
     assert rank_queue_score(six, 0, trust_draw=9.0, place_draw=1.0) == pytest.approx(six + PLACE_STEP)
     assert rank_queue_score(six, True, trust_draw=2.0) == six
@@ -1043,7 +1046,9 @@ def test_rank_queue_score_mixes_trust_and_place_not_a_fixed_bonus() -> None:
     )
     assert len(mean) == 6
     assert evidence > 0
-    assert rank_queue_score(six, 1, trust_draw="bad", place_draw=1.0) == 0.0
+    # An unusable trust draw adds nothing; the rest of the score stands.
+    assert rank_queue_score(six, 1, trust_draw="bad", place_draw=1.0) == pytest.approx(six + PLACE_STEP)
+    assert rank_queue_score("bad", 1, trust_draw=1.0, place_draw=1.0) == 0.0
 
 
 def test_exploration_bonus_is_bounded_and_loses_coverage_novelty() -> None:
@@ -1269,7 +1274,7 @@ def test_draw_width_stays_finite_on_bad_evidence() -> None:
 
 
 def test_rebuild_mean_falls_back_when_slot_is_non_finite() -> None:
-    from hive_planner.bug_hunt import INITIAL_SLOPES, rebuild_mean, rebuild_scalar_mean
+    from hive_planner.bug_hunt import INITIAL_SLOPES, rebuild_mean, rebuild_trust
 
     huge = {
         "outcome": "committed",
@@ -1280,11 +1285,7 @@ def test_rebuild_mean_falls_back_when_slot_is_non_finite() -> None:
     mean, evidence = rebuild_mean([huge, huge, huge])
     assert mean == INITIAL_SLOPES
     assert evidence > 0.0
-    trust, _mass = rebuild_scalar_mean(
-        [{"outcome": "committed", "findings": 1}],
-        float("inf"),
-        lambda row: True,
-    )
+    trust, _mass = rebuild_trust([{"outcome": "committed", "findings": 1}], seed=float("inf"))
     assert math.isfinite(trust)
 
 
@@ -1306,10 +1307,9 @@ def test_rebuild_mean_preserves_supplied_seed_on_non_finite_update() -> None:
 
 
 def test_bool_score_is_not_a_ranking_disagreement() -> None:
-    from hive_planner.bug_hunt import _finite_score, _surprise_score, queue_sort_key, surprise_scale
+    from hive_planner.bug_hunt import _finite_score, queue_sort_key, surprise_scale
 
     assert _finite_score(True) == 0.0
-    assert _surprise_score({"score": True}) is None
     assert surprise_scale([{"outcome": "empty", "score": True}]) == 1.0
     assert queue_sort_key({"file": "a.py", "score": True, "findings": 0, "lines": 1})[0] == -0.0
 
@@ -1484,14 +1484,13 @@ def test_score_signals_overflow_is_value_error() -> None:
 
 
 def test_finite_score_overflow_is_zero() -> None:
-    from hive_planner.bug_hunt import _finite_score, _surprise_score, queue_sort_key
+    from hive_planner.bug_hunt import _finite_score, queue_sort_key
 
     class Huge:
         def __float__(self) -> float:
             raise OverflowError
 
     assert _finite_score(Huge()) == 0.0
-    assert _surprise_score({"score": Huge()}) is None
     assert queue_sort_key({"file": "a.py", "score": Huge()}) == (-0.0, 0, 0, "a.py")
 
 
@@ -1585,7 +1584,9 @@ def test_load_rank_rows_skips_nan_findings_and_memory_error(
     rows = load_rank_rows(path)
     assert len(rows) == 2
     mean, _evidence = rebuild_trust(rows)
-    assert mean == pytest.approx(TRUST_SEED + 1.0 / 3.0)
+    # One of two voted rows found a bug: base (1 + 1) / (2 + 2). The seed is a
+    # prior worth two votes; one vote of 1 - base joins it over 2 + 1.
+    assert mean == pytest.approx((TRUST_SEED * 2.0 + 0.5) / 3.0)
 
     def _boom(_text: str, *args: object, **kwargs: object):
         raise MemoryError("line too large")
@@ -1775,9 +1776,32 @@ def test_rebuild_trust_falls_after_empty_on_finding() -> None:
         {"file": "src/d.py", "findings": 1, "outcome": "skipped"},
     ]
     mean, _evidence = rebuild_trust(rows)
+    # Three voted rows, none a bug: base (0 + 1) / (3 + 2). Two finding empties vote -base each.
+    base = 1.0 / 5.0
+    assert mean == pytest.approx((TRUST_SEED * 2.0 - base * (1.0 + 0.97)) / (2.0 + 1.0 + 0.97))
     assert mean < TRUST_SEED
     skipped_only = rebuild_trust([{"file": "src/a.py", "findings": 1, "outcome": "skipped"}])[0]
     assert skipped_only == pytest.approx(TRUST_SEED)
+    # Finding files that find bugs at the repo's rate leave trust at 0.
+    even = [
+        {"file": "a.py", "findings": 1, "outcome": "committed"},
+        {"file": "b.py", "findings": 1, "outcome": "empty"},
+        {"file": "c.py", "findings": 0, "outcome": "committed"},
+        {"file": "d.py", "findings": 0, "outcome": "empty"},
+    ]
+    # The prior fades toward 0; nothing pushes it either way.
+    assert 0.0 <= rebuild_trust(even)[0] < TRUST_SEED
+    # Finding files that find bugs when the rest do not push trust up, and stay in range.
+    good = [
+        *[{"file": f"f{i}.py", "findings": 1, "outcome": "committed"} for i in range(10)],
+        *[{"file": f"g{i}.py", "findings": 0, "outcome": "empty"} for i in range(10)],
+    ]
+    assert 0.25 < rebuild_trust(good)[0] <= 1.0
+    bad = [{**row, "outcome": "empty" if row["outcome"] == "committed" else "committed"} for row in good]
+    assert -1.0 <= rebuild_trust(bad)[0] < -0.25
+    # A saved value is a prior, not an offset: the same record on top of itself does not double.
+    carried = rebuild_trust(good, seed=rebuild_trust(good)[0])[0]
+    assert carried <= 1.0 and carried - rebuild_trust(good)[0] < 0.2
 
 
 def test_empty_confidence_scales_negative_learning() -> None:
@@ -1856,7 +1880,7 @@ def test_recovery_hook_appends_before_state_and_prefers_new_folder(tmp_path: Pat
 
 
 def test_rebuild_place_takes_an_empty_folder_below_zero() -> None:
-    from hive_planner.bug_hunt import PLACE_DECAY, PLACE_SEED, rebuild_place
+    from hive_planner.bug_hunt import PLACE_SEED, ROW_DECAY, rebuild_place
 
     rows = [
         {"file": "src/a.py", "outcome": "empty"},
@@ -1868,7 +1892,7 @@ def test_rebuild_place_takes_an_empty_folder_below_zero() -> None:
     unused_mean, unused_ev = rebuild_place(rows, "lib")
     # One bug row in three, with one imaginary row each way: (1 + 1) / (3 + 2).
     base = 2.0 / 5.0
-    assert src_mean == pytest.approx(-base * (1.0 + PLACE_DECAY) / (2.0 + 1.0 + PLACE_DECAY))
+    assert src_mean == pytest.approx(-base * (1.0 + ROW_DECAY) / (2.0 + 1.0 + ROW_DECAY))
     assert src_ev != pytest.approx(20.0)
     assert tests_mean == pytest.approx((1.0 - base) / 3.0)
     assert unused_mean == pytest.approx(PLACE_SEED)
@@ -1968,8 +1992,8 @@ def test_place_term_sits_outside_the_squash_and_is_bounded() -> None:
     assert rank_queue_score(100.0, 0, 0.0, -40.0, 2.0) == pytest.approx(flat - PLACE_STEP)
     for bad in (float("nan"), float("inf"), "x", None, True):
         assert rank_queue_score(100.0, 0, 0.0, bad, 2.0) == pytest.approx(flat)
-    # An unusable trust draw leaves only the fixed term.
-    assert rank_queue_score(1.0, 1, "bad", 1.0, 2.0) == 2.0
+    # An unusable six score leaves only the fixed term.
+    assert rank_queue_score("bad", 1, 1.0, 1.0, 2.0) == 2.0
 
 
 def test_a_barren_folder_falls_behind_and_a_new_folder_is_not_punished(tmp_path: Path) -> None:
@@ -2009,13 +2033,15 @@ def test_a_barren_folder_falls_behind_and_a_new_folder_is_not_punished(tmp_path:
         last[queue[-1]["file"]] += 1
         for item in queue:
             assert -8.0 <= item["attribution"]["place"] <= 8.0
-    # Three files that differ only in their folder's record.
+    # Three files that differ only in their folder's record. The folder with
+    # no record sits at the repo's average: never punished, rarely first.
     assert last["bad/next.py"] >= 30
     assert first["bad/next.py"] <= 2
-    assert first["good/next.py"] > first["fresh/next.py"] > 0
+    assert first["good/next.py"] >= 30
+    assert last["fresh/next.py"] <= 5
 
 
-def test_recent_misses_widen_the_trust_bell_and_not_the_place_bell(
+def test_a_cold_streak_widens_the_trust_bell_and_not_the_place_bell(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import json
@@ -2035,9 +2061,12 @@ def test_recent_misses_widen_the_trust_bell_and_not_the_place_bell(
         "reverted": 0,
         "split_stores": 0,
     }
-    # Ten empties on positive scores: every recent row is a miss.
+    # Ten bugs, then ten empties: the recent empty share is 1.0 against 0.5 overall.
     rows = [
-        {"file": f"src/f{i}.py", "signals": signals, "scenario": "s", "outcome": "empty", "findings": 1, "score": 3.0}
+        {"file": f"src/f{i}.py", "signals": signals, "scenario": "s", "outcome": "committed", "findings": 1, "score": 3.0}
+        for i in range(10)
+    ] + [
+        {"file": f"src/g{i}.py", "signals": signals, "scenario": "s", "outcome": "empty", "findings": 1, "score": 3.0}
         for i in range(10)
     ]
     log = tmp_path / RANK_ROWS_REL
@@ -2052,8 +2081,10 @@ def test_recent_misses_widen_the_trust_bell_and_not_the_place_bell(
 
     monkeypatch.setattr(bug_hunt, "thompson_scalar", spy)
     advance_rank_pass(tmp_path, fresh=True, rng=random.Random(3), files=[target], history=({}, set()))
-    # First call is trust, then one call per folder in the queue.
-    assert widths == [2.0, 1.0]
+    # First call is trust, then one call per folder in the queue. Both are
+    # rates, so both carry the rate spread sqrt(0.5 x 0.5); only trust is
+    # widened by the 1.5 surprise scale (R15).
+    assert widths == pytest.approx([1.5 * 0.5, 0.5])
 
 
 def test_outcome_row_keeps_the_change_weight(tmp_path: Path) -> None:
@@ -2098,30 +2129,26 @@ def test_outcome_row_keeps_the_change_weight(tmp_path: Path) -> None:
     assert rows[1]["file"] == "src/b.py" and "change" not in rows[1]
 
 
-def test_surprise_scale_widens_on_mismatch_and_on_rows_without_findings() -> None:
+def test_surprise_scale_is_the_excess_of_recent_empties_over_the_record() -> None:
     from hive_planner.bug_hunt import surprise_scale
 
     assert surprise_scale([]) == 1.0
-    missing = [{"outcome": "empty"}, {"outcome": "committed"}]
-    assert surprise_scale(missing) == pytest.approx(2.0)
-    stored = [
-        {"outcome": "empty", "findings": 0},
-        {"outcome": "committed", "findings": 0},
-    ]
-    assert surprise_scale(stored) == 1.0
-    matched = [
-        {"outcome": "committed", "score": 2.0},
-        {"outcome": "empty", "score": -1.0},
-    ]
-    assert surprise_scale(matched) == 1.0
-    missed = [
-        {"outcome": "empty", "score": 4.0},
-        {"outcome": "committed", "score": -1.0},
-    ]
-    assert surprise_scale(missed) == pytest.approx(2.0)
-    skipped = [{"outcome": "skipped", "score": 9.0}, {"outcome": "empty", "score": 1.0}]
-    assert surprise_scale(skipped) == pytest.approx(2.0)
-    assert surprise_scale([{"outcome": "committed", "score": False}]) == 1.0
+    # A short log is its own record: no excess.
+    assert surprise_scale([{"outcome": "empty"}, {"outcome": "committed"}]) == 1.0
+    assert surprise_scale([{"outcome": "empty"}] * 30) == 1.0
+    assert surprise_scale([{"outcome": "committed"}] * 30) == 1.0
+    # Ten bugs then ten empties: recent share 1.0 against 0.5 overall.
+    cold = [{"outcome": "committed"}] * 10 + [{"outcome": "empty"}] * 10
+    assert surprise_scale(cold) == pytest.approx(1.5)
+    # The other way round is not a surprise.
+    warm = [{"outcome": "empty"}] * 10 + [{"outcome": "committed"}] * 10
+    assert surprise_scale(warm) == 1.0
+    # Only the last ten voted rows are recent; skipped and stopped rows are not voted.
+    streak = [{"outcome": "committed"}] * 30 + [{"outcome": "empty"}] * 5 + [{"outcome": "skipped", "score": 9.0}] * 5
+    assert surprise_scale(streak) == pytest.approx(1.0 + (0.5 - 5.0 / 35.0))
+    # A stored score plays no part.
+    assert surprise_scale([{"outcome": "empty", "score": 4.0}, {"outcome": "committed", "score": -1.0}]) == 1.0
+    assert surprise_scale([{"outcome": "committed", "score": False}, "junk", None]) == 1.0
 
 
 def test_negative_trust_draw_puts_a_finding_file_behind(tmp_path: Path) -> None:
@@ -2266,17 +2293,24 @@ def test_stop_without_outcome_appends_row_and_spares_queue_head(tmp_path: Path) 
     assert load_rank_rows(tmp_path / RANK_ROWS_REL)[-1]["file"] == "src/held.py"
 
 
-def test_legacy_rows_without_findings_move_trust() -> None:
+def test_rows_without_a_findings_key_do_not_move_trust() -> None:
+    """A row with no detector result says nothing about the detector (R15)."""
     from hive_planner.bug_hunt import TRUST_SEED, rebuild_trust
 
     legacy_mean, legacy_ev = rebuild_trust([{"file": "src/a.py", "outcome": "empty"}])
-    assert legacy_mean < TRUST_SEED
-    assert legacy_ev != pytest.approx(20.0)
+    assert legacy_mean == pytest.approx(TRUST_SEED)
+    assert legacy_ev == pytest.approx(20.0)
     held_mean, held_ev = rebuild_trust(
         [{"file": "src/a.py", "findings": 0, "outcome": "empty"}]
     )
     assert held_mean == pytest.approx(TRUST_SEED)
     assert held_ev == pytest.approx(20.0)
+    # Those rows still set the base rate the finding rows are measured against.
+    rows = [
+        *[{"file": f"src/n{i}.py", "outcome": "empty"} for i in range(20)],
+        {"file": "src/f.py", "findings": 2, "outcome": "committed"},
+    ]
+    assert rebuild_trust(rows)[0] > 0.3
 
 
 def test_rank_pass_draws_trust_as_well_as_six_slopes(tmp_path: Path) -> None:
@@ -2287,7 +2321,9 @@ def test_rank_pass_draws_trust_as_well_as_six_slopes(tmp_path: Path) -> None:
     result = rank_pass(rows, rng=random.Random(0))
     assert len(result["draw"]) == 6
     assert math.isfinite(float(result["trust_draw"]))
-    assert result["trust_mean"] == pytest.approx(1.0)
+    from hive_planner.bug_hunt import TRUST_SEED
+
+    assert result["trust_mean"] == pytest.approx(TRUST_SEED)
 
 
 def test_opened_persists_when_queue_rewrite_fails(
@@ -2571,6 +2607,8 @@ def test_window_closes_at_200_archives_and_commits(tmp_path: Path) -> None:
     saved = json.loads((repo / SLOPE_WINDOWS_REL).read_text(encoding="utf-8"))
     assert saved["closed"][0]["id"] == window_id
     assert saved["closed"][0]["cycles"] == 200
+    assert saved["closed"][0]["trust_version"] == 2
+    assert -1.0 <= saved["closed"][0]["trust"] <= 1.0
     assert "place" not in saved["closed"][0]
     assert saved["open"]["id"] != window_id
     assert saved["open"]["count"] == 0
@@ -2600,13 +2638,11 @@ def test_donor_uses_first_committed_archive_and_fix_skips_it(tmp_path: Path) -> 
         commit_isolated_fix,
     )
 
-    def archive(slopes: list[float], trust: float, cycles: int = 200) -> dict:
-        return {
-            "open": {"id": "w-open", "count": 0},
-            "closed": [
-                {"id": "w-closed", "cycles": cycles, "slopes": slopes, "trust": trust}
-            ],
-        }
+    def archive(slopes: list[float], trust: float, cycles: int = 200, marked: bool = True) -> dict:
+        record = {"id": "w-closed", "cycles": cycles, "slopes": slopes, "trust": trust}
+        if marked:
+            record["trust_version"] = 2
+        return {"open": {"id": "w-open", "count": 0}, "closed": [record]}
 
     def commit_archive(repo: Path, payload: dict) -> None:
         path = repo / SLOPE_WINDOWS_REL
@@ -2624,7 +2660,7 @@ def test_donor_uses_first_committed_archive_and_fix_skips_it(tmp_path: Path) -> 
     donor = _git_repo(donor_root)
     weak = _git_repo(weak_root)
     borrower = _git_repo(borrower_root)
-    good = archive([1, 4, 1, -0.1, 0, 0], 2.0)
+    good = archive([1, 4, 1, -0.1, 0, 0], 0.4)
     commit_archive(donor, good)
     (donor / SLOPE_WINDOWS_REL).write_text(
         json.dumps(archive([9, 9, 9, -0.1, 9, 9], 9.0)),
@@ -2648,10 +2684,17 @@ def test_donor_uses_first_committed_archive_and_fix_skips_it(tmp_path: Path) -> 
     )
     slopes, trust = _learning_offsets(borrower, empty)
     assert slopes[1] == pytest.approx(4.0)
-    assert trust == pytest.approx(2.0)
+    assert trust == pytest.approx(0.4)
     own = archive([1, 2, 1, -0.1, 0, 0], 1.0)
     held, _held_trust = _learning_offsets(borrower, own)
     assert held[1] == pytest.approx(2.0)
+    # A record from the R9 trust rule keeps its slopes; its trust reads as the
+    # seed, whether it is out of the new range or, as 0.9 would be, inside it.
+    for old_trust_value, marked in ((1.7, True), (0.9, False), (1.0, False)):
+        old_rule = archive([1, 3, 1, -0.1, 0, 0], old_trust_value, marked=marked)
+        old_slopes, old_trust = _learning_offsets(borrower, old_rule)
+        assert old_slopes[1] == pytest.approx(3.0)
+        assert old_trust == pytest.approx(TRUST_SEED)
     app = borrower / "src" / "app.py"
     app.parent.mkdir(parents=True)
     app.write_text("before\n", encoding="utf-8")
@@ -2848,7 +2891,8 @@ def test_unusable_own_closed_still_takes_a_donor(tmp_path: Path) -> None:
                         "id": "w-closed",
                         "cycles": 200,
                         "slopes": [1, 4, 1, -0.1, 0, 0],
-                        "trust": 2.0,
+                        "trust": -0.3,
+                        "trust_version": 2,
                     }
                 ],
             }
@@ -2875,7 +2919,7 @@ def test_unusable_own_closed_still_takes_a_donor(tmp_path: Path) -> None:
     }
     slopes, trust = _learning_offsets(borrower, junk)
     assert slopes[1] == pytest.approx(4.0)
-    assert trust == pytest.approx(2.0)
+    assert trust == pytest.approx(-0.3)
 
 
 def test_late_row_opens_a_new_window(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -3247,7 +3291,7 @@ def test_prompt_keeps_the_loop_moving() -> None:
     assert "Fit a classifier only after at least 30 completed rows" in text
     assert "do not invent a probability" in text
     assert "bell curve" in text
-    assert "decay by 0.9 in row order" in text
+    assert "decay by 0.97 in row order" in text
     assert "review-failed row pulls" in text
     assert "does not freeze" in text
     assert "rank-pass.json" in text
@@ -3282,7 +3326,7 @@ def test_prompt_keeps_the_loop_moving() -> None:
     assert "which a later rebuild starts from" in text
     assert ".hive/bug-hunt/rank-rows.jsonl" in text
     assert "Do not fit a logistic regression" in text
-    assert "Residual mismatch" in text
+    assert "came back empty more often than the rows of the open window as a whole" in text
     assert "including when the harness is missing" in text
     assert "marks this run's opened set" in text
     assert "A hunt starts after `active` was written false for a stop condition" in text

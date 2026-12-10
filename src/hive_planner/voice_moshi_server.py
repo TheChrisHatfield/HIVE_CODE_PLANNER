@@ -29,6 +29,7 @@ from hive_planner.gpu_router.voice import (
     occupy_voice_gpus,
     resolved_encoder_device,
 )
+from hive_planner.child_job import ChildJob, contain
 from hive_planner.voice_gpu import GPU_ORDER_ENV, apply_gpu_env, drop_cuda_env_keys
 from hive_planner.voice_moshi_generation import RETRIEVAL_ENV
 from hive_planner.voice_retrieval import SOURCES_ENV, sources_env_value
@@ -573,6 +574,7 @@ class MoshiServerProcess:
         # None sends child output to DEVNULL. Set, stdout and stderr append to this file (R37).
         self._log_path = log_path
         self._proc: subprocess.Popen | None = None
+        self._job: ChildJob | None = None  # holds the child and its workers; they die with Hive, however it ends
         self._launch_kind: str | None = None
         self._child_pythonpath: str | None = None
         # Serializes starts: the launcher's startup prestart and a mic press must not spawn two children.
@@ -641,7 +643,11 @@ class MoshiServerProcess:
             command = argv_for_hidden_child(launch(url) if launch is not None else self._command(url))
             try:
                 try:
-                    self._proc = self._popen(command, **kwargs)
+                    self._end_job()  # workers left by a server that died on its own
+                    proc = self._popen(command, **kwargs)
+                    # contained before it is published: a stop() that sees the child also sees its job
+                    self._job = contain(proc)
+                    self._proc = proc
                     self._launch_kind = child_launch_kind(command)
                     self._child_pythonpath = str((env or {}).get("PYTHONPATH", "") or "").strip() or None
                 except OSError:
@@ -657,8 +663,10 @@ class MoshiServerProcess:
         while time.monotonic() < deadline:
             if abort is not None and abort():
                 return "moshi_unreachable"
-            if self._proc is None or self._proc.poll() is not None:
+            proc = self._proc  # read once: stop() on another thread (app close) can clear it at any moment
+            if proc is None or proc.poll() is not None:
                 self._proc = None
+                self._end_job()
                 return "moshi_server_exited"
             if is_ready(url):
                 if abort is not None and abort():
@@ -667,12 +675,25 @@ class MoshiServerProcess:
             time.sleep(self._poll_s)
         return "moshi_server_timeout"
 
+    def _end_job(self) -> None:
+        job, self._job = self._job, None
+        if job is not None:
+            job.end()
+
     def stop(self) -> None:
         proc, self._proc = self._proc, None
+        # taken now, not after the wait below: a restart in the meantime has a job of its own, which must live
+        job, self._job = self._job, None
         self._launch_kind = None
         self._child_pythonpath = None
-        if proc is None or proc.poll() is not None:
-            return
+        try:
+            if proc is not None and proc.poll() is None:
+                self._stop_child(proc)
+        finally:
+            if job is not None:
+                job.end()  # anything the child started is still holding the GPU: end it too
+
+    def _stop_child(self, proc: subprocess.Popen) -> None:
         proc.terminate()
         try:
             proc.wait(STOP_TIMEOUT_S)

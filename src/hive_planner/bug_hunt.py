@@ -72,16 +72,21 @@ ANCHOR_VOTES = 20.0
 # One committed signal moves its slope by about one third of that signal.
 RESIDUAL_PRIOR = 2.0
 ANCHOR_HALFLIFE_ROWS = 40.0
-ROW_DECAY = 0.9
+# Voted rows fade by this much per later vote (R15; 0.9 before). At 0.9 the
+# six mean moved more between blocks of rows than its own draw width.
+ROW_DECAY = 0.97
 CANDIDATE_FILE_LIMIT = 1200
 QUEUE_LIMIT = 50
 _PULL_OUTCOMES = frozenset({"committed", "review-failed"})
 _PUSH_OUTCOMES = frozenset({"empty"})
-TRUST_SEED = 1.0
+# Trust and place are rates above or below the repo's own bug rate (R14, R15):
+# range [-1, 1], votes measured against that rate, the seed a prior worth two
+# votes. Trust starts mildly positive so a cold-start finding is worth a look
+# (the same +1 score unit as under R9); six finding rows wash it out.
+TRUST_SEED = 0.25
 PLACE_SEED = 0.0
-# Place attention (R14). A folder's votes fade slower than a slope's: they are
-# counted per folder, so ten rows of memory would be the last ten opens there.
-PLACE_DECAY = 0.97
+# Score units for a trust draw of 1 on a finding file (R15). Inside the squash.
+TRUST_STEP = 4.0
 # Score units for a place draw of 1. The draw is held to [-1, 1] and added
 # outside the activity squash. On this repo's 583 voted rows a step of 4, 6, 8,
 # and 10 ranked bug files ahead of empty ones 0.56, 0.61, 0.63, and 0.63 of the
@@ -89,6 +94,10 @@ PLACE_DECAY = 0.97
 PLACE_STEP = 8.0
 # Mark on place-local.json. A file without it holds first-folder values.
 PLACE_VERSION = 2
+# Mark on a closed-window record whose trust is an R15 rate. A record without
+# it archived R9 trust (seed 1.0, floor 0), which overlaps the new range, so
+# that trust reads as the seed. Its slopes still blend.
+TRUST_VERSION = 2
 _PLACE_META_KEYS = frozenset({"archive_commit_pending", "window", "place_version"})
 SURPRISE_WINDOW = 10
 EXPLORATION_CAP = 0.25
@@ -241,8 +250,8 @@ _NOT_A_CALL = frozenset(
 )
 
 
-def _unit_place(value: object) -> float:
-    """A place mean, seed, or draw held to [-1, 1]. Anything unusable is 0."""
+def _unit_rate(value: object) -> float:
+    """A trust or place mean, seed, or draw held to [-1, 1]. Anything unusable is 0."""
     if isinstance(value, bool) or value is None:
         return 0.0
     try:
@@ -256,14 +265,20 @@ def _unit_place(value: object) -> float:
 
 def _place_term(place_draw: object) -> float:
     """Score units for one folder draw (R14). Signed, at most PLACE_STEP either way."""
-    return PLACE_STEP * _unit_place(place_draw)
+    return PLACE_STEP * _unit_rate(place_draw)
+
+
+def _trust_term(trust_draw: object, findings: object) -> float:
+    """Score units for the trust draw on a finding file (R15). 0 on a clean file."""
+    if _finding_count(findings) <= 0:
+        return 0.0
+    return TRUST_STEP * _unit_rate(trust_draw)
 
 
 def _activity_mix(six_score: float, findings: object, trust_draw: float) -> float | None:
-    """Six-signal score plus trust on a finding file. None when a part is unusable."""
-    bit = 1.0 if _finding_count(findings) > 0 else 0.0
+    """Six-signal score plus the trust term. None when the six score is unusable."""
     try:
-        total = float(six_score) + float(trust_draw) * bit
+        total = float(six_score) + _trust_term(trust_draw, findings)
     except (TypeError, ValueError, OverflowError):
         return None
     if math.isnan(total) or math.isinf(total):
@@ -593,9 +608,7 @@ def _attribution(
         name: float(draw[index]) * float(value)
         for index, (name, value) in enumerate(zip(names, features))
     }
-    components["detector_trust"] = (
-        float(trust_draw) if _finding_count(findings) > 0 else 0.0
-    )
+    components["detector_trust"] = _trust_term(trust_draw, findings)
     components["place"] = _place_term(place_draw)
     raw_activity = sum(components.values())
     likelihood_component = max(0.0, float(likelihood))
@@ -785,7 +798,7 @@ def rebuild_mean(
     with the seed, so a seed of 3.3 is not diluted down toward the size of a
     0/1 signal. The residual divisor is RESIDUAL_PRIOR plus decayed vote weight.
     Imaginary votes still set the draw width and are not in that divisor.
-    Newest voted row counts as 1. Each step older multiplies by 0.9.
+    Newest voted row counts as 1. Each step older multiplies by ROW_DECAY.
     Committed and review-failed pull toward that file's signals. Empty pulls away.
     Four hundred rows does not freeze this mean.
     """
@@ -826,45 +839,30 @@ def _outcome_sign(row: dict) -> float | None:
     return None
 
 
-def _surprise_score(row: dict) -> float | None:
-    if "score" not in row:
-        return None
-    raw = row.get("score")
-    if isinstance(raw, bool) or raw is None:
-        return None
-    try:
-        score = float(raw)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if math.isnan(score) or math.isinf(score):
-        return None
-    return score
-
-
 def surprise_scale(rows: list[dict]) -> float:
-    """1+m from the last ten voted rows versus stored mix scores."""
-    voted: list[dict] = []
-    for row in rows:
-        if isinstance(row, dict) and _outcome_sign(row) is not None:
-            voted.append(row)
-    window = voted[-SURPRISE_WINDOW:]
-    if not window:
+    """1+m: the excess of recent empties over this log's own empty share (R15).
+
+    `m` is the empty share of the last ten voted rows minus the empty share of
+    every voted row given, floored at 0. A hunt doing as well as its record
+    draws at the base width. A cold streak widens the six and trust bells.
+    """
+    signs = [
+        sign
+        for sign in (_outcome_sign(row) if isinstance(row, dict) else None for row in rows)
+        if sign is not None
+    ]
+    if not signs:
         return 1.0
-    misses = 0
-    for row in window:
-        score = _surprise_score(row)
-        sign = _outcome_sign(row)
-        if sign is None:
-            continue
-        if score is None:
-            if "findings" not in row and "score" not in row:
-                misses += 1
-            continue
-        if sign < 0.0 and score > 0.0:
-            misses += 1
-        elif sign > 0.0 and score <= 0.0:
-            misses += 1
-    return 1.0 + (misses / len(window))
+    overall = sum(1 for sign in signs if sign < 0.0) / len(signs)
+    window = signs[-SURPRISE_WINDOW:]
+    recent = sum(1 for sign in window if sign < 0.0) / len(window)
+    return 1.0 + max(0.0, recent - overall)
+
+
+def _rate_spread(base: float) -> float:
+    """Standard-error factor for a rate posterior at bug rate `base` (R15)."""
+    rate = base if math.isfinite(base) and 0.0 < base < 1.0 else 0.5
+    return math.sqrt(rate * (1.0 - rate))
 
 
 def _rows_outside_closed(rows: list[dict], closed_ids: set[str] | None) -> list[dict]:
@@ -887,56 +885,53 @@ def _rows_outside_closed(rows: list[dict], closed_ids: set[str] | None) -> list[
     return open_rows
 
 
-def rebuild_scalar_mean(
+def _rebuild_rate(
     rows: list[dict],
-    seed: float,
     predicate,
     *,
-    floor_at_zero: bool = False,
-    closed_ids: set[str] | None = None,
+    seed: object,
+    closed_ids: set[str] | None,
+    base: float | None,
 ) -> tuple[float, float]:
-    """Residual on the seed. Imaginary votes set the width and are not in the divisor."""
-    try:
-        start = float(seed)
-    except (TypeError, ValueError, OverflowError):
-        start = 0.0
-    if not math.isfinite(start):
-        start = 0.0
-    voted: list[float] = []
-    for row in _rows_outside_closed(rows, closed_ids):
+    """A rate posterior above or below the repo's own bug rate (R14, R15).
+
+    A bug row votes `1 - base`, an empty row votes `-base` times its
+    confidence, so a part at the repo's rate stays at 0. The seed is a prior
+    worth RESIDUAL_PRIOR votes, not an offset. Votes fade by ROW_DECAY per
+    later vote of this part. The mean stays in [-1, 1]. Evidence is imaginary
+    votes for this part's vote count plus its decayed vote weight.
+    """
+    start = _unit_rate(seed)
+    open_rows = _rows_outside_closed(rows, closed_ids)
+    rate = _place_base(open_rows) if base is None else _unit_rate(base)
+    if not 0.0 < rate < 1.0:
+        rate = 0.5
+    votes: list[float] = []
+    for row in open_rows:
         if not isinstance(row, dict):
             continue
         sign = _outcome_sign(row)
         if sign is None or not predicate(row):
             continue
-        voted.append(sign * _empty_confidence(row))
-    anchor = imaginary_votes(len(voted))
-    numer = 0.0
+        votes.append((1.0 - rate) if sign > 0.0 else -rate * _empty_confidence(row))
+    anchor = imaginary_votes(len(votes))
+    numer = start * RESIDUAL_PRIOR
     weight_sum = 0.0
-    count = len(voted)
-    for index, sign in enumerate(voted):
+    count = len(votes)
+    for index, vote in enumerate(votes):
         weight = ROW_DECAY ** (count - 1 - index)
         weight_sum += weight
-        numer += sign * weight
+        numer += vote * weight
     evidence = anchor + weight_sum
     divisor = RESIDUAL_PRIOR + weight_sum
     if divisor <= 0.0 or not math.isfinite(divisor) or not math.isfinite(evidence):
         return start, float(anchor)
-    mean = start + (numer / divisor)
-    if not math.isfinite(mean):
-        return start, evidence
-    if floor_at_zero and mean < 0.0:
-        mean = 0.0
-    if start < 0.0 and mean < start:
-        mean = start
-    return mean, evidence
+    return _unit_rate(numer / divisor), evidence
 
 
 def _trust_votes(row: dict) -> bool:
-    """Explicit findings of 0 do not vote. A row that omits the key still does."""
-    if "findings" not in row:
-        return True
-    return _finding_count(row.get("findings")) > 0
+    """Only a row whose file had a detector finding says anything about the detector."""
+    return "findings" in row and _finding_count(row.get("findings")) > 0
 
 
 def rebuild_trust(
@@ -944,14 +939,15 @@ def rebuild_trust(
     *,
     seed: float | None = None,
     closed_ids: set[str] | None = None,
+    base: float | None = None,
 ) -> tuple[float, float]:
-    start = TRUST_SEED if seed is None else seed
-    return rebuild_scalar_mean(
+    """Detector trust: the finding files' bug rate above or below the repo's (R15)."""
+    return _rebuild_rate(
         rows,
-        start,
         _trust_votes,
-        floor_at_zero=True,
+        seed=TRUST_SEED if seed is None else seed,
         closed_ids=closed_ids,
+        base=base,
     )
 
 
@@ -979,43 +975,15 @@ def rebuild_place(
     closed_ids: set[str] | None = None,
     base: float | None = None,
 ) -> tuple[float, float]:
-    """One folder's place mean and evidence (R14).
-
-    A vote is measured against the repo's own bug rate: a bug row votes
-    `1 - base`, an empty row votes `-base` times its confidence. A folder at
-    the repo's rate stays at 0, and so does a folder never opened. The seed is
-    a prior worth RESIDUAL_PRIOR votes, not an offset, so a saved value does
-    not stack window after window. The mean stays in [-1, 1].
-    """
+    """One folder's place mean and evidence (R14). A folder never opened stays at 0."""
     key = str(folder or ".").casefold()
-    start = _unit_place(PLACE_SEED if seed is None else seed)
-    open_rows = _rows_outside_closed(rows, closed_ids)
-    rate = _place_base(open_rows) if base is None else _unit_place(base)
-    if not 0.0 < rate < 1.0:
-        rate = 0.5
-    votes: list[float] = []
-    for row in open_rows:
-        if not isinstance(row, dict):
-            continue
-        sign = _outcome_sign(row)
-        if sign is None:
-            continue
-        if _place_folder(str(row.get("file") or "")).casefold() != key:
-            continue
-        votes.append((1.0 - rate) if sign > 0.0 else -rate * _empty_confidence(row))
-    anchor = imaginary_votes(len(votes))
-    numer = start * RESIDUAL_PRIOR
-    weight_sum = 0.0
-    count = len(votes)
-    for index, vote in enumerate(votes):
-        weight = PLACE_DECAY ** (count - 1 - index)
-        weight_sum += weight
-        numer += vote * weight
-    evidence = anchor + weight_sum
-    divisor = RESIDUAL_PRIOR + weight_sum
-    if divisor <= 0.0 or not math.isfinite(divisor) or not math.isfinite(evidence):
-        return start, float(anchor)
-    return _unit_place(numer / divisor), evidence
+    return _rebuild_rate(
+        rows,
+        lambda row: _place_folder(str(row.get("file") or "")).casefold() == key,
+        seed=PLACE_SEED if seed is None else seed,
+        closed_ids=closed_ids,
+        base=base,
+    )
 
 
 def draw_width(evidence: float, surprise: float = 1.0) -> float:
@@ -1116,10 +1084,11 @@ def rank_pass(
         closed_ids, slope_seed, trust_seed = set(), None, None
     open_rows = _rows_outside_closed(rows, closed_ids)
     scale = surprise_scale(open_rows)
+    base = _place_base(open_rows)
     mean, evidence = rebuild_mean(rows, seed=slope_seed, closed_ids=closed_ids)
     draw = thompson_draw(mean, evidence, rng, scale)
-    trust_mean, trust_evidence = rebuild_trust(rows, seed=trust_seed, closed_ids=closed_ids)
-    trust_draw = thompson_scalar(trust_mean, trust_evidence, rng, scale)
+    trust_mean, trust_evidence = rebuild_trust(rows, seed=trust_seed, closed_ids=closed_ids, base=base)
+    trust_draw = thompson_scalar(trust_mean, trust_evidence, rng, scale * _rate_spread(base))
     return {
         "mean": mean,
         "draw": draw,
@@ -1599,7 +1568,7 @@ def _count_window_rows(root: Path, window_id: str) -> int:
 
 
 def _closed_record_usable(item: object) -> bool:
-    """A closed record votes in a blend only at 200 cycles, finite, and on the floor."""
+    """A closed record votes in a blend only at 200 cycles, finite, and on the slope floor."""
     if not isinstance(item, dict) or item.get("cycles") != WINDOW_VOTE_LIMIT:
         return False
     raw = item.get("slopes")
@@ -1610,7 +1579,7 @@ def _closed_record_usable(item: object) -> bool:
         trust = float(item.get("trust"))
     except (TypeError, ValueError, OverflowError):
         return False
-    if any(not math.isfinite(value) for value in values) or not math.isfinite(trust) or trust < 0.0:
+    if any(not math.isfinite(value) for value in values) or not math.isfinite(trust):
         return False
     for seed, value in zip(INITIAL_SLOPES, values):
         floor = 0.0 if seed >= 0.0 else seed
@@ -1632,6 +1601,10 @@ def _blend_closed(records: list[dict]) -> tuple[tuple[float, ...], float] | None
     for weight, item in zip(weights, chosen):
         values = [float(value) for value in item["slopes"]]
         item_trust = float(item["trust"])
+        if item.get("trust_version") != TRUST_VERSION or not -1.0 <= item_trust <= 1.0:
+            # Written under the R9 trust rule, whose values overlap the new
+            # range. The slopes still blend; that trust reads as the R15 seed.
+            item_trust = TRUST_SEED
         for index, value in enumerate(values):
             slopes[index] += weight * value
         trust += weight * item_trust
@@ -1640,8 +1613,7 @@ def _blend_closed(records: list[dict]) -> tuple[tuple[float, ...], float] | None
 
 def _shrink_toward_seed(slopes: tuple[float, ...], trust: float) -> tuple[tuple[float, ...], float]:
     """Keep the archived blend. Do not pull it back toward the original seed."""
-    trust_offset = trust if math.isfinite(trust) and trust > 0.0 else 0.0
-    return slopes, trust_offset
+    return slopes, _unit_rate(trust)
 
 
 def _git_toplevel(start: Path) -> Path | None:
@@ -1970,7 +1942,7 @@ def _place_payload(payload: dict) -> dict[str, float]:
         except (TypeError, ValueError, OverflowError):
             continue
         if math.isfinite(number):
-            places[key.casefold()] = _unit_place(number)
+            places[key.casefold()] = _unit_rate(number)
     return places
 
 
@@ -2038,6 +2010,7 @@ def _finish_window(root: Path, state: dict, window_id: str) -> None:
         "cycles": WINDOW_VOTE_LIMIT,
         "slopes": [round(float(value), 6) for value in slopes],
         "trust": round(float(trust), 6),
+        "trust_version": TRUST_VERSION,
     }
     closed_list = list(state.get("closed") or [])
     closed_list.append(record)
@@ -2950,10 +2923,16 @@ def advance_rank_pass(
     closed_ids, slope_seed, trust_seed, place_seeds = _learning_context(root)
     open_rows = _rows_outside_closed(rows, closed_ids)
     scale = surprise_scale(open_rows)
+    # Trust and place are rates, so their bells are the standard error of a
+    # rate at this repo's bug rate (R15). The six slopes keep 1 / sqrt(evidence).
+    place_base = _place_base(open_rows)
+    spread = _rate_spread(place_base)
     mean, evidence = rebuild_mean(rows, seed=slope_seed, closed_ids=closed_ids)
     draw = thompson_draw(mean, evidence, rng, scale)
-    trust_mean, trust_evidence = rebuild_trust(rows, seed=trust_seed, closed_ids=closed_ids)
-    trust_draw = thompson_scalar(trust_mean, trust_evidence, rng, scale)
+    trust_mean, trust_evidence = rebuild_trust(
+        rows, seed=trust_seed, closed_ids=closed_ids, base=place_base
+    )
+    trust_draw = thompson_scalar(trust_mean, trust_evidence, rng, scale * spread)
     candidate_paths = list(files) if files is not None else _candidate_files(root)
     if override_rel:
         override_path = root / override_rel
@@ -2988,7 +2967,6 @@ def advance_rank_pass(
         _place_folder(_norm_rel(_rel_for_path(root, path))).casefold()
         for path in candidate_paths
     }
-    place_base = _place_base(open_rows)
     place_state = {
         folder: rebuild_place(
             rows,
@@ -3035,7 +3013,7 @@ def advance_rank_pass(
         # A folder that keeps coming back empty draws below 0 (R14). The bell
         # is not widened by recent misses: an empty row already moves its own
         # folder, and the wider bell cost ranking on every check that was run.
-        place_draws[key] = _unit_place(thompson_scalar(place_mean, place_mass, rng))
+        place_draws[key] = _unit_rate(thompson_scalar(place_mean, place_mass, rng, spread))
     for item in queue:
         folder = _place_folder(str(item.get("file") or ""))
         values = _signal_list(item.get("signals"))
@@ -3605,7 +3583,7 @@ After two consecutive empty searches, enter bounded recovery when a qualifying u
 Rank locations before editing. Open the first file in `.hive/bug-hunt/rank-pass.json` that this run has not already opened. One location per iteration. Qualifying means any of the six signals or a detector finding on production code, or a production file changed in the working tree or in the last {CHANGE_COMMITS} commits. A test file is not a hunt location. After a patch, rank tests from past diffs on the same files and run the top of that list. The ranker has no probability floor. The ranker chooses the queue only. It does not write the patch, choose the commit message, or override the stop rule.
 
 """
-    internals_a = f"""The continue hook rebuilds the six weights, detector trust, and per-folder place attention from `.hive/bug-hunt/rank-rows.jsonl` and scores the unopened files before the pass it starts. A bug-hunt request writes that same queue before the first pass. Open the first file in `.hive/bug-hunt/rank-pass.json`. Do not rebuild the weights yourself. The seed, which a later rebuild starts from, is log1p of recent bug-fix commits × {s0}, a failing or thin test counted once × {s1} (not stacked on a wiring hop, unread flag, revert, or split store), a wiring hop with no call site (UI or event → handler → persisted or rendered result) × {s2}, a setting or flag with no reader × {s3}, a reverted commit × {s4}, two stores for one fact × {s5}. Twenty imaginary votes set the draw width and halve for every forty voted rows. They are not in the mean. The seed stays an offset. Real votes add a residual divided by 2 plus their decayed weight. A non-negative slope or trust seed is not taken below 0. A zero file signal adds no credit, does not change vote weights, and a stored draw does not move it. A skipped row casts no vote. Voted rows decay by 0.9 in row order: the newest voted row is one full vote, and each step older multiplies by 0.9. A committed or review-failed row pulls the weights toward that file's signals. An empty row pulls them away. Each pass draws one six-weight sample, one trust sample, and one place sample per candidate folder from a bell curve around those rebuilt means, mixes them, and does not store the draws. Trust starts at 1.0 and votes on finding files and on rows that omit findings. An explicit findings count of 0 does not vote. Place starts at 0.0 for the folder a file sits in and runs from -1 to 1. Its votes are measured against this repo's own bug rate, so a folder that finds bugs more often than the rest is above 0 and a folder that keeps coming back empty is below 0. Place votes decay by {PLACE_DECAY:g} per vote in that folder. Residual mismatch on stored row scores widens the next six-weight and trust bells. The place bell is not widened. A voted row that omits both findings and score counts as a mismatch. About 400 rows from one process is when a recovery is trustworthy. That count does not install a new fixed set and does not freeze the update. Do not fit a logistic regression. Findings are not a seventh six-signal weight. Finding count then line count break remaining ties. After that mix, the queue squashes the six-signal and trust activity with tanh into the open range ±4, stepping a saturated endpoint to the next float inside, adds the place sample times {PLACE_STEP:g}, and adds bug likelihood, which is not a learned weight. Lines, branches, and call sites share one surface squashed into the open range ±4. A detector finding adds no fixed step. How far it moves a file is the trust draw, so empty results on finding files pull them back. Add 1 when production code has no matching test. Add up to {CHANGE_STEP:g} for a recent change: all of it when the file differs from the commit this hunt started at or is new, and half of it for every {CHANGE_HALFLIFE:g} commits back from there to its newest commit, out to {CHANGE_COMMITS} commits. The hunt's own commits do not move that count. The place rescore keeps likelihood, and rebuilds it from the file when the saved row has no likelihood key. A test file does not take that last step. The queue keeps the top 50 scored files.
+    internals_a = f"""The continue hook rebuilds the six weights, detector trust, and per-folder place attention from `.hive/bug-hunt/rank-rows.jsonl` and scores the unopened files before the pass it starts. A bug-hunt request writes that same queue before the first pass. Open the first file in `.hive/bug-hunt/rank-pass.json`. Do not rebuild the weights yourself. The seed, which a later rebuild starts from, is log1p of recent bug-fix commits × {s0}, a failing or thin test counted once × {s1} (not stacked on a wiring hop, unread flag, revert, or split store), a wiring hop with no call site (UI or event → handler → persisted or rendered result) × {s2}, a setting or flag with no reader × {s3}, a reverted commit × {s4}, two stores for one fact × {s5}. Twenty imaginary votes set the draw width and halve for every forty voted rows. They are not in the mean. The seed stays an offset. Real votes add a residual divided by 2 plus their decayed weight. A non-negative slope seed is not taken below 0. A zero file signal adds no credit, does not change vote weights, and a stored draw does not move it. A skipped row casts no vote. Voted rows decay by {ROW_DECAY:g} in row order: the newest voted row is one full vote, and each step older multiplies by {ROW_DECAY:g}. A committed or review-failed row pulls the weights toward that file's signals. An empty row pulls them away. Each pass draws one six-weight sample, one trust sample, and one place sample per candidate folder from a bell curve around those rebuilt means, mixes them, and does not store the draws. Trust starts at {TRUST_SEED:g}, runs from -1 to 1, and votes only on rows whose file had a detector finding, measured against this repo's own bug rate: finding files that find bugs more often than the rest push it above 0, and finding files that come back empty push it below. A row with no findings key or a count of 0 does not vote. The trust sample times {TRUST_STEP:g} is added on finding files. Place starts at 0.0 for the folder a file sits in and runs from -1 to 1. Its votes are measured against this repo's own bug rate, so a folder that finds bugs more often than the rest is above 0 and a folder that keeps coming back empty is below 0. Place votes decay by {ROW_DECAY:g} per vote in that folder. When the last ten voted rows came back empty more often than the rows of the open window as a whole, the next six-weight and trust bells are wider by that excess. The place bell is not widened. About 400 rows from one process is when a recovery is trustworthy. That count does not install a new fixed set and does not freeze the update. Do not fit a logistic regression. Findings are not a seventh six-signal weight. Finding count then line count break remaining ties. After that mix, the queue squashes the six-signal and trust activity with tanh into the open range ±4, stepping a saturated endpoint to the next float inside, adds the place sample times {PLACE_STEP:g}, and adds bug likelihood, which is not a learned weight. Lines, branches, and call sites share one surface squashed into the open range ±4. A detector finding adds no fixed step. How far it moves a file is the trust draw, so empty results on finding files pull them back. Add 1 when production code has no matching test. Add up to {CHANGE_STEP:g} for a recent change: all of it when the file differs from the commit this hunt started at or is new, and half of it for every {CHANGE_HALFLIFE:g} commits back from there to its newest commit, out to {CHANGE_COMMITS} commits. The hunt's own commits do not move that count. The place rescore keeps likelihood, and rebuilds it from the file when the saved row has no likelihood key. A test file does not take that last step. The queue keeps the top 50 scored files.
 
 After the R9 exploit score, add only the bounded R10 uncertainty/coverage bonus
 (maximum 0.25); repeated file and folder votes reduce it. Persist versioned

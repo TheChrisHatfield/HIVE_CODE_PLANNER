@@ -52,7 +52,7 @@ from hive_planner.voice_moshi import (
     prewarm_moshi_session,
     talk,
 )
-from hive_planner.voice_moshi_server import SERVER, moshi_session_url
+from hive_planner.voice_moshi_server import ENCODER, LLM, SERVER, moshi_session_url
 from hive_planner.voice_mcp_gate import mcp_stdio_spec
 
 # Stable codes the panel and tests match on. Do not reword without updating tests.
@@ -1230,6 +1230,18 @@ class VoicePanelController:
                     log.close()
                 except OSError:
                     pass
+
+    def shutdown(self) -> None:
+        """App close: end the call, stop the bridge this launcher started, and unload every speech model, so
+        nothing keeps the GPU. One step failing does not skip the rest, and nothing is raised."""
+        steps: list[Callable[[], object]] = [self._stop_moshi_call] if self._talk_thread is not None else []
+        steps += [self._stop_prewarm, drop_held_session, lambda: self._stop_owned(kill=False),
+                  SERVER.stop, LLM.stop, ENCODER.stop]
+        for step in steps:
+            try:
+                step()
+            except Exception:  # noqa: BLE001 - the app is closing; the rest must still be released
+                pass
 
     def back_target(self) -> str:
         """Header back arrow: focus returns to the main shell. The panel stays visible."""

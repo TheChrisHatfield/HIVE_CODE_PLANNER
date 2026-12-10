@@ -352,6 +352,17 @@ Load [`docs/planning-rosetta-stone.md`](../../planning-rosetta-stone.md) (`plann
 - [x] R14-08 Tested and not adopted: a centred update of the six weights, back-off to a parent folder, a per-file history term, and a draw width from the folder's own vote count.
 - [ ] R14-09 After the next 100 voted rows, repeat the frozen-block check with the stored `change` weight in the score (operator-run hunts supply the rows).
 
+## R15 implementation tasks
+
+- [x] R15-01 Measure each learned part and each draw on the 583 voted rows: parts removed one at a time, draws against means, mean movement against draw width, the surprise scale's actual value, and the bug rate of finding rows against the rest.
+- [x] R15-02 Trust votes only on rows with a finding, measured against the repo's bug rate, signed, range −1 through 1, seed 0.25 as a prior; one `_rebuild_rate` for trust and place; `TRUST_STEP` 4 in `_trust_term`.
+- [x] R15-03 Draw trust and place at the standard error of a rate (`_rate_spread`).
+- [x] R15-04 Surprise `m` is the excess of recent empties over the log's own empty share; stored scores no longer enter it.
+- [x] R15-05 `ROW_DECAY` 0.97 for the six slopes and trust.
+- [x] R15-06 Archive: a closed record's trust outside −1 through 1 is from the R9 rule and reads as the seed; slopes still blend.
+- [x] R15-07 Script text for the new rules; regenerate the command, packet, and script copy.
+- [x] R15-08 Separate review pass over the R14 and R15 diff for defects.
+
 ## Active task
 
 
@@ -396,6 +407,8 @@ R12 remains documentation-only until the task slice is selected by CodeSpec.
 **R13 ranking accuracy** — R13-01 through R13-08 and R13-10 through R13-20 complete. The fixed finding step is gone, recent change and settled order are in the queue, the recent-change count is held at the hunt's first commit, the annotation scan no longer walks the tree on every pass, the script leads with the review, and the generated artifacts carry the new text. R13-09, a live hunt compared against the earlier rows, is open.
 
 **R14 place attention that ranks** — R14-01 through R14-08 and R14-10 complete. Place attention is keyed by the file's own folder, can go below 0, remembers longer, and is added outside the activity squash. R14-09, a repeat of the check once rows carry the change weight, is open.
+
+**R15 reliability of the learned parts** — R15-01 through R15-08 complete. Trust learns only from finding rows and is measured against the repo's bug rate, rate draws use the standard error of a rate, the surprise scale measures a cold streak instead of the empty share, and votes fade by 0.97.
 
 
 

@@ -934,6 +934,13 @@ class HivePlannerApp:
         stop_agent_control(getattr(self, "_agent_control", None))
         self._agent_control = None
         self._save_window_state()
+        voice = getattr(self, "voice_controller", None)
+        if voice is not None:
+            try:
+                self.root.withdraw()  # stopping the speech models can take a few seconds
+            except tk.TclError:
+                pass
+            voice.shutdown()
         try:
             self.root.destroy()
         except tk.TclError:

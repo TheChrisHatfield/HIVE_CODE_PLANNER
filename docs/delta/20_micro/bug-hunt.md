@@ -39,6 +39,7 @@ Bug hunt — install the continuous find / fix / self-review / local-commit scri
 - [x] Derivative chat phrases match; command-how questions do not
 - [x] R12 detects normalized cross-layer contract mismatches and bounded one-hop neighborhoods with deterministic ordering, audit-only coverage metadata, and no posterior or stop-rule changes
 - [x] `init_project` / handoff deploy / Home Enable install the trigger
+- [x] R15 learns trust only from finding rows against the repo's bug rate, draws trust and place at the standard error of a rate, widens bells only in a cold streak, and fades votes by 0.97.
 - [x] R14 keys place attention by the file's own folder, lets a folder that keeps coming back empty go below 0, and adds the place draw outside the activity squash at a step of 8.
 - [x] R13 ranks recently changed code first, sorts a file whose current bytes already came back empty after unreviewed files, gives a detector finding no fixed step, holds the recent-change count at the hunt's first commit, and names the hit lines
 
