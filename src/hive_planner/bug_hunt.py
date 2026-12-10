@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+import hashlib
 import json
 import math
 import os
@@ -169,12 +170,31 @@ ACTIVITY_CAP = 4.0
 # Line, branch, and call mass saturate here. Past this, more raw size does not
 # outrank a smaller file that has detector findings.
 SURFACE_CAP = 4.0
-# Missing-test step. A finding file must clear this plus both caps, because a
-# clean file can sit just under the activity cap and the surface cap and still
-# take this step.
+# Missing-test step for production code with no matching test.
 UNTESTED_STEP = 1.0
+# Recent-change step (R13). A file changed in the working tree takes the whole
+# step. A file last touched `i` commits back takes 0.5 ** (i / CHANGE_HALFLIFE)
+# of it, out to CHANGE_COMMITS commits. Recently written code is where a review
+# finds bugs, so it must be able to pass an old untested file. The step is
+# wider than the rest of the score on purpose: in a replay of 162 real fix
+# commits, 3.0 put the file about to be fixed in the first five places 60% of
+# the time, 10.0 put it there 73%, and larger steps added nothing.
+CHANGE_STEP = 10.0
+CHANGE_COMMITS = 25
+CHANGE_HALFLIFE = 8.0
+# Commits one pass may make in the file it opened (R13). The next open of a
+# file after a fix found another bug 443 times in 520, so one fix per pass
+# left most of them for a later hunt.
+FIXES_PER_PASS = 3
+# Detector hit lines kept on a queue row so the pass can check them.
+HIT_LIMIT = 5
+HIT_TEXT_LIMIT = 120
+# A confident empty row settles a file until its bytes change (R13).
+SETTLE_CONFIDENCE = 0.5
 # Same byte ceiling as the candidate walk. A saved row does not get a bigger read.
-FILE_BYTE_CAP = 400_000
+# The ceiling guards the read. It must stay above the largest real source file,
+# or that file silently leaves the queue.
+FILE_BYTE_CAP = 2_000_000
 
 _BRANCH_LINE = re.compile(
     r"(?m)^[ \t]*(?:if|elif|else|for|while|except|finally|with|case|catch|switch)\b"
@@ -221,17 +241,6 @@ def _activity_mix(six_score: float, findings: object, trust_draw: float, place_d
     if math.isnan(total) or math.isinf(total):
         return 0.0
     return total
-
-
-def _log1p_count(count: int) -> float:
-    """log1p that stays finite. A huge count must not abort the place rescore."""
-    try:
-        value = math.log1p(count)
-    except OverflowError:
-        return math.log(sys.float_info.max)
-    if not math.isfinite(value):
-        return math.log(sys.float_info.max)
-    return value
 
 
 def _squash_open(value: float, cap: float) -> float:
@@ -289,19 +298,34 @@ def _is_test_rel(rel: str) -> bool:
     )
 
 
+def _change_weight(value: object) -> float:
+    """Recent-change weight clamped to 0..1. A bool or non-number is 0."""
+    if isinstance(value, bool) or value is None:
+        return 0.0
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    if math.isnan(number) or math.isinf(number) or number <= 0.0:
+        return 0.0
+    return min(1.0, number)
+
+
 def bug_likelihood(
     *,
     lines: object,
     branches: object,
     calls: object,
-    findings: object,
     untested: bool,
+    change: object = 0.0,
 ) -> float:
     """Fixed defect-surface term. Not a seventh learned slope.
 
-    Lines, branch lines, and call sites share one squashed surface so a long
-    file cannot bury a smaller one that has findings. Findings stay outside
-    that cap. A test file does not take the missing-test step.
+    Lines, branch lines, and call sites share one squashed surface. A test
+    file does not take the missing-test step. A recent change adds up to
+    CHANGE_STEP. Detector findings add nothing here: how far a finding moves
+    a file is the sampled trust draw in the activity mix (R9), so empty
+    results on finding files can pull them back down.
     """
     surface = (
         math.log1p(_nonneg_count(lines))
@@ -312,15 +336,11 @@ def bug_likelihood(
         surface = 0.0
     else:
         surface = _squash_open(surface, SURFACE_CAP)
-    found = _finding_count(findings)
-    # Activity lives in (-ACTIVITY_CAP, ACTIVITY_CAP). Surface is non-negative
-    # and stays under SURFACE_CAP. One finding has to clear the whole activity
-    # span, that surface cap, and the missing-test step.
-    # Extra findings still add log1p.
-    finding_step = (
-        (2 * ACTIVITY_CAP) + SURFACE_CAP + UNTESTED_STEP if found else 0.0
+    total = (
+        surface
+        + (UNTESTED_STEP if untested else 0.0)
+        + CHANGE_STEP * _change_weight(change)
     )
-    total = surface + finding_step + _log1p_count(found) + (UNTESTED_STEP if untested else 0.0)
     if not math.isfinite(total):
         return 0.0
     return total
@@ -391,23 +411,22 @@ def _validated_override(root: Path, state: dict | None) -> tuple[str, str]:
     return _norm_rel(raw), ""
 
 
-def _stored_likelihood_matches(stored: float, findings: object) -> bool:
-    """False when a saved likelihood cannot belong to the current finding step."""
-    found = _finding_count(findings)
-    floor = (2 * ACTIVITY_CAP) + SURFACE_CAP + UNTESTED_STEP
-    if found:
-        return stored + 1e-6 >= floor + _log1p_count(found)
-    return stored < floor
+def _stored_likelihood_possible(stored: float) -> bool:
+    """False when a saved likelihood is above anything the current terms can add.
+
+    A row written while findings still added a fixed step carries that step.
+    It is rebuilt from the file.
+    """
+    return stored < SURFACE_CAP + UNTESTED_STEP + CHANGE_STEP + 1e-6
 
 
 def _likelihood_from_row(root: Path, item: dict) -> float:
     """Likelihood for a place rescore. An old row with no key is rebuilt from the file."""
     stored = _stored_likelihood(item)
-    if stored is not None and _stored_likelihood_matches(stored, item.get("findings")):
+    if stored is not None and _stored_likelihood_possible(stored):
         return stored
     rel = _norm_rel(str(item.get("file") or ""))
     lines = item.get("lines")
-    findings = item.get("findings")
     branches = 0
     calls = 0
     path = _path_inside_root(root, rel)
@@ -435,8 +454,8 @@ def _likelihood_from_row(root: Path, item: dict) -> float:
         lines=lines,
         branches=branches,
         calls=calls,
-        findings=findings,
         untested=untested,
+        change=item.get("change"),
     )
 
 
@@ -596,6 +615,24 @@ def queue_sort_key(item: dict) -> tuple:
         -lines,
         str(item.get("file") or ""),
     )
+
+
+def _settled_count(item: dict) -> int:
+    """How many confident empties in a row this file has had with its current bytes."""
+    value = item.get("settled")
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return 0
+    return value
+
+
+def coverage_sort_key(item: dict) -> tuple:
+    """Unreviewed files first, then the ranked order (R13).
+
+    A file whose current bytes already came back empty sorts after every file
+    that has not. It stays in the queue, so it is reopened only when nothing
+    else is left.
+    """
+    return (_settled_count(item), queue_sort_key(item))
 
 
 def imaginary_votes(voted_count: int) -> float:
@@ -1258,11 +1295,102 @@ def _persist_opened(root: Path, opened: list[str]) -> None:
                 if isinstance(item, dict)
                 and _opened_key(str(item.get("file") or "")) not in closed
             ]
+    base = _load_hunt_base(root)
     payload: dict[str, object] = {"opened": opened, "queue": queue}
     stored_draw = _load_pass_draw(root)
     if stored_draw is not None:
         payload["draw"] = stored_draw
+    if base:
+        payload["base"] = base
     _write_json(path, payload)
+
+
+def _clean_hits(raw: object) -> list[dict]:
+    """Detector hit lines for a queue row: `{line, text}`, at most HIT_LIMIT."""
+    if not isinstance(raw, list):
+        return []
+    kept: list[dict] = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        line = entry.get("line")
+        text = entry.get("text")
+        if isinstance(line, bool) or not isinstance(line, int) or line <= 0:
+            continue
+        if not isinstance(text, str) or not text.strip():
+            continue
+        kept.append({"line": line, "text": text.strip()[:HIT_TEXT_LIMIT]})
+        if len(kept) >= HIT_LIMIT:
+            break
+    return kept
+
+
+def _file_hits(root: Path, rel: str) -> list[dict]:
+    """Where the detector fired in this file. A count alone does not tell the pass where to look."""
+    path = _path_inside_root(root, rel)
+    if path is None or not path.is_file():
+        return []
+    try:
+        if path.stat().st_size > FILE_BYTE_CAP:
+            return []
+        source = path.read_text(encoding="utf-8", errors="replace")
+        found = _sandbox_detect().findings_for(path, source)
+    except Exception:
+        return []
+    if not isinstance(found, list):
+        return []
+    hits: list[dict] = []
+    for finding in found:
+        hits.append(
+            {"line": getattr(finding, "line", None), "text": getattr(finding, "text", None)}
+        )
+    hits.sort(key=lambda hit: hit["line"] if isinstance(hit["line"], int) else 0)
+    return _clean_hits(hits)
+
+
+def _file_fingerprint(path: Path | None) -> str:
+    """Short content hash. Empty when the file cannot be read or is over the byte cap."""
+    if path is None:
+        return ""
+    try:
+        if not path.is_file() or path.stat().st_size > FILE_BYTE_CAP:
+            return ""
+        return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+    except (OSError, MemoryError):
+        return ""
+
+
+def _settled_empties(rows: list[dict]) -> dict[str, tuple[str, int]]:
+    """Files whose latest outcome rows are confident empties on one fingerprint.
+
+    Maps the folded path to that fingerprint and the length of the empty run.
+    A committed, skipped, or review-failed row clears the file. So does an
+    empty row with no fingerprint or a confidence under SETTLE_CONFIDENCE.
+    A `stopped` row leaves it as it was.
+    """
+    settled: dict[str, tuple[str, int]] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        key = _opened_key(str(row.get("file") or ""))
+        if not key:
+            continue
+        outcome = str(row.get("outcome") or "").strip().casefold()
+        if outcome not in _RANK_OUTCOMES:
+            continue
+        fingerprint = row.get("fingerprint")
+        if (
+            outcome != "empty"
+            or not isinstance(fingerprint, str)
+            or not fingerprint
+            or _empty_confidence(row) < SETTLE_CONFIDENCE
+        ):
+            settled.pop(key, None)
+            continue
+        prior = settled.get(key)
+        run = prior[1] + 1 if prior is not None and prior[0] == fingerprint else 1
+        settled[key] = (fingerprint, run)
+    return settled
 
 
 def _queue_row_for_write(item: dict) -> dict:
@@ -1297,6 +1425,15 @@ def _queue_row_for_write(item: dict) -> dict:
     stored_likelihood = _stored_likelihood(item)
     if stored_likelihood is not None:
         row["likelihood"] = stored_likelihood
+    change = _change_weight(item.get("change"))
+    if change > 0.0:
+        row["change"] = round(change, 6)
+    settled = _settled_count(item)
+    if settled:
+        row["settled"] = settled
+    hits = _clean_hits(item.get("hits"))
+    if hits:
+        row["hits"] = hits
     coverage = item.get("coverage")
     if isinstance(coverage, dict) and coverage.get("coverage_version") == 1:
         try:
@@ -1976,6 +2113,9 @@ def _append_rank_row(
     stored_draw = _draw_list(draw)
     if stored_draw is not None:
         row["draw"] = stored_draw
+    fingerprint = _file_fingerprint(_path_inside_root(root, rel)) if rel else ""
+    if fingerprint:
+        row["fingerprint"] = fingerprint
     stored_attribution = _queue_row_for_write(
         {"file": rel, "signals": stored_signals, "score": score, "findings": findings, "attribution": attribution}
     ).get("attribution")
@@ -2150,7 +2290,9 @@ def _candidate_files(root: Path) -> list[Path]:
             dirnames[:] = [
                 name
                 for name in dirnames
-                if name.casefold() not in _WALK_SKIP_FOLD and not name.casefold().startswith(".egg")
+                if name.casefold() not in _WALK_SKIP_FOLD
+                and not name.casefold().startswith(".egg")
+                and not _is_build_output(Path(dirpath) / name)
             ]
             for name in filenames:
                 if name.lower().endswith((".py", ".cs")):
@@ -2159,6 +2301,135 @@ def _candidate_files(root: Path) -> list[Path]:
         pass
     found.sort()
     return found[:CANDIDATE_FILE_LIMIT]
+
+
+def _is_build_output(folder: Path) -> bool:
+    """A setuptools `build` folder. `build/lib` holds copies of the source, not source."""
+    if folder.name.casefold() != "build":
+        return False
+    try:
+        return any(
+            child.is_dir() and child.name.casefold().startswith(("lib", "bdist"))
+            for child in folder.iterdir()
+        )
+    except OSError:
+        return False
+
+
+def _git_text(root: Path, args: list[str]) -> str | None:
+    try:
+        completed = subprocess.run(
+            ["git", "-c", "safe.directory=*", "-c", "core.quotepath=off", *args],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired, MemoryError):
+        return None
+    if completed.returncode != 0:
+        return None
+    return completed.stdout
+
+
+_COMMIT_ID = re.compile(r"[0-9a-f]{7,64}")
+
+
+def _clean_base(raw: object) -> str:
+    """A commit id as git prints it, or nothing. It is passed to git as an argument."""
+    if not isinstance(raw, str):
+        return ""
+    text = raw.strip().lower()
+    return text if _COMMIT_ID.fullmatch(text) else ""
+
+
+def _git_head(root: Path) -> str:
+    """The commit a new hunt starts from. Empty outside a repository or before a first commit."""
+    root = Path(root)
+    if not (root / ".git").exists():
+        return ""
+    return _clean_base((_git_text(root, ["rev-parse", "--verify", "HEAD"]) or "").strip())
+
+
+def _load_hunt_base(root: Path) -> str:
+    """The commit this hunt started from, as the queue file keeps it."""
+    path = Path(root) / RANK_PASS_REL
+    if not path.is_file():
+        return ""
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError, UnicodeError, MemoryError, RecursionError):
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    return _clean_base(payload.get("base"))
+
+
+def _recent_changes(root: Path, base: str = "") -> dict[str, float]:
+    """Recent-change weight per folded path, in (0, 1].
+
+    A tracked path that differs from HEAD is 1. A path last touched `i`
+    commits back is 0.5 ** (i / CHANGE_HALFLIFE), for the newest CHANGE_COMMITS
+    commits. An untracked source file has no commit, so its modified time is
+    placed on that same commit timeline: `i` is the number of those commits
+    made after it was last written. An untracked tree that has sat unchanged
+    for longer than the window is 0. Outside a git repository every file is 0.
+
+    `base` is the commit the hunt started from. The count then runs back from
+    that commit, and a path that differs from it is 1. Without it every fix the
+    hunt commits pushes the code written before the hunt one step further out
+    of the window, and after CHANGE_COMMITS fixes none of it is left.
+    """
+    root = Path(root)
+    if not (root / ".git").exists():
+        return {}
+    weights: dict[str, float] = {}
+
+    def keep(raw: str, weight: float) -> None:
+        key = _opened_key(raw.strip().strip('"'))
+        if key and weight > weights.get(key, 0.0):
+            weights[key] = weight
+
+    log_args = ["log", "-n", str(CHANGE_COMMITS), "--relative", "--pretty=format:%x1e%ct", "--name-only"]
+    start = _clean_base(base)
+    logged = _git_text(root, [*log_args, start]) if start else None
+    if logged is None:
+        # No base, or one that no longer names a commit: count from HEAD.
+        start = ""
+        logged = _git_text(root, log_args)
+    # One chunk per commit, newest first: the commit time, then its paths.
+    # str.splitlines would also break on the \x1e separator, so split on it
+    # here and on \n inside each chunk.
+    commit_times: list[float] = []
+    for index, chunk in enumerate((logged or "").split("\x1e")[1:]):
+        stamp, _sep, names = chunk.partition("\n")
+        try:
+            commit_times.append(float(stamp.strip()))
+        except ValueError:
+            commit_times.append(math.inf)
+        for line in names.split("\n"):
+            keep(line, 0.5 ** (index / CHANGE_HALFLIFE))
+    # Against the base this one diff covers the working tree and every commit
+    # made since the hunt began.
+    differs = _git_text(root, ["diff", "--relative", "--name-only", start or "HEAD"])
+    for line in (differs or "").split("\n"):
+        keep(line, 1.0)
+    untracked = _git_text(root, ["ls-files", "--others", "--exclude-standard"]) or ""
+    for line in untracked.split("\n"):
+        name = line.strip().strip('"')
+        if not name.lower().endswith((".py", ".pyi", ".cs")):
+            continue
+        try:
+            written = (root / name).stat().st_mtime
+        except OSError:
+            continue
+        behind = sum(1 for stamp in commit_times if stamp > written)
+        if behind < CHANGE_COMMITS:
+            keep(name, 0.5 ** (behind / CHANGE_HALFLIFE))
+    return weights
 
 
 def _git_history(root: Path) -> tuple[dict[str, int], set[str]]:
@@ -2208,6 +2479,31 @@ def _test_stems(rels: list[str]) -> set[str]:
     return stems
 
 
+def _has_test(stem: str, stems: set[str]) -> bool:
+    """True when a test file is named for this module.
+
+    `test_pager_panel.py` covers `pager_panel.py`. So do
+    `test_launcher_pager_panel.py` and `test_bug_hunt_continue_hook.py` for
+    `bug_hunt_continue.py`: the module name is a whole run of `_` parts in
+    the test name. An exact match alone marks those tested modules untested.
+    """
+    name = stem.lower()
+    if not name:
+        return False
+    if name in stems:
+        return True
+    parts = [part for part in name.split("_") if part]
+    if not parts:
+        return False
+    size = len(parts)
+    for other in stems:
+        pieces = [part for part in other.split("_") if part]
+        for start in range(len(pieces) - size + 1):
+            if pieces[start : start + size] == parts:
+                return True
+    return False
+
+
 _OTHER_DEFECTS = ("wiring_hop", "dead_setting", "reverted", "split_stores")
 
 
@@ -2248,7 +2544,7 @@ def _signals_for_file(
         found = []
     elif not isinstance(found, list):
         return None
-    thin = 0 if Path(rel).stem.lower() in stems else 1
+    thin = 0 if _has_test(Path(rel).stem, stems) else 1
     finding_count = len(found) + (1 if parse_failed else 0)
     try:
         if path.suffix.lower() == ".py":
@@ -2288,10 +2584,13 @@ def score_unopened(
     override_rel: str = "",
     excluded_locations: set[str] | None = None,
     contract_candidates: dict[str, dict[str, object]] | None = None,
+    changes: dict[str, float] | None = None,
 ) -> list[dict[str, object]]:
     """Score files this hunt has not opened. The slopes are this pass's draw.
 
     Pass limit=None to rank every qualifying candidate, then persist the top 50.
+    A recently changed production file qualifies on that change alone. A file
+    whose current bytes already came back empty sorts after every other file.
     """
     root = Path(root)
     chosen = files if files is not None else _candidate_files(root)
@@ -2303,6 +2602,8 @@ def score_unopened(
     evidences = place_evidence or {}
     rows = rank_rows or []
     excluded = {_opened_key(item) for item in (excluded_locations or set())}
+    recent = changes if changes is not None else _recent_changes(root)
+    settled = _settled_empties(rows)
     ranked: list[dict[str, object]] = []
     for path, rel in zip(chosen, rels):
         rel = _norm_rel(rel)
@@ -2340,7 +2641,8 @@ def score_unopened(
             if values is None:
                 continue
             is_override = _opened_key(rel) == _opened_key(override_rel)
-            if not any(values) and finding_count == 0 and not is_override:
+            change = _change_weight(recent.get(_opened_key(rel)))
+            if not any(values) and finding_count == 0 and change <= 0.0 and not is_override:
                 continue
             try:
                 six_score = score_signals(values, slopes)
@@ -2359,9 +2661,15 @@ def score_unopened(
                 lines=lines,
                 branches=branches,
                 calls=calls,
-                findings=finding_count,
                 untested=untested,
+                change=change,
             )
+            settled_run = 0
+            prior_empty = settled.get(_opened_key(rel))
+            if prior_empty is not None and not is_override:
+                current = _file_fingerprint(path if path.is_file() else root / rel)
+                if current and current == prior_empty[0]:
+                    settled_run = prior_empty[1]
             combined = rank_queue_score(
                 six_score, finding_count, trust_draw, place_draw, likelihood
             )
@@ -2386,6 +2694,8 @@ def score_unopened(
                     if structural
                     else 0.0,
                     "likelihood": likelihood,
+                    "change": change,
+                    "settled": settled_run,
                     "attribution": _attribution(
                         rel=rel,
                         mode="override" if is_override else "rank",
@@ -2402,7 +2712,7 @@ def score_unopened(
             )
         except (MemoryError, OSError, RecursionError, TypeError, ValueError, OverflowError):
             continue
-    ranked.sort(key=queue_sort_key)
+    ranked.sort(key=coverage_sort_key)
     if limit is None:
         return ranked
     cap = int(limit)
@@ -2420,20 +2730,32 @@ def _subsystem(rel: str) -> str:
     return head if sep else "."
 
 
+def _idle_recovery() -> dict:
+    return {
+        "phase": "idle",
+        "attempts": 0,
+        "empty_streak": 0,
+        "excluded_locations": [],
+        "excluded_folders": [],
+        "lenses_used": [],
+        "coverage_by_folder": {},
+        "last_empty_confidence": 1.0,
+    }
+
+
+def _clear_recovery_state(root: Path) -> None:
+    """Drop a recovery phase left behind by a hunt that never finished."""
+    try:
+        (Path(root) / RECOVERY_REL).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def _read_recovery_state(root: Path) -> dict:
     """Read bounded recovery metadata; malformed state fails closed to idle."""
     path = Path(root) / RECOVERY_REL
     if not path.is_file():
-        return {
-            "phase": "idle",
-            "attempts": 0,
-            "empty_streak": 0,
-            "excluded_locations": [],
-            "excluded_folders": [],
-            "lenses_used": [],
-            "coverage_by_folder": {},
-            "last_empty_confidence": 1.0,
-        }
+        return _idle_recovery()
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError, MemoryError, RecursionError):
@@ -2477,16 +2799,7 @@ def _read_recovery_state(root: Path) -> dict:
     if not math.isfinite(confidence) or not 0.0 <= confidence <= 1.0:
         valid = False
     if not valid:
-        return {
-            "phase": "idle",
-            "attempts": 0,
-            "empty_streak": 0,
-            "excluded_locations": [],
-            "excluded_folders": [],
-            "lenses_used": [],
-            "coverage_by_folder": {},
-            "last_empty_confidence": 1.0,
-        }
+        return _idle_recovery()
     return {
         "phase": phase,
         "attempts": attempts,
@@ -2514,7 +2827,16 @@ def advance_rank_pass(
     The next rebuild reads rank rows only.
     """
     root = Path(root)
-    recovery = _read_recovery_state(root)
+    if fresh:
+        # A new hunt does not inherit a recovery phase, its exclusions, or its
+        # lens from a hunt that was cancelled or died before it could reset.
+        _clear_recovery_state(root)
+        recovery = _idle_recovery()
+        # The recent-change count runs back from here for the whole hunt.
+        base = _git_head(root)
+    else:
+        recovery = _read_recovery_state(root)
+        base = _load_hunt_base(root)
     override_rel, override_error = _validated_override(root, state)
     if override_error:
         raise BugHuntError(override_error)
@@ -2537,7 +2859,10 @@ def advance_rank_pass(
             _opened_key(_rel_for_path(root, path)) for path in candidate_paths
         }:
             candidate_paths.append(override_path)
-    contract_findings = detect_contract_findings(root)
+    changes = _recent_changes(root, base)
+    # The annotation scan reads the candidate list. Left to walk the tree
+    # itself it read every file under the root on every pass.
+    contract_findings = detect_contract_findings(root, files=list(candidate_paths))
     contract_candidates = bounded_neighborhood(contract_findings)
     promoted_edges = {
         str(row.get("coverage", {}).get("edge_id"))
@@ -2587,6 +2912,7 @@ def advance_rank_pass(
         if recovery.get("phase") == "recovery"
         else None,
         contract_candidates=contract_candidates,
+        changes=changes,
     )
     place_draws: dict[str, float] = {}
     for item in queue:
@@ -2643,7 +2969,7 @@ def advance_rank_pass(
             exploit_score=exploit_score,
             exploration=exploration,
         )
-    queue.sort(key=queue_sort_key)
+    queue.sort(key=coverage_sort_key)
     if recovery.get("phase") == "recovery":
         excluded_folders = {
             str(item).casefold() for item in recovery.get("excluded_folders", [])
@@ -2655,7 +2981,7 @@ def advance_rank_pass(
                 key=lambda item: (
                     _subsystem(str(item.get("file") or "")).casefold()
                     in excluded_folders,
-                    queue_sort_key(item),
+                    coverage_sort_key(item),
                 )
             )
         unused = [lens for lens in RECOVERY_LENSES if lens not in recovery.get("lenses_used", [])]
@@ -2664,21 +2990,28 @@ def advance_rank_pass(
         ]
         for item in queue:
             item["recovery_lens"] = selected_lens
-    queue = [_queue_row_for_write(item) for item in queue[:QUEUE_LIMIT]]
-    _write_json(
-        root / RANK_PASS_REL,
-        {
-            "opened": opened,
-            "queue": queue,
-            "draw": [round(value, 6) for value in draw],
-        },
-    )
+    queue = queue[:QUEUE_LIMIT]
+    for item in queue:
+        if _finding_count(item.get("findings")) > 0:
+            item["hits"] = _file_hits(root, str(item.get("file") or ""))
+    queue = [_queue_row_for_write(item) for item in queue]
+    pass_payload: dict[str, object] = {
+        "opened": opened,
+        "queue": queue,
+        "draw": [round(value, 6) for value in draw],
+    }
+    if base:
+        pass_payload["base"] = base
+    _write_json(root / RANK_PASS_REL, pass_payload)
     top = str(queue[0]["file"]) if queue else ""
     return {
         "top": top,
         "appended": appended,
         "opened": opened,
         "recovery_lens": queue[0].get("recovery_lens", "") if queue else "",
+        "top_hits": queue[0].get("hits", []) if queue else [],
+        "top_change": queue[0].get("change", 0.0) if queue else 0.0,
+        "top_settled": queue[0].get("settled", 0) if queue else 0,
     }
 
 
@@ -2789,6 +3122,9 @@ def save_stopped_outcome(
                 if isinstance(item, dict) and _opened_key(str(item.get("file") or "")) not in closed
             ]
     payload: dict[str, object] = {"opened": opened, "queue": queue}
+    base = _load_hunt_base(root)
+    if base:
+        payload["base"] = base
     if appended or opened != prior_opened:
         _write_json(path, payload)
     return {"appended": appended, "missing_outcome": missing_outcome}
@@ -3083,15 +3419,20 @@ def _pause_section(seconds: int, count: int) -> str:
         f'"active" true, "pause_seconds" {seconds}, "ceiling" {count}, '
         '"committed" the number of committed fixes this hunt has made so far, and '
         '"consecutive_empty" the current run of empty outcomes in a row. '
+        "A new hunt starts both counts at 0. Do not carry them over from a "
+        "continue.json that an earlier hunt left behind. "
         "A committed, skipped, or review-failed outcome resets consecutive_empty to 0 and clears recovery.json. "
         "For an empty outcome, include finite empty_confidence from 0 to 1 and, during recovery, the selected recovery_lens. "
         "Valid JSON only — no placeholders, no comments. "
         "The hook also stops on those counters, so a pass that ended mid-write does not restart. "
-        "Do not start the next bug in this pass. Do not ask the user whether to continue. "
+        "Do not open the next location in this pass. Do not ask the user whether to continue. "
         f"{sequence} "
         "Active false at the start of a pass means the token was used, not that the hunt is over. "
         "Do the iteration. Ending the turn does not stop the hunt when you wrote active true. "
-        "When a stop condition is met, write the same file with "
+        "The hook checks the ceiling, the empty count, recovery, and the queue, and ends the hunt when one is met. "
+        "Write active true unless the user asked to stop, the ceiling is reached, "
+        "or the queue file has no file left to open. "
+        "When one of those three holds, write the same file with "
         '"active" false instead. '
         "The hook still appends that pass's rank row first, then will not start another pass."
     )
@@ -3116,15 +3457,18 @@ def render_agent_prompt(
     pause = validate_pause_seconds(pause_seconds)
     pause_text = _pause_section(pause, count)
     s0, s1, s2, s3, s4, s5 = (_slope_text(value) for value in INITIAL_SLOPES)
-    base = f"""After two consecutive empty searches, enter bounded recovery when a qualifying unopened production location remains; otherwise stop. Recovery uses `.hive/bug-hunt/recovery.json`, lasts at most three recovery-empty passes, and never reopens an excluded location solely to fill a budget. A record-and-skip is not an empty search. A committed, skipped, or review-failed outcome resets the empty-search count and recovery state. {count} committed fixes is the ceiling, not a quota. Until a stop condition is met, deep-dive into code logic and functional issues, apply a fix, self-review, commit locally when that review passes, and repeat across separate inference passes.
+    head = f"""This is a bug hunt. Each pass opens one file and reviews it the way you would review code someone asked you to check: read it, trace what it does with real inputs, and find every place where the result is wrong. Then fix what can be fixed and commit each fix on its own. Finding real bugs is the job. The counts and files below only chain one pass to the next.
+
+After two consecutive empty searches, enter bounded recovery when a qualifying unopened production location remains; otherwise stop. Recovery uses `.hive/bug-hunt/recovery.json`, lasts at most three recovery-empty passes, and never reopens an excluded location solely to fill a budget. A record-and-skip is not an empty search. A committed, skipped, or review-failed outcome resets the empty-search count and recovery state. {count} committed fixes is the ceiling, not a quota. Until a stop condition is met, deep-dive into code logic and functional issues, apply a fix, self-review, commit locally when that review passes, and repeat across separate inference passes.
 
 {pause_text} This ceiling counts committed fixes, not inference passes.
 
 ## Where to look
 
-Rank locations before editing. Open the first file in `.hive/bug-hunt/rank-pass.json` that this run has not already opened. One location per iteration. Qualifying means any of the six signals or a detector finding on production code. A test file is not a hunt location. After a patch, rank tests from past diffs on the same files and run the top of that list. The ranker has no probability floor. The ranker chooses the queue only. It does not write the patch, choose the commit message, or override the stop rule.
+Rank locations before editing. Open the first file in `.hive/bug-hunt/rank-pass.json` that this run has not already opened. One location per iteration. Qualifying means any of the six signals or a detector finding on production code, or a production file changed in the working tree or in the last {CHANGE_COMMITS} commits. A test file is not a hunt location. After a patch, rank tests from past diffs on the same files and run the top of that list. The ranker has no probability floor. The ranker chooses the queue only. It does not write the patch, choose the commit message, or override the stop rule.
 
-The continue hook rebuilds the six weights, detector trust, and per-folder place attention from `.hive/bug-hunt/rank-rows.jsonl` and scores the unopened files before the pass it starts. A bug-hunt request writes that same queue before the first pass. Open the first file in `.hive/bug-hunt/rank-pass.json`. Do not rebuild the weights yourself. The seed, which a later rebuild starts from, is log1p of recent bug-fix commits × {s0}, a failing or thin test counted once × {s1} (not stacked on a wiring hop, unread flag, revert, or split store), a wiring hop with no call site (UI or event → handler → persisted or rendered result) × {s2}, a setting or flag with no reader × {s3}, a reverted commit × {s4}, two stores for one fact × {s5}. Twenty imaginary votes set the draw width and halve for every forty voted rows. They are not in the mean. The seed stays an offset. Real votes add a residual divided by 2 plus their decayed weight. A non-negative seed is not taken below 0. A zero file signal adds no credit, does not change vote weights, and a stored draw does not move it. A skipped row casts no vote. Place attention is not taken below 0. Voted rows decay by 0.9 in row order: the newest voted row is one full vote, and each step older multiplies by 0.9. A committed or review-failed row pulls the weights toward that file's signals. An empty row pulls them away. Each pass draws one six-weight sample, one trust sample, and one place sample per candidate folder from a bell curve around those rebuilt means, mixes them, and does not store the draws. Trust starts at 1.0 and votes on finding files and on rows that omit findings. An explicit findings count of 0 does not vote. Place starts at 0.0 per first-path folder. Residual mismatch on stored row scores widens the next bells. A voted row that omits both findings and score counts as a mismatch. About 400 rows from one process is when a recovery is trustworthy. That count does not install a new fixed set and does not freeze the update. Do not fit a logistic regression. Findings are not a seventh six-signal weight. Finding count then line count break remaining ties. After that mix, the queue squashes activity with tanh into the open range ±4, stepping a saturated endpoint to the next float inside, and adds bug likelihood, which is not a learned weight. Lines, branches, and call sites share one surface squashed into the open range ±4. One or more findings add both activity-cap spans, the surface cap, and the missing-test step once, then log1p of the count, so a smaller file with findings stays ahead of a larger clean file. Add 1 when production code has no matching test. The place rescore keeps likelihood, and rebuilds it from the file when the saved row has no likelihood key. A test file does not take that last step. The queue keeps the top 50 scored files.
+"""
+    internals_a = f"""The continue hook rebuilds the six weights, detector trust, and per-folder place attention from `.hive/bug-hunt/rank-rows.jsonl` and scores the unopened files before the pass it starts. A bug-hunt request writes that same queue before the first pass. Open the first file in `.hive/bug-hunt/rank-pass.json`. Do not rebuild the weights yourself. The seed, which a later rebuild starts from, is log1p of recent bug-fix commits × {s0}, a failing or thin test counted once × {s1} (not stacked on a wiring hop, unread flag, revert, or split store), a wiring hop with no call site (UI or event → handler → persisted or rendered result) × {s2}, a setting or flag with no reader × {s3}, a reverted commit × {s4}, two stores for one fact × {s5}. Twenty imaginary votes set the draw width and halve for every forty voted rows. They are not in the mean. The seed stays an offset. Real votes add a residual divided by 2 plus their decayed weight. A non-negative seed is not taken below 0. A zero file signal adds no credit, does not change vote weights, and a stored draw does not move it. A skipped row casts no vote. Place attention is not taken below 0. Voted rows decay by 0.9 in row order: the newest voted row is one full vote, and each step older multiplies by 0.9. A committed or review-failed row pulls the weights toward that file's signals. An empty row pulls them away. Each pass draws one six-weight sample, one trust sample, and one place sample per candidate folder from a bell curve around those rebuilt means, mixes them, and does not store the draws. Trust starts at 1.0 and votes on finding files and on rows that omit findings. An explicit findings count of 0 does not vote. Place starts at 0.0 per first-path folder. Residual mismatch on stored row scores widens the next bells. A voted row that omits both findings and score counts as a mismatch. About 400 rows from one process is when a recovery is trustworthy. That count does not install a new fixed set and does not freeze the update. Do not fit a logistic regression. Findings are not a seventh six-signal weight. Finding count then line count break remaining ties. After that mix, the queue squashes activity with tanh into the open range ±4, stepping a saturated endpoint to the next float inside, and adds bug likelihood, which is not a learned weight. Lines, branches, and call sites share one surface squashed into the open range ±4. A detector finding adds no fixed step. How far it moves a file is the trust draw, so empty results on finding files pull them back. Add 1 when production code has no matching test. Add up to {CHANGE_STEP:g} for a recent change: all of it when the file differs from the commit this hunt started at or is new, and half of it for every {CHANGE_HALFLIFE:g} commits back from there to its newest commit, out to {CHANGE_COMMITS} commits. The hunt's own commits do not move that count. The place rescore keeps likelihood, and rebuilds it from the file when the saved row has no likelihood key. A test file does not take that last step. The queue keeps the top 50 scored files.
 
 After the R9 exploit score, add only the bounded R10 uncertainty/coverage bonus
 (maximum 0.25); repeated file and folder votes reduce it. Persist versioned
@@ -3133,15 +3477,18 @@ requested_file override must remain inside the repository, use Python or C#
 source, and pass requested_line validation; it is review guidance, not a new
 vote or location.
 
-During R11 recovery, use a different qualifying folder when possible and
+"""
+    recovery_text = """During R11 recovery, use a different qualifying folder when possible and
 exclude the just-inspected empty location. Rotate the bounded review lenses in
 this order: ui-event, configuration, wiring, persistence, error-reporting,
 test-contract. Write the selected lens and finite `empty_confidence` (0..1) in
 the pass metadata. Empty learning is multiplied by that confidence; legacy rows
 default to 1.0. Recovery metadata is audit state only and is never a posterior
-vote.
+vote. The lens is where the review starts, not a filter. A bug that meets the
+step 1 bar counts under any lens.
 
-R12 contract adaptation is enabled only for verified findings from the
+"""
+    internals_b = """R12 contract adaptation is enabled only for verified findings from the
 contract adapter. It compares supported Python/C# contract rules, ignores
 unresolved or unsupported edges, and may add a zero-signal related production
 file only within the one-hop bounds. A fresh finding is eligible immediately;
@@ -3149,18 +3496,21 @@ only a prior committed or review-failed finding grants the bounded coverage
 bonus. Coverage is copied from rank-pass to the rank row before queue rewrite,
 is capped at 4 KiB of UTF-8 JSON, and is audit metadata rather than a vote.
 
-A logic error still qualifies. The ranker has no probability floor. Count a wrong boolean, an inverted condition, an off-by-one bound, a caught error reported as success, or a count that drops or double-counts an item. That signal is qualifying.
+"""
+    logic_text = """A logic error still qualifies. The ranker has no probability floor. Count a wrong boolean, an inverted condition, an off-by-one bound, a caught error reported as success, or a count that drops or double-counts an item. That signal is qualifying.
 
-One row per opened location, written once, after the outcome is known: file, signals, scenario, outcome (`committed`, `skipped`, `empty`, or `review-failed`), findings, and score. The hook appends that row to `.hive/bug-hunt/rank-rows.jsonl` from the `file`, `scenario`, and `outcome` keys on `.hive/bug-hunt/continue.json`, copying findings and score from that file's `.hive/bug-hunt/rank-pass.json` row along with the signals it scored. Do not append the row yourself. A blank file key does not claim the queue head. A stop with no valid outcome still appends one stopped row, and that outcome casts no vote. Do not append a second row for the same location in this run. A later hunt may append a new row for that location. Rows in the open window are votes for the next rebuild. Rows stamped with a closed window id are not. An unopened location is not an empty search. The location model treats `committed` and `review-failed` as pulls toward that file's signals. An `empty` row pulls them away. A `skipped` row casts no vote. The classifier treats `committed` and `review-failed` as a real bug.
-
-The hook marks this run's opened set in `.hive/bug-hunt/rank-pass.json` and the queue excludes it. A hunt starts after `active` was written false for a stop condition, and its opened set begins empty. Rows from earlier hunts do not close a location.
+"""
+    internals_c = """One row per opened location, written once, after the outcome is known: file, signals, scenario, outcome (`committed`, `skipped`, `empty`, or `review-failed`), findings, and score. The hook appends that row to `.hive/bug-hunt/rank-rows.jsonl` from the `file`, `scenario`, and `outcome` keys on `.hive/bug-hunt/continue.json`, copying findings and score from that file's `.hive/bug-hunt/rank-pass.json` row along with the signals it scored. Do not append the row yourself. A blank file key does not claim the queue head. A stop with no valid outcome still appends one stopped row, and that outcome casts no vote. Do not append a second row for the same location in this run. A later hunt may append a new row for that location. Rows in the open window are votes for the next rebuild. Rows stamped with a closed window id are not. An unopened location is not an empty search. The location model treats `committed` and `review-failed` as pulls toward that file's signals. An `empty` row pulls them away. A `skipped` row casts no vote. The classifier treats `committed` and `review-failed` as a real bug.
+"""
+    tail = f"""The hook marks this run's opened set in `.hive/bug-hunt/rank-pass.json` and the queue excludes it. A hunt starts after `active` was written false for a stop condition, and its opened set begins empty. Rows from earlier hunts do not close a location. A file whose current bytes already came back empty, with empty_confidence of at least {SETTLE_CONFIDENCE:g}, is ranked after every file that has not. It is reopened only when nothing else is left, and any change to the file clears that.
 
 ## Each iteration
 
-1. Review the next ranked location for a bug you can fix this iteration. A bug qualifies when the code, given a concrete action and state, produces a wrong result.
+1. Review the next ranked location for a bug you can fix this iteration. Read it as a reviewer would: follow each function with real inputs, and note every place where the result is wrong before you pick one. Do not stop reading at the first candidate. A bug qualifies when the code, given a concrete action and state, produces a wrong result.
    - Confirmed: it fails on a path the user can hit now. Wrong result, a throw, a skipped link (UI or event never reaches the handler), success reported when a required step was skipped, or a dead setting.
    - Potential: it has not failed in this session, but you can name the action, the state, and the wrong outcome, and that outcome follows from the code as written. Count these: two readers of the same fact disagree (a live value versus a cache, a remembered path versus the folder the other app polls); a first observation swallows a later event; success is returned before a required step; a value that must be per host, per project, or per file is shared; a stamp, flag, or fingerprint sticks and changes the next run.
    Skip style nits, drive-by refactors, and a guard that does not change a result. "I did not reproduce it this session" is not a reason to skip a potential bug that meets that bar.
+   Read the whole file before calling it empty, in parts when it is long. When its queue row has `change`, start with the lines that changed (`git diff HEAD -- <file>` and `git log -p -3 -- <file>`). When it has `hits`, check those lines. They are detector hints, not confirmed bugs. Follow a call into another file when the result depends on it. An `empty` outcome says the whole file was read. When it was not, write an `empty_confidence` under {SETTLE_CONFIDENCE:g}.
 2. Classify the named scenario before editing. A confirmed bug that meets the step 1 bar is **fix**, including when the harness is missing. The missing harness is handled at review, not by skipping the edit. A potential bug that needs a product decision, touches a secret, or has no harness is **record-and-skip** before any edit. Any other potential bug is **fix**. Style, complexity, or a scenario the code does not produce is **empty**. Fit a classifier only after at least 30 completed rows in `.hive/bug-hunt/rank-rows.jsonl`, and only when those rows include at least one real-bug outcome (`committed` or `review-failed`) and one other outcome. Otherwise use the rules above and do not invent a probability. When it is fit, it may score P(real bug): at least 0.65 means **fix**, from 0.35 up to 0.65 means **record-and-skip**, below 0.35 means **empty**. That score must not move a confirmed bug off **fix**, and it must not move a potential-bug secret, product decision, or missing harness off **record-and-skip**. The class gates step 3. It does not write the patch.
 3. Apply the smallest fix that closes that failure when the class is fix. Follow this repo's theme, connectivity, and validation rules when the change touches them. On record-and-skip or empty, do not edit and do not run the self-review.
 4. When a patch exists, self-review it before committing. Do not commit the first draft. This review is not a wait between passes, including when the pause is 0. Finish the review, then choose the outcome. Simulate the user-visible behavior this code already had, including behavior the patch was not meant to change. Walk the call chain from the action that used to work through every function the patch edits, using the same inputs that used to succeed. Example: creating extra command-strip tabs must still show the overflow slider; a follow-up layout pass must not hide it. The review fails if the patch removes, skips, caches off, or permanently replaces that behavior. Rank which tests to run from past diffs that touched the same files and which tests failed. Run the top of that list. The ranker orders the harness. It does not pass this review. The review passes only when all of these hold:
@@ -3170,12 +3520,25 @@ The hook marks this run's opened set in `.hive/bug-hunt/rank-pass.json` and the 
    - Wiring audit: the chain from the user-visible action to the handler and the persisted or rendered result is actually called.
    - The commit contains only this fix. Unrelated uncommitted lines in the same file stay in the working tree and stay out of the commit.
 5. Choose exactly one outcome, in this order. A **record-and-skip**, a product decision, or a secret does not commit. If that case has a patch, restore only this iteration's uncommitted edits. The outcome is `skipped`, including when the review also fails or the patch cannot be covered. Otherwise an **empty** class does not commit. If that case has edits, restore only this iteration's uncommitted edits. The outcome is `empty`. Otherwise if the review fails, or the patch cannot be covered, restore only this iteration's uncommitted edits and do not commit. The outcome is `review-failed`. Otherwise commit locally with a message that says why. If every touched file differs from HEAD only by this fix, stage those files and commit them. If a touched file also has uncommitted lines that are not this fix, do not stage that mix and do not stash the repository. Before editing, copy each such file to `.hive/bug-hunt/isolate/` (write an empty snapshot when the file did not exist). After the review passes, commit only this fix by running `py -3.11 -m hive_planner bug-hunt-commit --message "<why>" --snapshot <repo-relative-path>=<snapshot-path>`. Repeat `--snapshot` once per file. The command merges this iteration's edit onto HEAD, commits that result alone, and writes the pre-commit working tree back so the unrelated lines remain uncommitted. It does not stage or stash any other path, so another hunt on another file is left in place. When that commit exists and contains only this fix, the outcome is `committed`. When the command cannot separate the fix from those lines, it does not commit. Restore nothing it already restored, and use `review-failed`. If that commit fails, restore only this iteration's uncommitted edits and use `review-failed` instead. A failed review is not an empty search. It is `skipped` only when this step already chose `skipped`. Every other failed review is `review-failed`. Do not push, open a pull request, or upload to a remote.
-6. Write `.hive/bug-hunt/continue.json` as the pause section says, and include `file` (the path you opened), `scenario`, and `outcome`. The hook appends the rank row from those keys and the signals it scored. Do not append `.hive/bug-hunt/rank-rows.jsonl` yourself. Set active true when the hunt should continue, active false when a stop condition is met. If this pass began with active false, that only means the hook already used the previous token. End this turn. Do not start the next iteration in this pass. Do not ask the user whether to continue. The stop hook waits the pause (0 means it does not wait) and starts the next inference pass when you wrote active true. An empty search is an opened location classified **empty**, or an opened location with neither a confirmed bug nor a potential bug. Record-and-skip is not an empty search. A committed, skipped, or review-failed outcome resets the empty-search count. Drop the location from the queue. That outcome is the one written to `.hive/bug-hunt/rank-rows.jsonl`.
+   After a commit, stay in this file. Take the next candidate you noted in step 1, or look once more for a different bug that meets the step 1 bar, then classify, fix, self-review, and commit it the same way, as its own commit. One pass makes at most {FIXES_PER_PASS} commits. The outcome is `committed` when the pass made at least one commit. Name every commit in `scenario`. Name there any later bug you recorded and skipped, or whose review failed, and any candidate you did not get to. Add every commit to `committed`.
+6. Write `.hive/bug-hunt/continue.json` as the pause section says, and include `file` (the path you opened), `scenario`, and `outcome`. The hook appends the rank row from those keys and the signals it scored. Do not append `.hive/bug-hunt/rank-rows.jsonl` yourself. Set active true unless one of the pause section's three stop cases holds. When unsure, write active true: the hook ends the hunt when a stop condition is met. If this pass began with active false, that only means the hook already used the previous token. End this turn. Do not start the next iteration in this pass. Do not ask the user whether to continue. The stop hook waits the pause (0 means it does not wait) and starts the next inference pass when you wrote active true. An empty search is an opened location classified **empty**, or an opened location with neither a confirmed bug nor a potential bug. Record-and-skip is not an empty search. A committed, skipped, or review-failed outcome resets the empty-search count. Drop the location from the queue. That outcome is the one written to `.hive/bug-hunt/rank-rows.jsonl`.
 
 ## Stop
 
-Stop after {count} committed fixes, after bounded R11 recovery is exhausted, or when no unopened location still qualifies. Qualifying means any of the six signals or a detector finding on production code. A test file is not a hunt location. The ranker has no probability floor. Two consecutive empty searches enter recovery when a qualifying unopened production location remains. Recovery chooses an unused lens and a different qualifying folder when possible, persists `recovery.json`, and stops after three recovery-empty passes, the ceiling, no qualifying location, or a state-write failure. A committed, skipped, or review-failed outcome resets that count and recovery. Report the commits, what each one fixed (confirmed or potential, and the scenario), anything you recorded and skipped, and any opened location that had neither a confirmed bug nor a potential bug. Do not invent a scenario the code does not actually produce. Do not push.
+Stop after {count} committed fixes, after bounded R11 recovery is exhausted, or when no unopened location still qualifies. Qualifying means any of the six signals or a detector finding on production code, or a production file changed in the working tree or in the last {CHANGE_COMMITS} commits. A test file is not a hunt location. The ranker has no probability floor. Two consecutive empty searches enter recovery when a qualifying unopened production location remains. Recovery chooses an unused lens and a different qualifying folder when possible, persists `recovery.json`, and stops after three recovery-empty passes, the ceiling, no qualifying location, or a state-write failure. A committed, skipped, or review-failed outcome resets that count and recovery. The hook applies the empty-search and recovery rules from the counts you write. You do not decide recovery. Report the commits, what each one fixed (confirmed or potential, and the scenario), anything you recorded and skipped, and any opened location that had neither a confirmed bug nor a potential bug. Do not invent a scenario the code does not actually produce. Do not push.
 """
+    # What the pass does comes first. How the hook builds the queue is last:
+    # none of it is a step for the pass, and ahead of the review steps it
+    # pushed them about 900 words down the script.
+    base = head + recovery_text + logic_text + tail
+    reference = (
+        "\n## How the queue is built\n\n"
+        "The hook does everything in this section. None of it is a step for you. "
+        "It explains the numbers in the queue file.\n\n"
+        + internals_a
+        + internals_b
+        + internals_c
+    )
     extra = ""
     if dual_lane:
         extra += """
@@ -3183,13 +3546,13 @@ Stop after {count} committed fixes, after bounded R11 recovery is exhausted, or 
 
 - Prefer **universal** fixes in shared layers (`services/search`, `core:data`, shared UI). Only touch fold shell for selection / two-pane / cover-to-unfold / width.
 - Classify each committed fix: `universal` | `phone-wiring` | `fold-wiring`.
-- One location per iteration still holds. Self-review and commit that one fix, then end the turn. Do not start a second bug in this pass.
+- One location per iteration still holds. Self-review and commit each fix on its own, then end the turn. Do not open a second location in this pass.
 - Automated gate when possible: `services/search` pytest, Android unit tests, root pytest, `hive_planner ci-check`.
 - Do not mark a hunt cycle release-ready if nav/fold wiring changed and only one device lane was exercised.
 """
     if overlay:
         extra += overlay if overlay.startswith("\n") else f"\n{overlay}\n"
-    return base + extra
+    return base + extra + reference
 
 
 def render_cursor_rule() -> str:
@@ -3202,7 +3565,7 @@ alwaysApply: true
 
 # Bug hunt trigger
 
-When the user asks to run a bug hunt in any chat on this repo — the message is or clearly requests a bug hunt, including typos and derivatives such as {listed} — read `.cursor/commands/bug-hunt.md` and do one iteration of that script in this turn, then end the turn. If that file is missing, read `scripts/bug-hunt.md`. One iteration is one inference pass. Write the continue file named in that script (`file`, `scenario`, `outcome`, pause, ceiling, committed, consecutive_empty) and end the turn. The stop hook appends the rank row from that continue file. The stop hook waits the script's pause: a positive number of seconds is not skippable, and 0 means it does not wait. Then the hook starts the next inference pass. Do not ask the user to continue. Do not stop after one bug by starting the next bug in this same turn. End the turn after the iteration. The hook starts the next pass unless a stop condition in the script is met. Do not reply with instructions for how to invoke the command.
+When the user asks to run a bug hunt in any chat on this repo — the message is or clearly requests a bug hunt, including typos and derivatives such as {listed} — read `.cursor/commands/bug-hunt.md` and do one iteration of that script in this turn, then end the turn. If that file is missing, read `scripts/bug-hunt.md`. One iteration is one inference pass. Write the continue file named in that script (`file`, `scenario`, `outcome`, pause, ceiling, committed, consecutive_empty) and end the turn. The stop hook appends the rank row from that continue file. The stop hook waits the script's pause: a positive number of seconds is not skippable, and 0 means it does not wait. Then the hook starts the next inference pass. Do not ask the user to continue. Do not stop after one bug: fix each bug you find in that file as its own commit, up to the script's limit. Do not open a second location in this same turn. End the turn after the iteration. The hook starts the next pass unless a stop condition in the script is met. Do not reply with instructions for how to invoke the command.
 
 Match intent, not only an exact string: "please hunt for bugs", "start hunting bugs", "run a bug-hunt", or "/bug-hunt" are start signals. A question about the command itself (whether it works, where the file is, how to install it) is not a start signal. A request to stop, cancel, pause, skip, disable, or wait for the hunt is not a start signal. A request to review, summarize, audit, or explain the bug hunt script is not a start signal. "end to end bug hunt" and a start after another clause ("stop explaining and run a bug hunt") are start signals.
 """

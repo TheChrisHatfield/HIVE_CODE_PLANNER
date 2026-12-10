@@ -29,6 +29,8 @@ datas = [
     (str(pkg / "agnostic_loop.py"), "hive_planner"),
     (str(root / "scripts" / "README.md"), "scripts"),
     (str(root / "scripts" / "sandbox_rank_detect.py"), "scripts"),
+    (str(root / "scripts" / "moshi_q8_server.py"), "scripts"),
+    (str(root / "scripts" / "personaplex_server.py"), "scripts"),
     (str(root / "scripts" / "assets" / "HivePlanner.ico"), "scripts/assets"),
 ] + pymupdf_datas + fitz_datas
 
@@ -69,6 +71,10 @@ a = Analysis(
         "tkinter.filedialog",
         "tkinter.messagebox",
         "tkinter.scrolledtext",
+        "websockets",
+        "websockets.sync",
+        "websockets.sync.client",
+        "websockets.exceptions",
         "fitz",
         "pymupdf",
         "pymupdf._mupdf",
@@ -84,6 +90,7 @@ a = Analysis(
         "docx",
         "bs4",
         "pptx",
+        "debugpy",
     ],
     win_no_prefer_redirects=False,
     win_private_assemblies=False,

@@ -1546,10 +1546,16 @@ def _cmd_bug_hunt(args: argparse.Namespace, paths: RepoPaths, root: Path) -> int
 
     try:
         if args.print_only:
-            print(
-                preview_agent_prompt(root, args.iterations, pause_seconds=args.pause_seconds),
-                end="",
-            )
+            text = preview_agent_prompt(root, args.iterations, pause_seconds=args.pause_seconds)
+            # The script holds non-ASCII characters. A cp1252 console or pipe
+            # cannot encode them, so write UTF-8 bytes when stdout has a buffer.
+            raw = getattr(sys.stdout, "buffer", None)
+            if raw is not None:
+                sys.stdout.flush()
+                raw.write(text.encode("utf-8"))
+                raw.flush()
+            else:
+                print(text, end="")
             return 0
         installed = install_bug_hunt(
             root,

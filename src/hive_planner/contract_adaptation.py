@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,6 +22,26 @@ _ANNOTATION = re.compile(
         rule=(?P<rule>\S+)\s+role=(?P<role>upstream|downstream)
         (?:\s+symbol=(?P<symbol>\S+))?""",
     re.IGNORECASE | re.VERBOSE,
+)
+# The annotation always starts with this text. A file without it is not decoded.
+_ANNOTATION_MARK = b"hive-contract:"
+# Folders the annotation scan does not enter. Walking them made one scan of a
+# large checkout take over a minute, on every pass of a hunt.
+_SCAN_SKIP = frozenset(
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        ".venv",
+        "venv",
+        "node_modules",
+        "site-packages",
+        "__pycache__",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".tox",
+        ".nox",
+    }
 )
 
 
@@ -197,45 +218,76 @@ def _valid_edge(root: Path, raw: object) -> dict[str, object] | None:
     }
 
 
-def discover_edges(root: Path, languages: Iterable[str] | None = None) -> list[dict[str, object]]:
+def _source_paths(root: Path) -> list[Path]:
+    """Supported source files under `root`, one walk, skipped folders not entered."""
+    found: list[Path] = []
+    try:
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [name for name in dirnames if name.casefold() not in _SCAN_SKIP]
+            for name in filenames:
+                if Path(name).suffix.casefold() in SUPPORTED_SUFFIXES:
+                    found.append(Path(dirpath) / name)
+    except (OSError, MemoryError):
+        pass
+    found.sort()
+    return found
+
+
+def discover_edges(
+    root: Path,
+    languages: Iterable[str] | None = None,
+    *,
+    files: Iterable[Path] | None = None,
+) -> list[dict[str, object]]:
     """Discover verified contract annotations from supported source adapters.
 
     An annotation is explicit evidence from a language adapter, for example:
     ``# hive-contract: edge=feature key=feature_id rule=^[A-Za-z]+$ role=upstream``.
     Unknown syntax and incomplete pairs fail closed.
+
+    Pass `files` to read only those paths. The ranker passes its candidate
+    list, so the scan does not walk the tree a second time on every pass.
     """
     root = Path(root)
     wanted = {str(item).casefold() for item in (languages or SUPPORTED_SUFFIXES)}
     records: dict[str, dict[str, dict[str, object]]] = {}
-    for base in (root / "src", root):
-        if not base.is_dir():
+    paths = sorted(Path(item) for item in files) if files is not None else _source_paths(root)
+    try:
+        root_resolved = root.resolve()
+    except OSError:
+        root_resolved = root
+    for path in paths:
+        suffix = path.suffix.casefold()
+        if suffix not in SUPPORTED_SUFFIXES:
+            continue
+        if suffix not in wanted and suffix.lstrip(".") not in wanted:
             continue
         try:
-            paths = sorted(base.rglob("*"))
-        except OSError:
-            continue
-        for path in paths:
-            if not path.is_file() or path.suffix.casefold() not in SUPPORTED_SUFFIXES:
-                continue
-            if path.suffix.casefold() not in wanted and path.suffix.casefold().lstrip(".") not in wanted:
-                continue
             try:
                 rel = path.relative_to(root).as_posix()
-                text = path.read_text(encoding="utf-8")
-            except (OSError, UnicodeError, ValueError):
-                continue
+            except ValueError:
+                rel = path.resolve().relative_to(root_resolved).as_posix()
             if "/tests/" in f"/{rel}" or rel.startswith("tests/"):
                 continue
-            for match in _ANNOTATION.finditer(text):
-                data = match.groupdict()
-                edge = str(data["edge"])
-                role = str(data["role"]).casefold()
-                records.setdefault(edge, {})[role] = {
-                    "path": rel,
-                    "key": data["key"],
-                    "rule": data["rule"],
-                    "symbol": data.get("symbol") or "",
-                }
+            data_bytes = path.read_bytes()
+        except (OSError, ValueError):
+            continue
+        if _ANNOTATION_MARK not in data_bytes.lower():
+            continue
+        try:
+            text = data_bytes.decode("utf-8")
+        except UnicodeError:
+            continue
+        for match in _ANNOTATION.finditer(text):
+            data = match.groupdict()
+            edge = str(data["edge"])
+            role = str(data["role"]).casefold()
+            records.setdefault(edge, {})[role] = {
+                "path": rel,
+                "key": data["key"],
+                "rule": data["rule"],
+                "symbol": data.get("symbol") or "",
+            }
     edges: list[dict[str, object]] = []
     for edge_name, pair in sorted(records.items()):
         upstream = pair.get("upstream")
@@ -280,11 +332,13 @@ def detect_contract_findings(
     edges: Iterable[object] | None = None,
     *,
     manifest: Path | None = None,
+    files: Iterable[Path] | None = None,
 ) -> list[ContractFinding]:
     """Return deterministic findings; invalid edges fail closed.
 
     ``edges`` is the adapter boundary. When omitted, the optional manifest is
-    read from `.hive/bug-hunt/contracts.json`.
+    read from `.hive/bug-hunt/contracts.json`. ``files`` limits the annotation
+    scan to those paths.
     """
     root = Path(root)
     if edges is None:
@@ -294,7 +348,7 @@ def detect_contract_findings(
         except (OSError, UnicodeError, json.JSONDecodeError, MemoryError):
             payload = {}
         manifest_edges = payload.get("edges", []) if isinstance(payload, dict) else []
-        edges = [*manifest_edges, *discover_edges(root)]
+        edges = [*manifest_edges, *discover_edges(root, files=files)]
         policies = payload.get("policies", []) if isinstance(payload, dict) else []
     else:
         policies = []

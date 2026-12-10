@@ -67,7 +67,10 @@ DEFAULT_REPOS = (
     Path(r"H:\DRIVE_DOWNLOADS\BUGHUNT_RANKING_REFERENCES\coleman"),
 )
 
-_FIX = re.compile(r"\b(fix|bug|bugfix|hotfix)\b", re.IGNORECASE)
+# Plural and past forms count. `review fixes` and `known limits fixed` are fix commits.
+_FIX = re.compile(
+    r"\b(fix(?:e[sd]|ing)?|bugs?|bugfix(?:es)?|hotfix(?:es)?)\b", re.IGNORECASE
+)
 _CATCH_PAREN = re.compile(r"catch\s*\(([^)]*)\)", re.IGNORECASE)
 
 
