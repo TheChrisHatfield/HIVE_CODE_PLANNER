@@ -233,3 +233,10 @@ def test_a_config_write_waits_out_a_reader_holding_the_file(tmp_path, monkeypatc
         onboard.set_options(tmp_path, "onboard", {"self_join": "off"})
     assert (tmp_path / pager.CONFIG_NAME).read_bytes() == before
     assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_join_without_a_session_id_says_so(root: Path):
+    """An MCP server or shell with no chat id: the refusal names the missing id, not odd characters."""
+    for missing in ("", "   "):
+        with pytest.raises(pager.PagerError, match="no chat session id"):
+            onboard.join(root, "dev", missing)

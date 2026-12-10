@@ -1672,6 +1672,10 @@ def _pager_call(arguments: dict[str, Any], run: Callable[[Path], dict[str, Any]]
         return {"ok": True, **run(root)}
     except (pager.PagerError, _RootError) as exc:
         return {"ok": False, "error": str(exc)}
+    except (ValueError, TypeError) as exc:  # a number argument that is not one: a refusal, not a JSON-RPC error
+        return {"ok": False, "error": f"bad argument: {exc}"}
+    except OSError as exc:  # a held or missing store file, as the CLI reports it
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
 def _tool_pager_page(arguments: dict[str, Any]) -> dict[str, Any]:
@@ -1797,7 +1801,9 @@ def _tool_pager_cluster(arguments: dict[str, Any]) -> dict[str, Any]:
         args = arguments or {}
         action = str(args.get("action", "list"))
         name = str(args.get("name", ""))
-        slots = [str(s) for s in args.get("slots") or []]
+        given = args.get("slots") or []
+        # one slot given as a plain string is that slot, not its letters
+        slots = [given] if isinstance(given, str) else [str(s) for s in given]
         mode = str(args.get("mode", "all"))
         if action == "list":
             return {"clusters": pager_clusters.listing(root)}

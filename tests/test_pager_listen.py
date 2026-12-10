@@ -145,8 +145,6 @@ def test_an_unchanged_mailbox_is_not_parsed_again(root: Path, monkeypatch):
 
 
 def test_the_heartbeat_is_written_once_per_beat_interval_not_every_poll(root: Path, monkeypatch):
-    from hive_planner import pager_listen
-
     writes = []
     real = pager._write_small
     monkeypatch.setattr(pager, "_write_small", lambda path, text: writes.append(path.name) or real(path, text))

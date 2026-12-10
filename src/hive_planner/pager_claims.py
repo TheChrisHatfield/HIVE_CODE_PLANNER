@@ -32,11 +32,17 @@ def _repage(rec: dict) -> int:
     return int(rec.get("repage_count") or 0)
 
 
-def _winner(path: Path) -> str:
+def _holder(path: Path) -> tuple[str, str | None]:
+    """The wake path and slot that hold a claim file ("?" and None while it is being written or unreadable)."""
     try:
-        return str(json.loads(path.read_text(encoding="utf-8")).get("path") or "?")
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return str(data.get("path") or "?"), data.get("slot")
     except (OSError, ValueError, AttributeError):
-        return "?"  # the winner is still writing its file, or the file is unreadable
+        return "?", None  # the winner is still writing its file, or the file is unreadable
+
+
+def _winner(path: Path) -> str:
+    return _holder(path)[0]
 
 
 def claim(root: Path, slot: str, rec: dict, path: str, **trace: str) -> dict:
@@ -51,15 +57,24 @@ def claim(root: Path, slot: str, rec: dict, path: str, **trace: str) -> dict:
     repage = _repage(rec)
     folder = claims_dir(root)
     folder.mkdir(parents=True, exist_ok=True)
-    target = folder / f"{page_id}.{repage}"
+    base = folder / f"{page_id}.{repage}"
+    # A page moved to another slot (retarget after its slot was removed) keeps its id and repage count, so the
+    # claim its old slot won must not silence the new one: there the claim falls back to a slot-scoped file,
+    # still taken with O_EXCL, so the new slot's readers still share exactly one wake.
+    for target in (base, folder / f"{page_id}.{repage}.{slot}"):
+        try:
+            fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except FileExistsError:
+            winner, held_for = _holder(target)
+            if target is base and held_for is not None and held_for != slot:
+                continue
+            pager._log(root, "wake_skipped", slot=slot, id=page_id, seq=rec.get("seq"), repage=repage, path=path,
+                       winner=winner, **trace)
+            return {"won": False, "winner": winner, "id": page_id, "repage": repage}
     try:
-        fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    except FileExistsError:
-        winner = _winner(target)
-        pager._log(root, "wake_skipped", slot=slot, id=page_id, seq=rec.get("seq"), repage=repage, path=path, winner=winner, **trace)
-        return {"won": False, "winner": winner, "id": page_id, "repage": repage}
-    try:
-        os.write(fd, json.dumps({"path": path, "pid": os.getpid(), "at": pager._iso(pager._now())}).encode("utf-8"))
+        os.write(fd, json.dumps({"path": path, "slot": slot, "pid": os.getpid(),
+                                 "at": pager._iso(pager._now())}).encode("utf-8"))
     finally:
         os.close(fd)
     pager._log(root, "wake", slot=slot, id=page_id, seq=rec.get("seq"), repage=repage, path=path, **trace)
@@ -118,7 +133,7 @@ def prune(root: Path, grace_s: float = PRUNE_GRACE_S, dry_run: bool = False) -> 
     cutoff = time.time() - grace_s
     removed = 0
     for entry in folder.iterdir():
-        page_id = entry.name.rsplit(".", 1)[0]
+        page_id = entry.name.split(".", 1)[0]  # <id>.<repage> or, after a move, <id>.<repage>.<slot>
         try:
             young = entry.stat().st_mtime > cutoff
         except OSError:

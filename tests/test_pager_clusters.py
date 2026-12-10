@@ -188,6 +188,9 @@ def test_mcp_cluster_tool_and_group_page(root: Path):
     assert sent["ok"] and len(sent["records"]) == 2
     assert mcp_server._tool_pager_cluster({**base, "action": "list"})["clusters"][0]["members"] == ["qa", "dev"]
     assert mcp_server._tool_pager_cluster({**base, "action": "bogus"})["ok"] is False
+    # one slot as a plain string is that slot, not its letters
+    assert mcp_server._tool_pager_cluster({**base, "action": "remove", "name": "c", "slots": "dev"})["ok"]
+    assert mcp_server._tool_pager_cluster({**base, "action": "list"})["clusters"][0]["members"] == ["qa"]
 
 
 def test_prune_drops_members_that_name_no_slot(root: Path):
@@ -345,3 +348,31 @@ def test_a_group_send_past_the_hop_limit_escalates_once(tmp_path):
     with pytest.raises(pager.PagerError, match="hop limit"):
         clusters.page_cluster(tmp_path, "crew", "a", "to all", thread=first["thread"])
     assert _escalations(tmp_path) == 1
+
+
+def test_retarget_does_not_move_a_page_through_a_silo_wall(hive: Path):
+    """R107: a moved page keeps its sender, and a reply to it crosses any wall, so the move must not."""
+    first = pager.page(hive, "solo", "solo", "first")
+    held = pager.page(hive, "solo", "solo", "later", after=first["id"])
+    assert held["status"] == "queued"
+    with pytest.raises(pager.PagerError, match=f"cannot retarget {held['id']} to dev: .*sealed in silo backend"):
+        pager.retarget(hive, held["id"], "dev")
+    inside_first = pager.page(hive, "dev", "qa", "first")
+    inside = pager.page(hive, "dev", "qa", "later", after=inside_first["id"])
+    assert pager.retarget(hive, inside["id"], "qa")["to"] == "qa"  # inside one silo it still moves
+
+
+def test_a_chat_cannot_join_a_sealed_cluster_by_itself(hive: Path):
+    """R107: a seal any agent could step through would seal nothing; the operator adds members."""
+    from hive_planner import pager_onboard
+
+    pager_onboard.join(hive, "solo", "s-solo")
+    with pytest.raises(pager.PagerError, match="sealed in silo backend: a chat cannot join it by itself"):
+        clusters.join(hive, "backend", "s-solo")
+    clusters.create(hive, "inner", members=["web"])
+    clusters.create(hive, "outer", members=["inner"], silo=True)
+    with pytest.raises(pager.PagerError, match="sealed in silo outer"):  # nested inside a silo is sealed too
+        clusters.join(hive, "inner", "s-solo")
+    assert clusters.join(hive, "open-room", "s-solo")["members"] == ["solo"]  # an open cluster still takes it
+    clusters.add(hive, "backend", ["solo"])  # the operator still can
+    assert "solo" in pager.load_config(hive)["clusters"]["backend"]["expanded"]

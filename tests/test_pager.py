@@ -1073,6 +1073,39 @@ def test_mcp_wait_shapes_for_a_held_lock_and_a_refusal(tmp_path):
     assert refused["ok"] is False and "error" in refused and "timeout" not in refused
 
 
+def test_mcp_pager_tools_answer_a_bad_number_argument_as_a_refusal(tmp_path):
+    """A number argument that is not one is ok=false with an error, never a JSON-RPC internal error."""
+    from hive_planner import mcp_server
+    root = _root(tmp_path)
+    (root / "pyproject.toml").write_text('[project]\nname = "scratch"\n', encoding="utf-8")
+    acked = mcp_server._tool_pager_ack({"root": str(root), "slot": "w5", "upto": "abc"})
+    assert acked["ok"] is False and acked["error"].startswith("bad argument:")
+    waited = mcp_server._tool_pager_wait({"root": str(root), "slot": "w5", "timeout": "soon"})
+    assert waited["ok"] is False and "bad argument" in waited["error"]
+    paged = mcp_server._tool_pager_page({"root": str(root), "to": "w5", "from": "b9", "body": "x",
+                                         "ack_within": "later"})
+    assert paged["ok"] is False and "bad argument" in paged["error"]
+
+
+def test_diag_report_and_trace_skip_a_torn_log_line_that_parses_as_a_number(tmp_path):
+    """A torn line can still be valid JSON (a bare number, a list): it is skipped, not a crash in the report."""
+    from hive_planner import pager_diag
+    root = _root(tmp_path)
+    pager.page(root, "w5", "b9", "hello")
+    with open(pager.store_paths(root)["pager_log"], "a", encoding="utf-8") as fh:
+        fh.write("1234\n[1, 2]\n")
+    assert pager_diag.report(root)["errors"] == []
+    assert any(r.get("event") == "page" for r in pager_diag.trace(root, "w5"))
+
+
+def test_serve_refuses_an_interval_that_is_not_more_than_zero(tmp_path, capsys):
+    """Zero spins the daemon with no pause; a negative sleep would raise and stop it on its first cycle."""
+    root = _root(tmp_path)
+    for bad in ("0", "-1"):
+        assert pager.main(["--root", str(root), "serve", "--interval", bad, "--cycles", "1"]) == 1
+        assert "--interval must be more than 0 seconds" in capsys.readouterr().err
+
+
 def test_mcp_wait_default_timeout_is_the_config_wait_timeout(tmp_path, monkeypatch):
     """TL60, R74: with no timeout argument, pager_wait waits wait_timeout_s, like the CLI."""
     from hive_planner import mcp_server
@@ -1307,6 +1340,20 @@ def test_process_closes_once_nothing_is_unread(tmp_path):
     assert report["ended"] == 1 and "w5" not in procs
     assert proc.poll() is not None                           # stdin closed, process exited
     assert page["id"] in {r["id"] for r in pager.latest_states(pager.read_slot(pager.slot_mailbox(root, "w5"))[0]).values()}
+
+
+def test_a_driven_process_ends_when_its_slot_loses_its_wake(tmp_path):
+    """A slot removed, or its wake cleared, while the daemon owns its process: that process is ended, not left
+    running with stdin open until the daemon stops."""
+    root, _ = _owned_root(tmp_path)
+    procs: dict = {}
+    pager.page(root, "w5", "b9", "hello")
+    pager.drive_wakes(root, procs)
+    proc = procs["w5"]["proc"]
+    (root / pager.CONFIG_NAME).write_text('[slots.w5]\nsession = "s-1"\n\n[slots.b9]\n', encoding="utf-8")
+    report = pager.drive_wakes(root, procs)
+    assert report["ended"] == 1 and "w5" not in procs
+    assert proc.poll() is not None
 
 
 def test_live_reader_suppresses_the_stdin_wake(tmp_path):

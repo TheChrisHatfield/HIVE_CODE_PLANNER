@@ -148,6 +148,8 @@ def _copies(root: Path) -> list[dict]:
                            "reply_to": head.get("reply_to"), "cluster": head.get("cluster"),
                            "from_cluster": head.get("from_cluster"), "from_nest": head.get("from_nest"),
                            "body": head.get("body") or "", "trust": head.get("trust"),
+                           # retargeted away: the page lives on in its new mailbox (same id)
+                           "moved": newest.get("kind") == "retarget",
                            "read": newest.get("status") == "acked" or cursor >= int(head.get("seq") or 0)})
     return copies
 
@@ -171,7 +173,9 @@ def messages(root: Path) -> list[dict]:
         groups.setdefault(key, []).append(copy)
     out = []
     for copies in groups.values():
-        head = min(copies, key=lambda c: (c["ts"] or "", c["seq"]))
+        head = min(copies, key=lambda c: (c["ts"] or "", c["seq"]))  # the first copy keeps the time it was sent
+        # a page moved to another slot counts once, where it is now: its old copy is not "Not delivered"
+        copies = [c for c in copies if not c["moved"]] or copies
         recipients = [{"slot": c["to"], "status": c["status"], "read": c["read"], "id": c["id"]} for c in copies]
         out.append({**{k: head[k] for k in ("id", "from", "kind", "ts", "thread", "reply_to", "from_cluster",
                                             "from_nest", "body", "trust")},
@@ -295,6 +299,16 @@ def _neg(ts: str) -> str:
     return "".join(chr(0x10FFFF - ord(ch)) for ch in ts)
 
 
+SUBTITLE_NAMES = 8  # a cluster's header names this many members; its chips list every one
+
+
+def _member_line(names: list[str]) -> str:
+    if not names:
+        return "no members"
+    shown = ", ".join(names[:SUBTITLE_NAMES])
+    return shown + (f" and {len(names) - SUBTITLE_NAMES} more" if len(names) > SUBTITLE_NAMES else "")
+
+
 def describe(config: dict, key: str) -> dict:
     """Title, subtitle, members and whether (and where) the operator may send in this conversation."""
     kind, _, rest = key.partition(":")
@@ -305,7 +319,7 @@ def describe(config: dict, key: str) -> dict:
                                                                    if body and body["gateway"] else "")
         return {"kind": "cluster", "title": rest, "members": members,
                 "names": {s: _name(config, s) for s in members},
-                "subtitle": (", ".join(_name(config, s) for s in members) or "no members") + flags,
+                "subtitle": _member_line([_name(config, s) for s in members]) + flags,
                 "target": rest if body else None,
                 "readonly": None if body else "This cluster no longer exists."}
     if kind == "dm":

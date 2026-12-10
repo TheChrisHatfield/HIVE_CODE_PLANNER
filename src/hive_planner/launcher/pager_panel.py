@@ -118,7 +118,7 @@ def snapshot(root: Path) -> dict:
         rows = pager_onboard.roster(root)
         nest = pager_nests.show(root)
     except (pager.PagerError, OSError) as exc:
-        return {"error": str(exc)}
+        return {"error": str(exc), "root": str(root)}
     agents = {r["slot"]: {"slot": r["slot"], "id": r["id"], "display": r["display"], "bound": r["bound"],
                           "active": bool(r["running"] or r["listener"]), "unread": r["unread"]} for r in rows}
     clusters = []
@@ -136,7 +136,7 @@ def snapshot(root: Path) -> dict:
                                                            if agents.get(s, {}).get("active")),
                          "size": len(body["expanded"])})
     peers = [{**p, "gap": pager_nests.handshake_gap(p)} for p in nest["peers"]]
-    return {"agents": list(agents.values()), "clusters": clusters,
+    return {"root": str(root), "agents": list(agents.values()), "clusters": clusters,
             "nest": {"name": nest["nest"], "enabled": nest["enabled"], "gateway": nest["gateway"],
                      "named": bool(config["nest"]["name"])},
             "peers": peers,
@@ -667,6 +667,12 @@ class PagerPanel:
     def on_save_settings(self) -> None:
         from hive_planner import pager_onboard
 
+        root = self.root_of()
+        if root is not None and self.snap.get("root") != str(root):
+            # the project changed and its settings are still being read: these fields are the last project's
+            messagebox.showwarning("Pager", "This project's settings are still loading. Try again in a moment.")
+            self.refresh(force=True)
+            return
         name = self.nest_name.get().strip()
         current = self.snap.get("nest", {})
         if name:

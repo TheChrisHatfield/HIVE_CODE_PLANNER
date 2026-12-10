@@ -419,3 +419,13 @@ def test_tapping_a_linked_nest_opens_its_chat(panel, repo: Path, tmp_path: Path,
     monkeypatch.setattr(panel.nest_canvas, "gettags", lambda item: ("nestpick", "peer:voice", "current"))
     panel._on_nest_pick()
     assert opened == ["nest:voice"] and panel.peer_pick.get() == "voice"
+
+
+def test_save_waits_while_a_switched_project_is_still_loading(panel, repo: Path):
+    """The fields still hold the last project's values until its snapshot lands: Save must not write them here."""
+    before = (repo / pager.CONFIG_NAME).read_bytes()
+    panel.snap = {**panel.snap, "root": str(repo.parent / "another")}
+    panel.self_join.set("auto")
+    panel.on_save_settings()
+    assert panel.warnings and "still loading" in str(panel.warnings[-1])
+    assert (repo / pager.CONFIG_NAME).read_bytes() == before

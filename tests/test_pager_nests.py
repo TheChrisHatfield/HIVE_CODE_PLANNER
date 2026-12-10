@@ -388,3 +388,16 @@ def test_outbox_prune_leaves_a_held_outbox_for_next_time(two, monkeypatch):
     future = dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=1)
     assert nests.prune_outbox(a, future) == 0
     assert outbox.read_bytes() == before and not list(outbox.parent.glob("*.tmp"))
+
+
+def test_a_torn_outbox_line_that_parses_as_a_number_is_skipped(two):
+    """A torn line can still be valid JSON: answering and pruning read past it instead of failing."""
+    import datetime as dt
+
+    a, _ = two
+    sent = nests.send(a, "voice", "main", "hello")["records"][0]
+    with open(nests._outbox(a), "a", encoding="utf-8") as fh:
+        fh.write("1234\n")
+    assert nests._sent_by(a, sent["id"])["from"] == "main"
+    future = dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=1)
+    assert nests.prune_outbox(a, future) == 1  # the real row goes; the torn line is kept, never misread

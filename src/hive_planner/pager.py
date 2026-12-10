@@ -872,6 +872,10 @@ def drive_wakes(root: Path, procs: dict) -> dict:
     except PagerError:
         return report
     now = _now()
+    for slot in list(procs):  # a slot removed, or its wake cleared, while its process runs: that process ends
+        if not config["slots"].get(slot, {}).get("wake") or slot in RESERVED:
+            _end_wake(procs.pop(slot))
+            report["ended"] += 1
     for slot, entry in config["slots"].items():
         template = entry.get("wake")
         if not template or slot in RESERVED:
@@ -1350,6 +1354,14 @@ def retarget(root: Path, page_id: str, to: str) -> dict:
     slot, rec = _lookup(root, page_id)
     if rec["status"] not in ("queued", "blocked"):
         raise PagerError(f"page {page_id} is {rec['status']}; only queued or blocked pages move")
+    # R107: the moved page keeps its sender, and a reply to it crosses any wall, so the move itself must not
+    # cross one. A cluster copy may move to another member of its cluster; a foreign page was checked by its Nest.
+    group = (rec.get("cluster") or "").partition("/")[0]
+    if not rec.get("from_nest") and new_slot not in config["clusters"].get(group, {}).get("expanded", []):
+        try:
+            silo_check(config, rec["from"], new_slot)
+        except PagerError as exc:
+            raise PagerError(f"cannot retarget {page_id} to {new_slot}: {exc}") from exc
     # Re-checked under the slot lock (T21j): a page promoted or taken since the lookup is not moved.
     if _transition_if(root, slot, page_id, frozenset({rec["status"]}), "cancelled",
                       expect_repage=rec["repage_count"], kind="retarget", body=f"retargeted to {new_slot}") is None:
@@ -1990,6 +2002,9 @@ def main(argv: list[str] | None = None) -> int:
                           ("interval", "serve_interval_s")):
             if getattr(args, flag, False) is None:  # flag exists and was not given: the config decides (TL57)
                 setattr(args, flag, float(load_config(root)["timing"][key]))
+        if getattr(args, "interval", None) is not None and not args.interval > 0:
+            # zero spins the daemon with no pause; a negative sleep raises and stops it on its first cycle
+            raise PagerError(f"--interval must be more than 0 seconds, not {args.interval:g}")
         if args.command == "brief":
             print(brief(root, _slot_for_cli(args)))
             return EXIT_OK

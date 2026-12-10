@@ -45,7 +45,8 @@ give the page to one ready member.
 
 - `PAGER cluster list`: clusters, modes and members. `PAGER roster` shows each slot's clusters.
 - `PAGER cluster join <name>` adds your slot (it creates the cluster when missing; `--mode any` sets the mode
-  then). `PAGER cluster leave <name>` takes it out. Join a cluster only when asked.
+  then). `PAGER cluster leave <name>` takes it out. Join a cluster only when asked. A sealed (silo) cluster
+  refuses a join: only the operator adds members there.
 - `PAGER page <cluster> --from <your slot> --body "..."` pages the group; you are never paged by your own send.
 - A page that came through a cluster shows `cluster=<name>/<batch>` on its card. Reply with the card's
   `reply:` line.

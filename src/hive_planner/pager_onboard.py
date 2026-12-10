@@ -227,6 +227,9 @@ def join(root: Path, name: str | None, session: str, *, force: bool = False, aut
     with `force` the slot is taken over and this chat's old binding is removed (one slot per chat).
     Refused when onboard.self_join is `off` (R103): then an operator binds slots by hand. `auto` marks a
     join made by the session hook (self_join = auto), for the log."""
+    if not (session or "").strip():
+        raise pager.PagerError("no chat session id: run this inside a chat, or pass the chat's id with --session "
+                               "(MCP: the `session` argument)")
     name = name or pager.agent_id(session)
     pager._check_slot_name(name)
     if name in pager.RESERVED:

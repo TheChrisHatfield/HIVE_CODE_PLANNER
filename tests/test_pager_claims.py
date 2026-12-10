@@ -753,3 +753,15 @@ def test_listener_hook_serves_the_slot_bound_to_its_session(tmp_path):
     done = subprocess.run([sys.executable, str(hook), "w5", "5"], input='{"session_id": "s2"}', env=env,
                           capture_output=True, text=True, timeout=60)
     assert done.returncode == 2 and f"id={rec['id']}" in done.stderr and "wait b9" in done.stderr
+
+
+def test_a_page_moved_to_another_slot_gets_one_wake_there(tmp_path):
+    """A page keeps its id and repage count when it moves (retarget after its slot was removed): the claim its
+    old slot won must not silence the new slot, and the new slot still gets exactly one wake."""
+    root = _root(tmp_path)
+    rec = _open_rec(root, pager.page(root, "w5", "b9", "hello")["id"])
+    assert pager_claims.claim(root, "w5", rec, "W1")["won"]
+    assert not pager_claims.claim(root, "w5", rec, "W4")["won"]  # the same slot: one wake
+    assert pager_claims.claim(root, "b9", rec, "W4")["won"]      # moved: its new slot is woken once
+    assert not pager_claims.claim(root, "b9", rec, "W1")["won"]
+    assert pager_claims.prune(root, grace_s=0) == 0  # the page is open: neither claim goes

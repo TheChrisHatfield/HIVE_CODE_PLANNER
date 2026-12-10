@@ -181,7 +181,7 @@ def _sent_by(root: Path, page_id: str) -> dict | None:
             row = json.loads(line)
         except ValueError:
             continue
-        if row.get("id") == page_id:
+        if isinstance(row, dict) and row.get("id") == page_id:  # a torn line may parse as a number
             return row
     return None
 
@@ -281,7 +281,8 @@ def prune_outbox(root: Path, cutoff: dt.datetime, dry_run: bool = False) -> int:
         keep = []
         for line in lines:
             try:
-                when = pager._parse_or_none(json.loads(line).get("ts"))
+                row = json.loads(line)
+                when = pager._parse_or_none(row.get("ts")) if isinstance(row, dict) else None
             except ValueError:
                 when = None
             if when is None or when >= cutoff:

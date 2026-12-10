@@ -340,7 +340,7 @@ def test_member_chips_filter_and_open_a_private_chat(tk_root, repo: Path):
         win.win.update()
         assert "Showing dev only" in win.readonly_label.cget("text") and win.pill.winfo_ismapped()
         win.win.update()
-        _tap_tag(win.chips, "chip:private", win._on_chip)
+        _tap_tag(win.chips, "chip-private", win._on_chip)
         assert win.current == "new:dev" and win.chat["target"] == "dev" and win.member is None
         assert not win.chips.winfo_ismapped()  # no chips in a private chat
         win._draft.set("just you")
@@ -470,5 +470,122 @@ def test_a_nest_chat_in_the_window_can_be_written_to(tk_root, tmp_path: Path):
         texts = [win.chat_canvas.itemcget(i, "text") for i in win.chat_canvas.find_all()
                  if win.chat_canvas.type(i) == "text"]
         assert "main@voice" in texts and "hi back" in texts
+    finally:
+        win.win.destroy()
+
+
+def test_resizing_redraws_the_chat_once_and_only_for_a_new_width(tk_root, repo: Path, monkeypatch):
+    """Review: a long chat takes hundreds of ms to lay out; a window drag must not redraw it per <Configure>,
+    and a height-only change (no re-wrap) must not redraw it at all. A tap on a chat draws it once."""
+    clusters.page_cluster(repo, "core", "main", "hello")
+    win = mw.MessagesWindow(tk_root, lambda: repo)
+    try:
+        draws = []
+        real = mw.draw_chat
+        monkeypatch.setattr(mw, "draw_chat", lambda *a, **k: draws.append(1) or real(*a, **k))
+        win.select("cluster:core")
+        assert len(draws) == 1  # one draw per tap, not two
+        width = win._drawn_width
+
+        class Event:
+            def __init__(self, w, h):
+                self.width, self.height = w, h
+
+        draws.clear()
+        win._on_chat_resize(Event(width, 900))  # taller only
+        assert draws == []
+        for w in range(width + 10, width + 60, 10):  # a drag: many widths in a row
+            win._on_chat_resize(Event(w, 500))
+        assert draws == []
+        win.win.after(mw.RESIZE_SETTLE_MS + 80)
+        win.win.update()
+        assert len(draws) == 1
+    finally:
+        win.win.destroy()
+
+
+def test_a_run_never_joins_two_agents_who_share_a_slot_name_across_nests():
+    """Review: main@voice and this repo's main are two agents; the second keeps its own name and avatar."""
+    ts = "2026-12-09T10:00:00+00:00"
+    rows = [{"from": "main", "from_nest": "voice", "mine": False, "ts": ts},
+            {"from": "main", "from_nest": None, "mine": False, "ts": ts},
+            {"from": "operator", "from_nest": "voice", "mine": False, "ts": ts},
+            {"from": "operator", "from_nest": None, "mine": True, "ts": ts}]
+    assert [mark["first"] for mark in mw.layout_runs(rows)] == [True, True, True, True]
+
+
+def test_a_long_chat_draws_its_newest_page_and_shows_earlier_ones_on_a_tap(tk_root, repo: Path, monkeypatch):
+    """Every message is several canvas items: a long chat draws one page, older ones wait behind a tap."""
+    monkeypatch.setattr(mw, "CHAT_PAGE", 10)
+    for i in range(25):
+        pager.page(repo, pager.OPERATOR_SLOT, "dev", f"line {i}")
+    win = mw.MessagesWindow(tk_root, lambda: repo)
+    try:
+        win.win.geometry("800x500")
+        win.select("dm:dev|operator")
+        win.win.update()
+        c = win.chat_canvas
+
+        def earlier() -> str | None:
+            found = c.find_withtag("earlier")
+            return c.itemcget(found[0], "text") if found else None
+
+        assert earlier() == "Show earlier messages (15)"
+        texts = [c.itemcget(i, "text") for i in c.find_all() if c.type(i) == "text"]
+        assert "line 24" in texts and "line 14" not in texts
+        win._on_earlier()
+        assert earlier() == "Show earlier messages (5)"
+        win._on_earlier()
+        assert earlier() is None
+        win.select("dm:dev|operator")  # the same chat again keeps what was opened
+        assert earlier() is None
+    finally:
+        win.win.destroy()
+
+
+def test_a_retargeted_page_is_one_message_at_its_new_slot_not_undelivered(repo: Path):
+    """retarget leaves a cancelled copy in the old mailbox under the same id: the chat counts the page once."""
+    first = pager.page(repo, "dev", pager.OPERATOR_SLOT, "first")
+    held = pager.page(repo, "dev", pager.OPERATOR_SLOT, "later", after=first["id"])
+    pager.retarget(repo, held["id"], "qa")
+    moved = [m for m in chat.messages(repo) if m["id"] == held["id"]]
+    assert len(moved) == 1
+    assert moved[0]["to"] == ["qa"] and moved[0]["receipt"] == "Queued"
+    assert moved[0]["ts"] == held["ts_utc"]  # still shown when it was sent, not when it moved
+
+
+def test_tapping_an_agent_who_left_says_so_and_keeps_the_chat(tk_root, repo: Path):
+    """A cluster chat keeps a departed agent's messages; tapping its name must not open a broken new chat."""
+    win = mw.MessagesWindow(tk_root, lambda: repo)
+    try:
+        win.select("cluster:core")
+        win.open_private("gone")
+        assert win.current == "cluster:core" and "gone is no longer on the pager" in win._error.get()
+        win.open_private("dev")
+        assert win.current in ("new:dev", chat.dm_key("dev"))
+    finally:
+        win.win.destroy()
+
+
+def test_a_long_member_list_grows_the_header_instead_of_spilling_over(tk_root, tmp_path: Path):
+    """A big cluster's subtitle wraps; the header grows to hold every line and the title stays clear of it."""
+    names = [f"agent{i:02d}" for i in range(40)]
+    (tmp_path / pager.CONFIG_NAME).write_text("".join(f"[slots.{n}]\n" for n in names), encoding="utf-8")
+    clusters.create(tmp_path, "big", members=names)
+    win = mw.MessagesWindow(tk_root, lambda: tmp_path)
+    try:
+        win.win.geometry("700x500")
+        win.select("cluster:big")
+        win.win.update()
+        h = win.header
+        texts = [i for i in h.find_all() if h.type(i) == "text"]
+        sub = next(i for i in texts if "agent00" in h.itemcget(i, "text"))
+        title = next(i for i in texts if h.itemcget(i, "text") == "big")
+        assert h.bbox(sub)[3] <= int(h.cget("height"))
+        assert h.bbox(title)[3] <= h.bbox(sub)[1] + 2
+        assert h.itemcget(sub, "text").startswith("agent00, ") and " and 32 more" in h.itemcget(sub, "text")
+        # every member still has a chip; past three rows they scroll, so the chat keeps its room
+        assert len(win.chips.find_withtag("chip")) == 2 * 41
+        assert int(win.chips.cget("height")) < float(win.chips.cget("scrollregion").split()[3])
     finally:
         win.win.destroy()

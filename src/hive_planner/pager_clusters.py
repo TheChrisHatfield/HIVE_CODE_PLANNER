@@ -192,10 +192,26 @@ def join(root: Path, name: str, session: str, *, mode: str = "all") -> dict:
     if mode not in pager.CLUSTER_MODES:
         raise pager.PagerError(f"mode must be one of {', '.join(pager.CLUSTER_MODES)}")
     slot = _own_slot(root, session)
+    config = pager.load_config(root)
+    if name in config["clusters"] and slot not in config["clusters"][name]["expanded"]:
+        walls = _silos_around(config, name)
+        if walls:  # R107: a seal an agent could step through by itself would seal nothing
+            raise pager.PagerError(f"cluster {name!r} is sealed in silo {', '.join(sorted(walls))}: a chat cannot "
+                                   "join it by itself; the operator adds members (cluster add)")
     result = _set_members(root, name, lambda listed, config: listed + ([slot] if slot not in listed else []),
                           create_mode=mode)
     pager._log(root, "cluster_join", cluster=name, slot=slot)
     return {**result, "slot": slot}
+
+
+def _silos_around(config: dict, name: str) -> set[str]:
+    """The sealed clusters that hold cluster `name`: itself when sealed, and every silo it is nested in."""
+    def holds(outer: str, seen: frozenset) -> bool:
+        children = config["clusters"].get(outer, {}).get("children", [])
+        return name in children or any(holds(c, seen | {c}) for c in children if c not in seen)
+
+    return {n for n, body in config["clusters"].items()
+            if body["silo"] and (n == name or holds(n, frozenset({n})))}
 
 
 def leave(root: Path, name: str, session: str) -> dict:
@@ -290,7 +306,9 @@ def page_cluster(root: Path, name: str, sender: str, body: str, *, as_cluster: s
     targets = route(root, config, name, None if from_nest else from_slot)
     if not targets:
         raise pager.PagerError(f"cluster {name!r} has no member to page (the sender is not paged by its own send)")
-    batch = uuid.uuid4().hex[:6]
+    # 12 hex like a page id: the chat merges a send's copies by <cluster>/<batch>, and at 6 a busy cluster was
+    # likely to draw one batch twice within a few thousand sends, folding two messages into one
+    batch = uuid.uuid4().hex[:12]
     thread = kwargs.pop("thread", None) or (None if kwargs.get("reply_to") and not from_nest
                                             else uuid.uuid4().hex[:12])
     # The thread is checked once for the whole send, before any copy: a closed or spent thread refuses it with

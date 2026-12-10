@@ -106,7 +106,7 @@ def _tail_events(root: Path, prefixes: tuple[str, ...], limit: int) -> list[dict
             rec = json.loads(line)
         except ValueError:
             continue
-        if rec.get("event", "").startswith(prefixes):
+        if isinstance(rec, dict) and str(rec.get("event", "")).startswith(prefixes):  # a torn line may parse as a number
             events.append(rec)
     return events[-limit:]
 
@@ -132,7 +132,7 @@ def trace(root: Path, slot: str, limit: int = 60) -> list[dict]:
             rec = json.loads(line)
         except ValueError:
             continue
-        if rec.get("slot") == slot or rec.get("to") == slot or rec.get("from") == slot:
+        if isinstance(rec, dict) and slot in (rec.get("slot"), rec.get("to"), rec.get("from")):
             rows.append(rec)
     return rows[-limit:]
 

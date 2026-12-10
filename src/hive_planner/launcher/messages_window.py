@@ -48,6 +48,9 @@ PAD_X, PAD_Y = 12, 7
 RUN_GAP, GROUP_GAP = 3, 12
 SEPARATE_AFTER = dt.timedelta(minutes=15)
 REFRESH_MS = 2500
+CHIP_ROWS = 3  # member chips shown before the row scrolls
+CHAT_PAGE = 120  # messages drawn per page; older ones wait behind a tap on "Show earlier"
+RESIZE_SETTLE_MS = 120  # a window drag's last <Configure> is followed by this pause before the chat re-wraps
 
 
 # --- pure helpers -----------------------------------------------------------------------------------------
@@ -101,18 +104,22 @@ def initials(name: str) -> str:
 
 def layout_runs(rows: list[dict]) -> list[dict]:
     """Per message: whether a time line goes above it, whether it starts or ends a run from one sender."""
+    # Who wrote it is the slot and its Nest: `main@voice` and this repo's own `main` are two agents, and another
+    # repo's person is not you, so neither may join the other's run (and lose its name and avatar).
+    who = [(m["from"], m.get("from_nest"), bool(m.get("mine"))) for m in rows]
+    whens = [local_time(m.get("ts")) for m in rows]  # each time parsed once (long chats: hundreds of rows)
     marks = []
     for i, m in enumerate(rows):
-        when = local_time(m.get("ts"))
+        when = whens[i]
         prev = rows[i - 1] if i else None
         nxt = rows[i + 1] if i + 1 < len(rows) else None
-        prev_when = local_time(prev.get("ts")) if prev else None
-        next_when = local_time(nxt.get("ts")) if nxt else None
+        prev_when = whens[i - 1] if prev else None
+        next_when = whens[i + 1] if nxt else None
         separated = prev is None or (when and prev_when and when - prev_when > SEPARATE_AFTER)
         next_separated = nxt is not None and when and next_when and next_when - when > SEPARATE_AFTER
         marks.append({"time_line": bool(separated) and when is not None,
-                      "first": bool(separated) or prev["from"] != m["from"] or bool(prev.get("system")),
-                      "last": nxt is None or nxt["from"] != m["from"] or bool(next_separated)
+                      "first": bool(separated) or who[i - 1] != who[i] or bool(prev.get("system")),
+                      "last": nxt is None or who[i + 1] != who[i] or bool(next_separated)
                       or bool(nxt.get("system"))})
     return marks
 
@@ -169,10 +176,14 @@ def draw_bubble(canvas: tk.Canvas, edge: float, y: float, text: str, mine: bool,
     return bx1, bx2, by2
 
 
-def draw_chat(canvas: tk.Canvas, chat: dict, width: int, now: dt.datetime | None = None) -> int:
-    """The whole conversation onto `canvas`; returns the height used."""
+def draw_chat(canvas: tk.Canvas, chat: dict, width: int, now: dt.datetime | None = None,
+              limit: int | None = None) -> int:
+    """The conversation onto `canvas` (only the newest `limit` messages when given, under a tappable
+    "earlier" line); returns the height used. Each message is several canvas items, so a long chat drawn
+    whole cost a quarter second on every tap and resize."""
     canvas.delete("all")
     rows = chat["messages"]
+    hidden = max(0, len(rows) - limit) if limit else 0
     # a Nest chat is a group too: any of that repo's agents may write, so each message says who (R114)
     group = chat["kind"] in ("cluster", "nest") or len({m["from"] for m in rows if not m["mine"]}) > 1
     max_w = max(160, min(420, int(width * 0.66)))
@@ -182,6 +193,11 @@ def draw_chat(canvas: tk.Canvas, chat: dict, width: int, now: dt.datetime | None
     if not rows:
         canvas.create_text(width / 2, 60, text="No messages yet. Say hello below.", font=FONT_NAME, fill=SUBTLE)
         return 120
+    if hidden:
+        canvas.create_text(width / 2, y, text=f"Show earlier messages ({hidden})", font=FONT_NAME,
+                           fill=COLORS["primary"], anchor="n", tags=("earlier",))
+        y += 22
+        rows = rows[hidden:]
     for m, mark in zip(rows, layout_runs(rows)):
         when = local_time(m.get("ts"))
         if mark["time_line"]:
@@ -235,12 +251,15 @@ class MessagesWindow:
         self.convs: list[dict] = []
         self.current: str | None = None
         self.chat: dict | None = None
+        self.chat_limit = CHAT_PAGE  # how many of the newest messages the open chat draws
         self.member: str | None = None  # R113: the one member a cluster chat is narrowed to, or None for all
         self._sig: tuple | None = None
         self._new_target = tk.StringVar(value="")
         self._draft = tk.StringVar(value="")
         self._error = tk.StringVar(value="")
         self._read_failed = False
+        self._drawn_width = -1  # the chat canvas width the bubbles were last wrapped for
+        self._resize_job: str | None = None
         self._build()
         self.reload(force=True)
         self.win.after(REFRESH_MS, self._tick)
@@ -276,6 +295,7 @@ class MessagesWindow:
         self.header.bind("<Configure>", lambda e: self._draw_header())
         self.chips = tk.Canvas(main, bg=SURFACE, height=36, highlightthickness=0, bd=0)
         self.chips.tag_bind("chip", "<ButtonRelease-1>", self._on_chip)
+        self._wheel(self.chips)  # a big cluster's chips scroll past CHIP_ROWS rows
         self.chips.bind("<Configure>", lambda e: self._draw_chips() if self.chat else None)
         self._chips_line = tk.Frame(main, bg=LINE, height=1)
         self._chips_line.pack(fill="x")
@@ -286,8 +306,9 @@ class MessagesWindow:
         self.chat_canvas.configure(yscrollcommand=bar.set)
         bar.pack(side="right", fill="y")
         self.chat_canvas.pack(side="left", fill="both", expand=True)
-        self.chat_canvas.bind("<Configure>", lambda e: self._draw_chat(keep_bottom=True))
+        self.chat_canvas.bind("<Configure>", self._on_chat_resize)
         self.chat_canvas.tag_bind("member", "<ButtonRelease-1>", self._on_member_tap)
+        self.chat_canvas.tag_bind("earlier", "<ButtonRelease-1>", self._on_earlier)
         self._wheel(self.chat_canvas)
 
         self.compose = tk.Frame(main, bg=SURFACE)
@@ -297,6 +318,7 @@ class MessagesWindow:
         self.entry = tk.Entry(self.pill, textvariable=self._draft, relief="flat", bd=0, font=FONT_BUBBLE,
                               bg=SURFACE, fg=INK, insertbackground=INK, highlightthickness=0)
         self.entry.bind("<Return>", lambda e: self.on_send())
+        self.entry.bind("<KP_Enter>", lambda e: self.on_send())  # the keypad's Enter sends too
         self.pill.bind("<Configure>", lambda e: self._draw_pill())
         self.pill.tag_bind("send", "<ButtonRelease-1>", lambda e: None if touch_dragging() else self.on_send())
         self.error_label = tk.Label(self.compose, textvariable=self._error, bg=SURFACE, fg=COLORS["error"],
@@ -340,6 +362,7 @@ class MessagesWindow:
                 return
             if self._sig is not None and self._sig[0] != sig[0]:
                 self.current, self.member = None, None  # another project: its own chats, not the last one's
+                self.chat_limit = CHAT_PAGE
             config = pager.load_config(root)
             msgs = pager_chat.all_messages(root, config)  # read once: the list and the open chat share it
             self.convs = pager_chat.conversations(root, msgs)
@@ -370,10 +393,11 @@ class MessagesWindow:
     def select(self, key: str) -> None:
         if key != self.current:
             self.member = None
+            self.chat_limit = CHAT_PAGE
         self.current = key
         self._error.set("")
-        self.reload(force=True)
-        self._draw_chat(keep_bottom=False, to_bottom=True)
+        self.reload(force=True)  # draws the chat once; a second full draw here doubled the cost of every tap
+        self.chat_canvas.yview_moveto(1.0)
 
     # -- conversation list --------------------------------------------------------------------------------
 
@@ -400,7 +424,8 @@ class MessagesWindow:
             c.create_text(64, y + 35, text=preview.replace("\n", " "), font=FONT_NAME, fill=sub, anchor="nw")
             if conv["waiting"]:
                 c.create_oval(width - 36, y + 34, width - 16, y + 54, fill=ON_MINE if chosen else MINE, outline="")
-                c.create_text(width - 26, y + 44, text=str(conv["waiting"]), font=FONT_META,
+                count = str(conv["waiting"]) if conv["waiting"] < 100 else "99+"  # three digits overflow the badge
+                c.create_text(width - 26, y + 44, text=count, font=FONT_META,
                               fill=MINE if chosen else ON_MINE)
             c.create_rectangle(0, y, width, y + 64, outline="", fill="", tags=(f"row:{conv['key']}",))
             y += 68
@@ -443,7 +468,12 @@ class MessagesWindow:
         width = max(c.winfo_width(), 300)
         draw_avatar(c, width / 2, 30, 20, self.chat["title"], self.chat["kind"])
         c.create_text(width / 2, 58, text=self.chat["title"], font=FONT_HEADER, fill=INK)
-        c.create_text(width / 2, 74, text=self.chat["subtitle"], font=FONT_NAME, fill=SUBTLE, width=width - 40)
+        # a big cluster's member list wraps: anchored from its top, with the header grown to hold every line
+        sub = c.create_text(width / 2, 67, text=self.chat["subtitle"], font=FONT_NAME, fill=SUBTLE,
+                            width=width - 40, anchor="n", justify="center")
+        height = max(86, int(c.bbox(sub)[3]) + 8)
+        if int(c.cget("height")) != height:
+            c.configure(height=height)
         self._draw_chips()
 
     # -- one member of a cluster (R113) --------------------------------------------------------------------
@@ -481,23 +511,29 @@ class MessagesWindow:
                 fill, ink, line = SURFACE, MINE, MINE
             else:
                 fill, ink, line = (MINE, ON_MINE, MINE) if chosen else (THEIRS, INK, THEIRS)
-            tags = ("chip", f"chip:{value}")
+            # the private chip has its own tag: a member slot named "private" stays a member chip
+            tags = ("chip", "chip-private") if value == "private" else ("chip", f"chip:{value}")
             c.create_polygon(rounded_rect(x, y, x + chip_w, y + chip_h, chip_h / 2), smooth=True, fill=fill,
                              outline=line, tags=tags)
             c.create_text(x + chip_w / 2, y + chip_h / 2, text=label, font=font, fill=ink, tags=tags)
             x += chip_w + gap
-        c.configure(height=int(y + chip_h + 6))
+        # at most CHIP_ROWS rows show; a big cluster's other chips scroll (wheel or drag), so the chat keeps room
+        total = int(y + chip_h + 6)
+        shown = min(total, int(CHIP_ROWS * (chip_h + gap) + 6))
+        c.configure(height=shown, scrollregion=(0, 0, width, total))
+        if total <= shown:
+            c.yview_moveto(0)
 
     def _on_chip(self, _event=None) -> None:
         if touch_dragging():
             return
-        value = next((t[5:] for t in self.chips.gettags("current") if t.startswith("chip:")), None)
-        if value is None:
-            return
-        if value == "private":
+        tags = self.chips.gettags("current")
+        if "chip-private" in tags:
             self.open_private(self.member)
             return
-        self.set_member(value or None)
+        value = next((t[5:] for t in tags if t.startswith("chip:")), None)
+        if value is not None:
+            self.set_member(value or None)
 
     def set_member(self, member: str | None) -> None:
         """Narrow the cluster chat to one member (None: everyone). Writing still goes to the whole cluster."""
@@ -505,6 +541,18 @@ class MessagesWindow:
         self._draw_header()
         self._draw_chat(keep_bottom=False, to_bottom=True)
         self._show_compose(self.chat)
+
+    def _on_earlier(self, _event=None) -> None:
+        """Draw one more page of older messages, keeping the message that was at the top in view."""
+        if touch_dragging():
+            return
+        c = self.chat_canvas
+        before = float(c.cget("scrollregion").split()[3]) if c.cget("scrollregion") else 0.0
+        self.chat_limit += CHAT_PAGE
+        self._draw_chat(keep_bottom=False)
+        after = float(c.cget("scrollregion").split()[3]) if c.cget("scrollregion") else 0.0
+        if after > 0:
+            c.yview_moveto(max(0.0, (after - before) / after))
 
     def _on_member_tap(self, _event=None) -> None:
         if touch_dragging():
@@ -520,8 +568,37 @@ class MessagesWindow:
         if not slot or slot == pager.OPERATOR_SLOT:
             return
         key = pager_chat.dm_key(slot)
-        self.select(key if any(c["key"] == key for c in self.convs) else f"new:{slot}")
+        if not any(c["key"] == key for c in self.convs):
+            root = self.root_of()
+            try:
+                known = root is not None and slot in pager.load_config(root)["slots"]
+            except (pager.PagerError, OSError):
+                known = False
+            if not known:  # an agent that has left: its old messages stay, but there is no one to write to
+                self._error.set(f"{slot} is no longer on the pager.")
+                return
+            key = f"new:{slot}"
+        self.select(key)
         self.entry.focus_set()
+
+    def _on_chat_resize(self, event) -> None:
+        """A long chat takes a while to lay out (hundreds of ms for hundreds of messages), and a window drag sends
+        a <Configure> per step. Only a new width changes how bubbles wrap: a height change just resizes the
+        scroll area, and a width change redraws once, after the drag pauses."""
+        c = self.chat_canvas
+        if event.width == self._drawn_width:
+            region = c.cget("scrollregion").split()
+            if len(region) == 4:
+                c.configure(scrollregion=(0, 0, region[2], max(float(region[3]), event.height)))
+            return
+        if self._resize_job is not None:
+            c.after_cancel(self._resize_job)
+        self._resize_job = c.after(RESIZE_SETTLE_MS, self._redraw_after_resize)
+
+    def _redraw_after_resize(self) -> None:
+        self._resize_job = None
+        if self.chat_canvas.winfo_exists():  # the window may have closed during the pause
+            self._draw_chat(keep_bottom=True)
 
     def _draw_chat(self, keep_bottom: bool = True, to_bottom: bool = False) -> None:
         c = self.chat_canvas
@@ -532,8 +609,9 @@ class MessagesWindow:
         from hive_planner import pager_chat
 
         width = max(c.winfo_width(), 320)
+        self._drawn_width = c.winfo_width()
         shown = pager_chat.only_member(self.chat, self.member) if self.member else self.chat
-        height = draw_chat(c, shown, width)
+        height = draw_chat(c, shown, width, limit=self.chat_limit)
         c.configure(scrollregion=(0, 0, width, max(height, c.winfo_height())))
         if to_bottom or (keep_bottom and at_bottom):
             c.yview_moveto(1.0)
