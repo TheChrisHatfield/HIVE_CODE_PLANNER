@@ -66,12 +66,6 @@ Hive records durable facts about how your project is built in `AGENTS.md`, which
 
 Once a feature has `spec.md`, `plan.md` and `tasks.md`, CodeSpec works through the tasks one at a time. Each task passes a check (build, quick tests, wiring audit) before it is accepted and committed. Choose a **1-pack** (one agent pass) or a **4-pack** (separate coder, checker and reviewer passes). It does not write the spec.
 
-By default CodeSpec refuses to run on `main`, so you can work on a feature branch and merge it later. If you prefer a single branch, turn this on once per project and CodeSpec will commit and push straight to `main`:
-
-```powershell
-py -3.11 -m hive_planner implementation-loop settings --allow-trunk on
-```
-
 ```powershell
 py -3.11 -m hive_planner implementation-loop install --pack 4-pack
 ```
