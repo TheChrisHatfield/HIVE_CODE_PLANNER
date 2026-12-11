@@ -464,7 +464,7 @@ def _version() -> str:
 
         return version("hive-planner")
     except Exception:
-        return "1.3.0"
+        return "1.4.0"
 
 
 class _FrameError(ValueError):

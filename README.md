@@ -142,7 +142,7 @@ To launch it, run `hive-planner-ui` after installing, or double-click `scripts\H
 
 ## Changelog
 
-Release history and in-progress work: [`CHANGELOG.md`](CHANGELOG.md). Published builds: [GitHub Releases](https://github.com/TheChrisHatfield/HIVE_CODE_PLANNER/releases) (current package version **1.3.0** in `pyproject.toml`).
+Release history and in-progress work: [`CHANGELOG.md`](CHANGELOG.md). Published builds: [GitHub Releases](https://github.com/TheChrisHatfield/HIVE_CODE_PLANNER/releases) (current package version **1.4.0** in `pyproject.toml`).
 
 ## Layout
 

@@ -12,7 +12,53 @@ Authoritative stage tables: [`docs/delta/STAGE_ROADMAP.md`](docs/delta/STAGE_ROA
 
 ## [Unreleased]
 
-Work on `main` after [v1.3.0](https://github.com/TheChrisHatfield/HIVE_CODE_PLANNER/releases/tag/v1.3.0) (~**480+** commits; not yet tagged). These lanes are active in-repo but not part of the v1.3.0 package tag: **Voice_Bot**, **bug-hunt**, **implementation-loop**, **agnostic-loop**, **controls-execute**, **Moshi_Tool_Lane**, and related desktop/launcher work.
+---
+
+## [1.4.0] - 2026-12-10
+
+The two headline additions are **hive-pager**, which lets coding agents message and wake each other, and **Voice_Bot**, a spoken interface to your coding agent.
+
+### Highlights
+
+- **hive-pager (new):** agents page each other directly, and a page wakes an idle chat.
+- **Voice_Bot (new, experimental):** talk about your code, delegate tasks, and hear results.
+- **Coding loops (new):** CodeSpec, bug hunt and the agnostic loop.
+- **Desktop app:** Controls tab, voice panel, Messages window and a refreshed look.
+- **MCP server (new):** any MCP agent can call Hive Planner.
+
+### hive-pager (agent-to-agent paging)
+
+Replaces the shared Markdown message log with one program that delivers pages and wakes the recipient.
+
+- **Paging and wake:** each agent has a slot with an ordered queue. A page wakes the idle chat, which reads it, replies and acknowledges it. Unanswered pages are re-sent and then escalated to you.
+- **Joining:** one command to join, agent ids, a roster of who is reachable, and automatic cleanup of stale entries.
+- **Clusters:** page a group by one name, either every member or whichever one is ready. Clusters can be nested.
+- **Sealed clusters:** members cannot start a message to outsiders unless you open a gate.
+- **Nests:** each repository has its own pager, and linked repositories can page each other.
+- **Messages window:** read the traffic and write to agents from the desktop app.
+
+```text
+py -3.11 -m hive_planner.pager install-hooks
+py -3.11 -m hive_planner.pager join <name>
+py -3.11 -m hive_planner.pager roster
+```
+
+### Desktop app
+
+- Rounded panels, pill buttons and chip tabs; the voice panel hides in narrow windows; window position is remembered; touch mode setting.
+- Smoother window resizing and dragging, with the paint mode chosen from measured layout cost.
+- Home buttons can be grouped and rearranged.
+
+### Also added
+
+- **Browser extension:** save a shared ChatGPT conversation as Markdown (`browser-ext`).
+- **GPU router:** one switch over interchangeable GPU scheduling backends.
+- **Moshi tool lane:** Moshi can propose tool calls that run only after you approve them.
+- **PersonaPlex migration (in progress):** work toward replacing the Moshi-RAG speech model.
+
+### Documentation
+
+- README now explains each feature on its own, with a getting-started section.
 
 ### Voice_Bot and Moshi (conversation layer)
 
@@ -37,13 +83,12 @@ py -3.11 -m pytest tests -q -k voice
 - **Ranking robustness:** NaN-safe reads, integer digit strings, import-time side effects removed from 603-blend restore, 909-mix refit, GAN scoring/best-fold, weak-batch adds, and stratified fit helpers; seventh-signal guard uses word boundaries so filenames like `auto_hivectm_guard_e2e.py` are not false guarded negatives.
 - **R10 — exploration and attribution:** bounded uncertainty coverage bonus; versioned attribution on queue rows; direct override with repository containment and symlink-aware source validation; Python/C# fixtures with grounded labels.
 - **R11 — empty-search recovery:** bounded empty-result recovery state with confidence; recovery controller after normal empty threshold; prompt/hook wiring carries recovery metadata; malformed `continue.json` and legacy row fixtures covered in tests.
-- **Hooks and transcripts:** empty hook payload when recovery is exhausted (Cursor does not start another pass); UTF-16 LE transcripts and hooks without BOM keep memory notices and hunt continuation correct on Windows.
+- **Hooks and transcripts:** empty hook payload when recovery is exhausted (the IDE does not start another pass); UTF-16 LE transcripts and hooks without BOM keep memory notices and hunt continuation correct on Windows.
 
 Entry points:
 
 ```text
-py -3.11 -m hive_planner bug-hunt install
-py -3.11 -m hive_planner bug-hunt status
+py -3.11 -m hive_planner bug-hunt
 ```
 
 ### Implementation loop and CodeSpec (desktop)
@@ -87,7 +132,7 @@ Many fixes target **UTF-16 LE** files saved without a BOM (common on Windows): h
 - **bug-hunt** listed first in `AGENTS.md` active lanes so wiring audit and CodeSpec default to that feature when multiple lanes are open.
 - **`hive-voice-bot` extension** tracked in-repo as baseline before bug-hunt fixes.
 
-### Validation (Unreleased)
+### Validation
 
 ```text
 py -3.11 -m hive_planner roadmap-status
@@ -192,7 +237,7 @@ Core **cartridge compiler** pipeline, change-impact tooling, embedding retrieval
 | 1.1.0 | 7 | 18/18 |
 | 1.2.0 | 8 | 20/20 |
 | 1.3.0 | 9 | 22/22 |
-| Unreleased | — | 22/22 plus active feature lanes (Voice_Bot, etc.) |
+| 1.4.0 | — | 22/22 plus feature lanes (hive-pager, Voice_Bot, coding loops) |
 
 ---
 

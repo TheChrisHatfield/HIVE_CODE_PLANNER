@@ -364,7 +364,7 @@ def write_build_stamp(
 
             hive_version = version("hive-planner")
         except Exception:
-            hive_version = "1.3.0"
+            hive_version = "1.4.0"
     payload = {
         "git_sha": git_sha,
         "hive_version": hive_version,

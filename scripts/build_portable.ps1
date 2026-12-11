@@ -305,7 +305,7 @@ try {
 }
 $stamp = [ordered]@{
     git_sha      = $gitSha
-    hive_version = "1.3.0"
+    hive_version = "1.4.0"
     built_at     = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
 }
 $stamp | ConvertTo-Json | Set-Content -Path (Join-Path $stampDir "build-stamp.json") -Encoding UTF8
