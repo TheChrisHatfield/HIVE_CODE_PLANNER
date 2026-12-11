@@ -83,6 +83,14 @@ def test_the_shipped_guide_needs_nothing_appended() -> None:
     assert user_guide.load_user_guide(LauncherConfig(hive_planner_root=str(ROOT))) == GUIDE
 
 
+def test_guide_with_windows_line_endings_reads_the_same(tmp_path: Path) -> None:
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / "README.md").write_bytes(GUIDE.replace("\n", "\r\n").encode("utf-8"))
+    text = user_guide.load_user_guide(LauncherConfig(hive_planner_root=str(tmp_path)))
+    assert "\r" not in text
+    assert text == user_guide.load_user_guide(LauncherConfig(hive_planner_root=str(ROOT)))
+
+
 def test_messy_input_loses_no_text() -> None:
     assert inline_parts("2 ** 3 is **eight") == [("2 ** 3 is **eight", "")]
     extra = parse_guide("| A | B |\n|---|---|\n| name | one | two |\n")

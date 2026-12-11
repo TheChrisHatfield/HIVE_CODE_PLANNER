@@ -202,7 +202,7 @@ def load_user_guide(config: LauncherConfig | None = None) -> str:
     text: str | None = None
     if readme_on_disk:
         try:
-            text = _read_guide_text(path)
+            text = _read_guide_text(path).replace("\r\n", "\n").replace("\r", "\n")
         except (OSError, UnicodeError):
             text = None
     if text is None:
