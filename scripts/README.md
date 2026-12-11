@@ -18,7 +18,7 @@ Specification still depends on the context the agent has when it writes. Hive su
 
 Hive then passes the context to **Spec Kit**. Spec Kit writes the specification, the plan, and the tasks. The coding agent implements the tasks.
 
-This window is the desktop control panel for that workflow. It runs on your PC (no browser). Use it to link or create a project, open it in Cursor, run a health check, enable loops (**CodeSpec**, bug hunt, agnostic loop), and let an agent call Hive over MCP. The buttons call the same commands as `py -3.11 -m hive_planner ...`.
+This window is the desktop control panel for that workflow. It runs on your PC (no browser). Use it to link or create a project, open it in your IDE, run a health check, enable loops (**CodeSpec**, bug hunt, agnostic loop), and let an agent call Hive over MCP. The buttons call the same commands as `py -3.11 -m hive_planner ...`.
 
 ---
 
@@ -81,7 +81,7 @@ Buttons sit in titled groups. **Arrange groups** (or **Settings → Arrange Home
 | Button | What it does |
 |--------|----------------|
 | **Run health check** | Checks planning files, specs, maps, and vendor overlays on the active project. Read **Output** at the bottom if a step fails. |
-| **Open in Cursor** | Opens the active project in Cursor. |
+| **Open in IDE** | Opens the active project in your IDE. |
 | **Sync impact maps** | Refreshes the files that list which source files and tests a planning change touches. |
 | **Deploy agent handoff** | Copies Spec Kit and Continual Learning into the project (`.hive/spec-kit/`, `.cursor/plugins/hive-continual-learning/`, `.hive/upstream-pins.json`). Refreshes overlays only when the patch rev changes. |
 | **Update** | After you update Hive Planner, compares the linked project to this Hive Planner and recopies Hive-owned files that differ. Matching files stay. Customized seeds that stay are the example spec, example plan, example tasks, example micro file, and the candidates template. |
@@ -92,7 +92,7 @@ Buttons sit in titled groups. **Arrange groups** (or **Settings → Arrange Home
 | **CodeSpec** | Opens **Controls** and scrolls to a CodeSpec block. If the tab only has other loops, it adds a CodeSpec block. |
 | **Verify vendor pins** | Checks that the Spec Kit and Continual Learning copies match the versions Hive expects. |
 | **Scan legacy deployment** | Looks for an older marketplace install of Continual Learning. |
-| **Agent prompt templates** | Prompts you can paste into Cursor chat. |
+| **Agent prompt templates** | Prompts you can paste into your IDE chat. |
 | **Rosetta cartridge eject** | Exports a planning pack you can upload to Gemini, Perplexity, or ChatGPT. |
 | **Check wiring audit** / **Record wiring audit…** | Record that you ran the project’s checks before memory is written into `AGENTS.md`. |
 | **Promote memory…** | Applies approved notes into `AGENTS.md`. |
@@ -113,7 +113,7 @@ Controls runs on the active project. Each block is one loop.
 
 | Loop | What it is for | Commands | Fields on that block |
 |------|----------------|----------|----------------------|
-| **Bug hunt** | Finds and fixes bugs in the project, then commits locally. Saying **bug hunt** in Cursor chat starts it after Enable. | Enable, Check install | Fix ceiling (1–200 committed fixes; default 50). Pause seconds (blank is 10; 0 skips the wait). The stop hook waits, then starts the next pass |
+| **Bug hunt** | Finds and fixes bugs in the project, then commits locally. Saying **bug hunt** in your IDE chat starts it after Enable. | Enable, Check install | Fix ceiling (1–200 committed fixes; default 50). Pause seconds (blank is 10; 0 skips the wait). The stop hook waits, then starts the next pass |
 | **CodeSpec** | Codes the open tasks in a finished spec, one task at a time. It does not write the spec. | Enable, Check pack, Status, Start, Handoff, Check, Accept, Commit | Pack, feature id (blank uses the first `AGENTS.md` **Active feature**, currently **bug-hunt**), allow dirty start, force feature, continue after cap. A step list shows the pack order and where it stopped. |
 | **Agnostic loop** | Picks the next small slice of work and pauses for a review. This is not a bug hunt and it does not code a spec. | Enable, Check install, Rewards, Status, Arm, Begin, Review, Observe hit, Observe miss, Choose | Reward, cycles, review note, open counts, sims, horizon, seed, arm after choose |
 
@@ -133,7 +133,7 @@ On the Controls tab this loop is named **CodeSpec**. Use it when the feature alr
 4. After the code change: **Check** (build, quick tests, wiring audit), then **Run**.
 5. **Accept**, then **Commit**, after check and review passed.
 
-You can also type **implementation loop** or **code spec** in Cursor chat on that project. **Install CodeSpec** on Controls installs on the Cursor window in front.
+You can also type **implementation loop** or **code spec** in your IDE chat on that project. **Install CodeSpec** on Controls installs on the IDE window in front.
 
 New projects do not install this loop unless you pass `--implementation-loop-pack`.
 
@@ -159,7 +159,7 @@ This loop chooses one kind of work, does one slice, then stops for a review. It 
 
 To rename the kinds of work, replace `.hive/agnostic-loop/catalog.json` in the project.
 
-In Cursor chat, say **agnostic loop** or **hive loop kit**.
+In your IDE chat, say **agnostic loop** or **hive loop kit**.
 
 New projects do not install this loop unless you pass `--agnostic-loop`.
 
@@ -178,14 +178,14 @@ The project can also run `py -3.11 scripts/agnostic_loop.py` with `arm`, `begin`
 1. **Add link…**
 2. Choose the folder. It should contain `START_HERE.md` or other Hive planning files.
 3. **Set as active**.
-4. **Open in Cursor** when you want to edit.
+4. **Open in IDE** when you want to edit.
 
 **Create a project**
 
 1. Enter a name and a target folder. The folder must be outside the Hive Planner repo.
 2. **Profile:** **full** adds more starter files. **minimal** adds fewer.
 3. **Create project**.
-4. Open the new folder in Cursor and start from `START_HERE.md`.
+4. Open the new folder in your IDE and start from `START_HERE.md`.
 
 **Recent projects:** select one and click **Set as active**. Home then uses that folder.
 
@@ -201,13 +201,13 @@ The project can also run `py -3.11 scripts/agnostic_loop.py` with `arm`, `begin`
 | **Install / update Hive** | Reinstalls Hive after you pull new code |
 | **Reset onboarding** | Shows the first-time wizard again |
 | **Show console** | On Windows, shows a window with errors |
-| **Agent MCP → Enable** | Lets any MCP agent call this Hive Planner. Writes `hive-planner` into that repo’s `.cursor/mcp.json` for Cursor. Copy launch command for any other agent. Reload MCP in that agent after you add it. |
+| **Agent MCP → Enable** | Lets any MCP agent call this Hive Planner. Writes `hive-planner` into that repo’s `.cursor/mcp.json`. Copy launch command for any other agent. Reload MCP in that agent after you add it. |
 | **Agent MCP → Disable** | Removes that connection and leaves other MCP servers as they are |
 | **Copy launch command** | Copies `py -3.11 -m hive_planner mcp-serve` |
 
 ## Agent MCP
 
-Settings **Agent MCP → Enable** lets any MCP agent call this Hive Planner. It writes `hive-planner` into that repo's `.cursor/mcp.json` for Cursor. Copy launch command for any other agent. Reload MCP in that agent after you add it.
+Settings **Agent MCP → Enable** lets any MCP agent call this Hive Planner. It writes `hive-planner` into that repo's `.cursor/mcp.json`. Copy launch command for any other agent. Reload MCP in that agent after you add it.
 
 CLI: `py -3.11 -m hive_planner mcp-serve` (portable: `HivePlanner.exe --hive-cli mcp-serve`).
 
@@ -219,13 +219,13 @@ CLI: `py -3.11 -m hive_planner mcp-serve` (portable: `HivePlanner.exe --hive-cli
 
 1. Open Hive Planner.
 2. **Projects → Add link…** and choose the repo.
-3. **Open in Cursor**.
+3. **Open in IDE**.
 4. Before you hand it off: **Home → Run health check** and fix what **Output** lists.
 
 **Start a new project**
 
 1. **Projects**: name, folder, profile, **Create project**.
-2. **Open in Cursor**.
+2. **Open in IDE**.
 3. Follow `START_HERE.md` in the new folder.
 
 **Code a finished spec**
@@ -235,7 +235,7 @@ CLI: `py -3.11 -m hive_planner mcp-serve` (portable: `HivePlanner.exe --hive-cli
 3. **Status**, then **Start**, then **Run**.
 4. **Check**, then **Run**.
 5. **Accept**, then **Commit**, after check and review passed.
-6. Or type **implementation loop** or **code spec** in Cursor chat, or press **Install CodeSpec**.
+6. Or type **implementation loop** or **code spec** in your IDE chat, or press **Install CodeSpec**.
 
 **Python or install failed**
 
@@ -278,7 +278,7 @@ CLI: `py -3.11 -m hive_planner mcp-serve` (portable: `HivePlanner.exe --hive-cli
 
 ## Unified vendor path (Spec Kit + Continual Learning)
 
-**Deploy agent handoff** copies Hive’s Spec Kit templates and Continual Learning plugin into your project. You do not install them from the Cursor marketplace for Hive work.
+**Deploy agent handoff** copies Hive’s Spec Kit templates and Continual Learning plugin into your project. You do not install them from the IDE marketplace for Hive work.
 
 | File or folder | What it is |
 |----------------|------------|

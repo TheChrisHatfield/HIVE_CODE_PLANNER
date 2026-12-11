@@ -70,7 +70,7 @@ Once a feature has `spec.md`, `plan.md` and `tasks.md`, CodeSpec works through t
 py -3.11 -m hive_planner implementation-loop install --pack 4-pack
 ```
 
-In Cursor chat, say **code spec**.
+In your IDE chat, say **code spec**.
 
 ### Bug hunt
 
@@ -80,7 +80,7 @@ A continuous loop that looks for one bug per pass, fixes it, commits locally and
 py -3.11 -m hive_planner bug-hunt --iterations 20
 ```
 
-In Cursor chat, say **bug hunt** to start and **stop the bug hunt** to stop.
+In your IDE chat, say **bug hunt** to start and **stop the bug hunt** to stop.
 
 ### Agnostic loop
 
@@ -158,6 +158,6 @@ Release history and in-progress work: [`CHANGELOG.md`](CHANGELOG.md). Published 
 | `plans/` | Planning artifacts, specs, and task breakdowns |
 | `src/` | Source code and scripts |
 | `CHAT_HISTORY/` | Development-only chat export. Not source. Do not compile it or treat it as build input. |
-| `.cursor/` | Cursor IDE rules and project guidance |
+| `.cursor/` | IDE rules and project guidance |
 
 
