@@ -16,12 +16,12 @@ Authoritative stage tables: [`docs/delta/STAGE_ROADMAP.md`](docs/delta/STAGE_ROA
 
 ## [1.4.0] - 2026-12-10
 
-The two headline additions are **hive-pager**, which lets coding agents message and wake each other, and **Voice_Bot**, a spoken interface to your coding agent.
+The two headline additions are **hive-pager**, which lets coding agents message and wake each other, and **Voice_Bot**, a spoken interface to your coding agent. Voice_Bot is **experimental and a work in progress**: it is not fully implemented, and parts of it are still being built and tested.
 
 ### Highlights
 
 - **hive-pager (new):** agents page each other directly, and a page wakes an idle chat.
-- **Voice_Bot (new, experimental):** talk about your code, delegate tasks, and hear results.
+- **Voice_Bot (new, experimental, work in progress):** talk about your code, delegate tasks, and hear results. Not fully implemented yet; some live-hardware checks are still open.
 - **Coding loops (new):** CodeSpec, bug hunt and the agnostic loop.
 - **Desktop app:** Controls tab, voice panel, Messages window and a refreshed look.
 - **MCP server (new):** any MCP agent can call Hive Planner.
@@ -69,7 +69,9 @@ py -3.11 -m hive_planner.pager roster
 
 - README now explains each feature on its own, with a getting-started section.
 
-### Voice_Bot and Moshi (conversation layer)
+### Voice_Bot and Moshi (conversation layer, experimental)
+
+Work in progress. Voice_Bot is not fully implemented; the items below are built and tested so far, and the remaining work is tracked in [`docs/specs/Voice_Bot/tasks.md`](docs/specs/Voice_Bot/tasks.md).
 
 Voice_Bot is the hosted voice session: permissions, task bridge, evidence, and adapters. **Moshi** is the primary duplex speech layer inside Voice_Bot (not a separate product).
 

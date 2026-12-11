@@ -116,9 +116,9 @@ py -3.11 -m hive_planner ci-check
 
 Any agent that speaks MCP can call Hive Planner directly: run health checks, drive CodeSpec and the agnostic loop, and manage memory. Enable it with **Settings → Agent access → Enable**, or run `py -3.11 -m hive_planner mcp-serve`.
 
-### Voice Bot (experimental)
+### Voice Bot (experimental, work in progress)
 
-A spoken interface to your coding agent. You ask about the code in view or hand off a task, and it speaks results based on what the agent actually did. It uses a Moshi speech server that you run yourself, and needs the `voice` extra. Some live-hardware checks are still open: see [`docs/specs/Voice_Bot/spec.md`](docs/specs/Voice_Bot/spec.md).
+Voice Bot is not fully implemented yet. A spoken interface to your coding agent. You ask about the code in view or hand off a task, and it speaks results based on what the agent actually did. It uses a Moshi speech server that you run yourself, and needs the `voice` extra. Some live-hardware checks are still open: see [`docs/specs/Voice_Bot/spec.md`](docs/specs/Voice_Bot/spec.md).
 
 ### Shared graph memory
 
