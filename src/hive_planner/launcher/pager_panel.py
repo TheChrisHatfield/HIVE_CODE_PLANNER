@@ -129,6 +129,7 @@ def snapshot(root: Path) -> dict:
         nest = pager_nests.show(root)
         # without `busy`: the card does not show it, and it flips with every reply, which would redraw the card
         chats = [{k: v for k, v in c.items() if k != "busy"} for c in pager_onboard.open_chats(root)]
+        chats += pager_onboard.other_ide_agents(root)  # not running chats, but listed so they can be removed
     except (pager.PagerError, OSError) as exc:
         return {"error": str(exc), "root": str(root)}
     agents = {r["slot"]: {"slot": r["slot"], "id": r["id"], "display": r["display"], "bound": r["bound"],
@@ -158,6 +159,8 @@ def snapshot(root: Path) -> dict:
 def chat_label(chat: dict) -> str:
     """One open chat in the picker: its title, its agent id (titles can repeat), and whether it has joined."""
     where = f"joined as {chat['slot']}" if chat["slot"] else "not joined"
+    if chat.get("other_ide"):
+        where = "another IDE"
     title = chat.get("title") or chat["name"] or "chat"
     return f"{_short(title, LABEL_NAME)}  ({chat['id']})  · {where}"
 
@@ -372,7 +375,7 @@ class PagerPanel:
                  font=FONT).pack(side="left")
         self._chat_combo = ttk.Combobox(chat_row, textvariable=self.chat_pick, state="readonly", width=46)
         self._chat_combo.pack(side="left", fill="x", expand=True)
-        attach_hover_tooltip(self._chat_combo, "Chats running in this project right now.")
+        attach_hover_tooltip(self._chat_combo, "Chats running in this project right now, and agents added from other IDEs.")
         responsive.Flow(chat_row, stretch=[self._chat_combo])
         join_row = tk.Frame(panel, bg=COLORS["card"])
         join_row.pack(fill="x", padx=12, pady=(2, 8))
@@ -386,6 +389,9 @@ class PagerPanel:
                        tooltip="Sign the picked chat up to the pager, the same as asking it to join.")
         secondary_button(join_row, "Leave pager", self.on_leave,
                          tooltip="Take the picked chat off the pager. Its mail stays.")
+        secondary_button(join_row, "Add other IDE agent", self.on_add_other_ide,
+                         tooltip="For Cursor, VS Code or any IDE besides Claude Code: type a name, press this, "
+                                 "and paste the copied instructions into that agent's chat.")
         responsive.Flow(join_row, together=[(name_label, name_box)])
 
         new_row = tk.Frame(panel, bg=COLORS["card"])
@@ -596,7 +602,7 @@ class PagerPanel:
             self.agents_canvas.configure(height=draw_agents(self.agents_canvas, snap["agents"], width, agent_r()))
         else:
             self.agents_canvas.create_text(12, 20, anchor="w", font=FONT, fill=COLORS["muted"],
-                                           text="No agents yet. Pick an open chat above and press Join pager.")
+                                           text="No agents yet. Join an open chat, or add an agent from another IDE.")
             self.agents_canvas.configure(height=40)
         if snap["clusters"]:
             spots, height = layout_clusters(snap["clusters"], width, hex_r(),
@@ -644,7 +650,8 @@ class PagerPanel:
         chat = self._chats.get(self.chat_pick.get())
         if chat is None:
             messagebox.showwarning("Pager", "Pick an open chat first. If the list is empty, open a Claude Code chat "
-                                            "in this project and press Refresh.")
+                                            "in this project and press Refresh.\n\nFor an agent in another IDE, "
+                                            "type a name and press Add other IDE agent.")
         return chat
 
     def on_join(self) -> None:
@@ -682,6 +689,34 @@ class PagerPanel:
                 messagebox.showwarning("Pager", "The active project changed, so no hooks were installed.")
             elif self._run(pager_onboard.install_hooks):
                 messagebox.showinfo("Pager", "Hooks installed. Restart that chat and approve them in /hooks.")
+
+    def on_add_other_ide(self) -> None:
+        """R120: put an agent from another IDE on the pager, and copy what it needs to know."""
+        from hive_planner import pager, pager_onboard
+
+        name = self.join_name.get().strip()
+        if not name:
+            messagebox.showwarning("Pager", "Type a name for the agent first, for example cursor-builder.")
+            return
+        done: dict = {}
+
+        def sign_up(root: Path) -> None:
+            session = pager_onboard.other_ide_session(name)
+            holder = pager.load_config(root)["slots"].get(name, {}).get("session")
+            if holder and holder != session:
+                raise pager.PagerError(f"The name {name!r} belongs to another chat. Pick a different name.")
+            pager_onboard.join(root, name, session, by_operator=True,
+                               operator_confirm=True)  # the user pressed it (R115)
+            done["brief"] = pager_onboard.other_ide_brief(root, name)
+
+        if not self._run(sign_up):
+            return
+        self.join_name.set("")
+        self.pick.set(name)
+        self.controls_card.clipboard_clear()
+        self.controls_card.clipboard_append(done["brief"])
+        messagebox.showinfo("Pager", f"Added {name!r}.\n\nIts instructions are copied. Paste them into that "
+                                     "agent's chat.\n\nPages cannot wake it: it reads them when it checks.")
 
     def on_leave(self) -> None:
         from hive_planner import pager, pager_onboard

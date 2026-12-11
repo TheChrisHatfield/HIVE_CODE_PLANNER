@@ -138,7 +138,9 @@ def resolve_project_dir(root: Path, error: type[Exception]) -> Path:
     always caught.
     """
     target = Path(root).resolve()
-    if target.is_file() and target.suffix.lower() == ".code-workspace":
+    from hive_planner.launcher.ide_projects import is_workspace_file
+
+    if target.is_file() and is_workspace_file(target):
         from hive_planner.launcher.service import resolve_linked_project_root
 
         folder = resolve_linked_project_root(target)

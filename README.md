@@ -44,7 +44,7 @@ Each feature works on its own. Most are available both as a button in the deskto
 
 ### Source documents
 
-Add `.txt` and `.pdf` files with **Home → Load Sources…** or `source4s`. Hive indexes the text so the agent can pull the passages that match the current question. Scanned PDFs are read with OCR when Tesseract is installed (`ocr-status` checks for it).
+Add `.txt` and `.pdf` files with **Home → Load Sources…** or `source4s`. Hive indexes the text so the agent can pull the passages that match the current question. Scanned PDFs are read with OCR when Tesseract is installed (`ocr-status` checks for it). A portable build (`scripts\build_portable.ps1`) stages Tesseract into `vendor\tesseract`: it uses a copy already on the machine, or else downloads the pinned installer and checks its SHA-256 first (`-NoDownload` on `scripts\stage_tesseract.ps1` skips that).
 
 ```powershell
 py -3.11 -m hive_planner source4s --files notes.pdf --feature my-feature
@@ -142,7 +142,7 @@ To launch it, run `hive-planner-ui` after installing, or double-click `scripts\H
 
 ## Changelog
 
-Release history and in-progress work: [`CHANGELOG.md`](CHANGELOG.md). Published builds: [GitHub Releases](https://github.com/TheChrisHatfield/HIVE_CODE_PLANNER/releases) (current package version **1.4.0** in `pyproject.toml`).
+Current version: **1.4.0**. What changed in each version: [`CHANGELOG.md`](CHANGELOG.md). Downloads and release notes: [GitHub Releases](https://github.com/TheChrisHatfield/HIVE-CODE-PLANNER/releases/latest).
 
 ## Layout
 

@@ -3,9 +3,9 @@ from __future__ import annotations
 from hive_planner.launcher.home_groups import (
     HOME_ACTIONS,
     default_home_groups,
-    move_home_action,
-    move_home_group,
     normalize_home_groups,
+    place_home_action,
+    place_home_group,
     rename_home_group,
 )
 
@@ -49,7 +49,7 @@ def test_rename_and_move_group() -> None:
     groups = default_home_groups()
     groups = rename_home_group(groups, 1, "My loops")
     assert groups[1]["title"] == "My loops"
-    groups = move_home_group(groups, 1, -1)
+    groups = place_home_group(groups, 1, 0)
     assert groups[0]["title"] == "My loops"
     assert groups[0]["id"] == "loops"
 
@@ -75,7 +75,8 @@ def test_config_roundtrip_keeps_renamed_home_groups(tmp_path, monkeypatch) -> No
 def test_move_action_crosses_group_boundary() -> None:
     groups = default_home_groups()
     loops_group = next(i for i, group in enumerate(groups) if "pager" in group["actions"])
-    groups = move_home_action(groups, "pager", 1)  # pager_system R110: the last button in Loops
+    after = groups[loops_group + 1]["actions"][0]
+    groups = place_home_action(groups, "pager", loops_group + 1, after)  # pager_system R110: Loops' last button
     next_group = groups[loops_group + 1]
     assert groups[loops_group]["actions"] == ["loop_controls", "codespec"]
     assert next_group["actions"][0] == "pager"
@@ -159,6 +160,6 @@ def test_toggle_arrange_keeps_settings_checkbox_in_sync() -> None:
 
 def test_move_action_swaps_inside_group() -> None:
     groups = default_home_groups()
-    groups = move_home_action(groups, "codespec", -1)
+    groups = place_home_action(groups, "codespec", 1, "loop_controls")
     loops = next(group for group in groups if group["id"] == "loops")
     assert loops["actions"] == ["codespec", "loop_controls", "pager"]

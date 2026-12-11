@@ -1679,11 +1679,18 @@ def _pager_call(arguments: dict[str, Any], run: Callable[[Path], dict[str, Any]]
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
+def _pager_note_activity(root: Path, name: Any) -> None:
+    from hive_planner import pager_onboard
+
+    pager_onboard.note_activity(root, str(name or ""))
+
+
 def _tool_pager_page(arguments: dict[str, Any]) -> dict[str, Any]:
     from hive_planner import pager
 
     def run(root: Path) -> dict[str, Any]:
         args = arguments or {}
+        _pager_note_activity(root, args.get("from"))
         to = str(args.get("to", ""))
         options = dict(kind=str(args.get("kind", "page")), reply_to=_optional_str(args.get("reply_to")),
                        after=_optional_str(args.get("after")), trust=str(args.get("trust", "agent")),
@@ -1705,6 +1712,9 @@ def _tool_pager_page(arguments: dict[str, Any]) -> dict[str, Any]:
     return _pager_call(arguments, run)
 
 
+OTHER_IDE_WAIT_S = 20.0
+
+
 def _within_client_timeout(seconds: float) -> float:
     """Shorten a blocking wait so the answer arrives before a client that stated its limit gives up."""
     try:
@@ -1720,10 +1730,16 @@ def _tool_pager_wait(arguments: dict[str, Any]) -> dict[str, Any]:
     def run(root: Path) -> dict[str, Any]:
         given = (arguments or {}).get("timeout")
         # TL60, R74: with no timeout the MCP default is the config's wait_timeout_s, the same as the CLI
-        timeout = float(given) if given is not None else float(pager.load_config(root)["timing"]["wait_timeout_s"])
-        timeout = _within_client_timeout(timeout)
         slot = str((arguments or {}).get("slot", ""))
-        one = not (arguments or {}).get("all")  # R100: one page per take unless all=true, like the CLI
+        config = pager.load_config(root)
+        timeout = float(given) if given is not None else float(config["timing"]["wait_timeout_s"])
+        if given is None:  # R120: other IDEs cut a long tool call off, and a page taken after that is never seen
+            from hive_planner import pager_onboard
+            bound = config["slots"].get(config["_names"].get(slot, slot), {}).get("session")
+            if pager_onboard.is_other_ide(bound):
+                timeout = min(timeout, OTHER_IDE_WAIT_S)
+        timeout = _within_client_timeout(timeout)
+        one = not _pager_flag(arguments or {}, "all")  # R100: one page per take unless all=true, like the CLI
         pages = pager.wait(root, slot, timeout, one=one)
         # Same contract as the CLI (exit 3): a timeout is ok=false with timeout=true, never a silent ok=true.
         result = {"ok": bool(pages), "timeout": not pages, "pages": pages, "untrusted": True}
@@ -1737,15 +1753,23 @@ def _tool_pager_wait(arguments: dict[str, Any]) -> dict[str, Any]:
 def _tool_pager_read(arguments: dict[str, Any]) -> dict[str, Any]:
     from hive_planner import pager
 
-    return _pager_call(arguments, lambda root: {
-        "pages": pager.read_open(root, str((arguments or {}).get("slot", ""))), "untrusted": True})
+    def run(root: Path) -> dict[str, Any]:
+        slot = str((arguments or {}).get("slot", ""))
+        _pager_note_activity(root, slot)
+        return {"pages": pager.read_open(root, slot), "untrusted": True}
+
+    return _pager_call(arguments, run)
 
 
 def _tool_pager_ack(arguments: dict[str, Any]) -> dict[str, Any]:
     from hive_planner import pager
 
-    return _pager_call(arguments, lambda root: {
-        "acked": pager.ack(root, str((arguments or {}).get("slot", "")), int((arguments or {}).get("upto", 0)))})
+    def run(root: Path) -> dict[str, Any]:
+        slot = str((arguments or {}).get("slot", ""))
+        _pager_note_activity(root, slot)
+        return {"acked": pager.ack(root, slot, int((arguments or {}).get("upto", 0)))}
+
+    return _pager_call(arguments, run)
 
 
 def _tool_pager_status(arguments: dict[str, Any]) -> dict[str, Any]:
@@ -1790,10 +1814,15 @@ def _tool_pager_join(arguments: dict[str, Any]) -> dict[str, Any]:
 
     def run(root: Path) -> dict[str, Any]:
         args = arguments or {}
-        result = pager_onboard.join(root, _optional_str(args.get("slot")), _session_arg(args),
-                                    force=bool(_pager_flag(args, "force")),
+        slot = _optional_str(args.get("slot"))
+        other_ide = bool(_pager_flag(args, "other_ide"))
+        session = pager_onboard.other_ide_session(slot) if other_ide else _session_arg(args)
+        if other_ide and _optional_str(args.get("session")) not in (None, session):  # as the CLI: one or the other
+            raise pager.PagerError("give `session` or `other_ide`, not both")
+        result = pager_onboard.join(root, slot, session, force=bool(_pager_flag(args, "force")),
                                     operator_confirm=args.get("operator_confirm") is True)
-        return {**result, "hooks": pager_onboard.hooks_installed(root), "brief": pager.brief(root, result["slot"])}
+        brief = (pager_onboard.other_ide_brief if pager_onboard.is_other_ide(session) else pager.brief)
+        return {**result, "hooks": pager_onboard.hooks_installed(root), "brief": brief(root, result["slot"])}
 
     return _pager_call(arguments, run)
 
@@ -1877,7 +1906,7 @@ def _tool_pager_nest(arguments: dict[str, Any]) -> dict[str, Any]:
             return pager_nests.configure(root, name=_optional_str(args.get("name")),
                                          gateway=_optional_str(args.get("gateway")),
                                          clear_gateway=bool(_pager_flag(args, "clear_gateway")),
-                                         enabled=args["enabled"] if isinstance(args.get("enabled"), bool) else None,
+                                         enabled=_pager_flag(args, "enabled"),  # "false" is refused, not skipped
                                          operator_confirm=args.get("operator_confirm") is True)
         raise pager.PagerError(f"unknown nest action {action!r}")
 
@@ -1890,7 +1919,7 @@ def _tool_pager_prune(arguments: dict[str, Any]) -> dict[str, Any]:
     def run(root: Path) -> dict[str, Any]:
         days = (arguments or {}).get("idle_days")
         days = int(days) if days is not None else None
-        if (arguments or {}).get("apply"):
+        if _pager_flag(arguments or {}, "apply"):  # "false" must never count as yes: this unbinds agents
             return pager_prune.apply(root, idle_days=days)
         return pager_prune.plan(root, idle_days=days)
 
@@ -1901,8 +1930,11 @@ TOOLS.extend([
     {"name": "pager_join", "description": "Join the pager: bind a slot (default: this chat's agent id) to this chat "
                                           "so pages wake it. Use only when asked to join or onboard. Entering or leaving a "
                                           "sealed cluster needs the user's permission: ask first, then set "
-                                          "operator_confirm.",
+                                          "operator_confirm. Outside Claude Code (Cursor, VS Code and other "
+                                          "IDEs), give a slot name and set other_ide; nothing wakes you, so check "
+                                          "for pages yourself.",
      "inputSchema": _schema({"slot": {"type": "string"}, "session": {"type": "string"},
+                             "other_ide": {"type": "boolean"},
                              "force": {"type": "boolean"}, "operator_confirm": {"type": "boolean"}})},
     {"name": "pager_leave", "description": "Leave the pager: remove this chat's slot binding (mail stays). "
                                            "From inside a sealed cluster it needs the user's permission.",

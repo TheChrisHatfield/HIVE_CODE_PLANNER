@@ -33,8 +33,8 @@ from hive_planner.launcher.config import (
 from hive_planner.launcher.home_groups import (
     HOME_ACTIONS,
     default_home_groups,
-    move_home_action,
-    move_home_group,
+    place_home_action,
+    place_home_group,
     normalize_home_groups,
     rename_home_group,
 )
@@ -42,7 +42,8 @@ from hive_planner.launcher.service import (
     CursorWorkspace,
     classify_workspace,
     detect_active_cursor_project,
-    discover_cursor_workspaces,
+    discover_workspaces,
+    ide_for_project,
     discover_python_installations,
     format_python_scan_report,
     get_setup_status,
@@ -83,6 +84,7 @@ from hive_planner.launcher.service import (
     peek_hive_planner_mcp,
     peek_implementation_loop_pack,
     run_set_hive_planner_mcp,
+    run_setup_agent_files,
     run_project_implementation_loop_accept,
     run_project_implementation_loop_check,
     run_project_implementation_loop_commit,
@@ -141,6 +143,8 @@ from hive_planner.launcher.theme import (
 from hive_planner.runtime_paths import APP_DISPLAY_NAME
 from hive_planner.launcher import console_win, shell_layout, touch_focus, window_still
 from hive_planner.launcher import responsive
+from hive_planner.launcher import home_drag, ide_agent_files, ide_projects
+from hive_planner.launcher.guide_view import render_guide
 from hive_planner.launcher import settings_layout as settings_ui
 from hive_planner.launcher.agent_prompt_templates import (
     default_agent_prompt_templates,
@@ -153,7 +157,7 @@ from hive_planner.project_profile import read_project_profile
 def format_recent_project_label(path: str, profile: str | None = None, *, active: bool = False) -> str:
     entry = Path(path)
     if is_code_workspace_file(entry):
-        folder = f"{entry.stem} (Workspace)"
+        folder = ide_projects.file_display_name(entry)
     else:
         folder = entry.name or path
     if profile:
@@ -166,10 +170,13 @@ def format_recent_project_label(path: str, profile: str | None = None, *, active
 
 
 def format_workspace_picker_label(workspace: CursorWorkspace) -> str:
-    location = workspace.location
+    parts = [workspace.name, workspace.location]
+    if workspace.source:  # before the folder, so a long path does not push it out of sight
+        parts.insert(1, ide_projects.editor_name(workspace.source))
+    label = "  ·  ".join(parts)
     if not workspace.exists:
-        return f"{workspace.name}  ·  {location}  ·  missing"
-    return f"{workspace.name}  ·  {location}"
+        return f"{label}  ·  missing"
+    return label
 
 
 def format_linked_workspace_label(path: str, profile: str | None = None, *, active: bool = False) -> str:
@@ -192,8 +199,11 @@ def _linked_path_exists(path: str) -> bool:
 def _linked_display_name(path: str) -> str:
     entry = Path(path)
     if is_code_workspace_file(entry):
-        return f"{entry.stem} (Workspace)"
+        return ide_projects.file_display_name(entry)
     return entry.name or path
+
+
+IDE_AUTOMATIC = "Automatic"
 
 
 class HivePlannerApp:
@@ -1040,7 +1050,8 @@ class HivePlannerApp:
 
     # Settings fields that may hold text the user has not saved yet.
     _SETTINGS_VAR_NAMES = (
-        "cfg_hive", "cfg_python", "cfg_cursor", "cfg_profile", "cfg_agent_handoff", "cfg_home_arrange",
+        "cfg_hive", "cfg_python", "cfg_cursor", "cfg_ide", "cfg_profile", "cfg_agent_handoff",
+        "cfg_home_arrange",
     )
 
     def _on_touch_choice(self) -> None:
@@ -2464,7 +2475,10 @@ class HivePlannerApp:
 
     def _persist_home_groups(self) -> None:
         self.config.home_action_groups = normalize_home_groups(self.config.home_action_groups)
-        save_config(self.config)
+        try:
+            save_config(self.config)
+        except OSError as exc:  # Home still shows the change; it is saved with the next one that works
+            self._queue_home_log(f"The Home layout was not saved: {exc}")
 
     def _build_home_action_groups(self, parent: tk.Frame) -> None:
         wrap = tk.Frame(parent, bg=COLORS["bg"])
@@ -2476,6 +2490,7 @@ class HivePlannerApp:
         wrap = getattr(self, "_home_groups_wrap", None)
         if wrap is None:
             return
+        self._save_typed_home_titles()
         try:
             if not wrap.winfo_exists():
                 return
@@ -2489,7 +2504,7 @@ class HivePlannerApp:
             toolbar,
             "Done arranging" if self.config.home_arrange_enabled else "Arrange groups",
             self._on_toggle_home_arrange,
-            tooltip="Show or hide move arrows and editable group titles on Home.",
+            tooltip="Drag Home buttons and groups where you want them, and rename groups.",
         )
         if self.config.home_arrange_enabled:
             secondary_button(
@@ -2499,6 +2514,18 @@ class HivePlannerApp:
                 tooltip="Restore the default Home group titles and button order.",
             )
         responsive.Flow(toolbar)
+        if self.config.home_arrange_enabled:
+            hint = tk.Label(
+                wrap,
+                text="Drag a button to any spot in any group. Drag ≡ to move a whole group. Esc cancels.",
+                font=FONT_SUBTITLE,
+                bg=COLORS["bg"],
+                fg=COLORS["muted"],
+                anchor="w",
+                justify="left",
+            )
+            hint.pack(fill="x", padx=16, pady=(4, 0))
+            responsive.wrap_to_width(hint)
         self._home_groups_host = tk.Frame(wrap, bg=COLORS["bg"])
         self._home_groups_host.pack(fill="x")
         self._render_home_action_groups()
@@ -2507,6 +2534,9 @@ class HivePlannerApp:
         host = getattr(self, "_home_groups_host", None)
         if host is None:
             return
+        previous = getattr(self, "_home_drag", None)
+        if previous is not None:
+            previous.cancel()
         try:
             for child in host.winfo_children():
                 child.destroy()
@@ -2515,12 +2545,25 @@ class HivePlannerApp:
         groups = normalize_home_groups(self.config.home_action_groups)
         self.config.home_action_groups = groups
         arrange = bool(self.config.home_arrange_enabled)
+        drag = None
+        if arrange:
+            drag = home_drag.HomeDrag(
+                host, getattr(self, "_home_canvas", None), self._on_drop_home_action, self._on_drop_home_group
+            )
+        self._home_drag = drag
+        self._home_title_boxes = []  # (group id, box text, title it started with)
+        self._home_rows = []  # (panel, its row of buttons), in group order
         for index, group in enumerate(groups):
             panel = card(host)
             header = tk.Frame(panel, bg=COLORS["card"])
             header.pack(fill="x", padx=4, pady=(4, 0))
             if arrange:
                 title_var = tk.StringVar(value=str(group.get("title") or f"Group {index + 1}"))
+                handle = tk.Label(
+                    header, text="≡", font=("Segoe UI", 16), bg=COLORS["card"], fg=COLORS["muted"], cursor="fleur"
+                )
+                handle.pack(side="left", padx=(8, 0))
+                attach_hover_tooltip(handle, "Drag to move this group.")
                 entry = tk.Entry(
                     header,
                     textvariable=title_var,
@@ -2532,10 +2575,12 @@ class HivePlannerApp:
                     highlightbackground=COLORS["border"],
                 )
                 entry.pack(side="left", fill="x", expand=True, padx=8, pady=8)
-                entry.bind("<Return>", lambda _e, i=index, var=title_var: self._on_rename_home_group(i, var.get()))
-                entry.bind("<FocusOut>", lambda _e, i=index, var=title_var: self._on_rename_home_group(i, var.get()))
-                self._home_chrome_button(header, "↑", lambda i=index: self._on_move_home_group(i, -1), "Move this group up.")
-                self._home_chrome_button(header, "↓", lambda i=index: self._on_move_home_group(i, 1), "Move this group down.")
+                self._home_title_boxes.append((str(group["id"]), title_var, title_var.get()))
+                for sequence in ("<Return>", "<FocusOut>"):
+                    entry.bind(
+                        sequence,
+                        lambda _e, gid=str(group["id"]), var=title_var: self._on_rename_home_group(gid, var),
+                    )
             else:
                 tk.Label(
                     header,
@@ -2545,55 +2590,40 @@ class HivePlannerApp:
                     fg=COLORS["fg"],
                     anchor="w",
                 ).pack(side="left", fill="x", expand=True, padx=12, pady=(8, 0))
-            row = tk.Frame(panel, bg=COLORS["card"])
-            row.pack(fill="x", padx=8, pady=(0, 8))
-            for action_id in group.get("actions") or []:
-                spec = HOME_ACTIONS.get(action_id)
-                command = self._home_action_command(str(action_id))
-                if spec is None or command is None:
-                    continue
-                cell = tk.Frame(row, bg=COLORS["card"])
-                cell.pack(side="left", padx=(0, 4), pady=2)
-                factory = primary_button if spec.get("primary") else secondary_button
-                factory(
-                    cell,
-                    str(spec["label"]),
-                    command,
-                    tooltip=str(spec.get("tooltip") or ""),
-                )
-                if arrange:
-                    self._home_chrome_button(
-                        cell,
-                        "◀",
-                        lambda aid=str(action_id): self._on_move_home_action(aid, -1),
-                        "Move this button left.",
-                    )
-                    self._home_chrome_button(
-                        cell,
-                        "▶",
-                        lambda aid=str(action_id): self._on_move_home_action(aid, 1),
-                        "Move this button right.",
-                    )
-            responsive.Flow(row, gap=4)
+            if drag is not None:
+                drag.add_group(panel)
+                drag.add_handle(handle, index, title_var.get)
+            self._home_rows.append((panel, self._build_home_row(panel, index, group, drag)))
 
-    @staticmethod
-    def _home_chrome_button(parent: tk.Misc, text: str, command, tooltip: str) -> tk.Button:
-        button = tk.Button(
-            parent,
-            text=text,
-            command=command,
-            font=FONT_SUBTITLE,
-            bg=COLORS["secondary"],
-            fg=COLORS["muted"],
-            activebackground=COLORS["border"],
-            relief="flat",
-            padx=6,
-            pady=2,
-            cursor="hand2",
-        )
-        button.pack(side="left", padx=(0, 4), pady=4)
-        attach_hover_tooltip(button, tooltip)
-        return button
+    def _build_home_row(self, panel: tk.Misc, index: int, group: dict, drag) -> tk.Frame:
+        """The buttons of one group. A drop redraws only the rows it changed."""
+        row = tk.Frame(panel, bg=COLORS["card"])
+        row.pack(fill="x", padx=8, pady=(0, 8))
+        if drag is not None:
+            drag.set_row(index, row)
+            if not group.get("actions"):
+                tk.Label(
+                    row, text="Drop buttons here", font=FONT_SUBTITLE, bg=COLORS["card"], fg=COLORS["muted"]
+                ).pack(side="left", padx=4, pady=8)
+        for action_id in group.get("actions") or []:
+            spec = HOME_ACTIONS.get(action_id)
+            command = self._home_action_command(str(action_id))
+            if spec is None or command is None:
+                continue
+            cell = tk.Frame(row, bg=COLORS["card"])
+            cell.pack(side="left", padx=(0, 4), pady=2)
+            factory = primary_button if spec.get("primary") else secondary_button
+            button = factory(
+                cell,
+                str(spec["label"]),
+                (lambda: None) if drag is not None else command,
+                tooltip=None if drag is not None else str(spec.get("tooltip") or ""),
+            )
+            if drag is not None:
+                button.configure(cursor="fleur")
+                drag.add_button(button, index, str(action_id), str(spec["label"]))
+        responsive.Flow(row, gap=4)
+        return row
 
     def _sync_home_arrange_checkbox(self) -> None:
         var = getattr(self, "cfg_home_arrange", None)
@@ -2615,26 +2645,65 @@ class HivePlannerApp:
         self._persist_home_groups()
         self._render_home_action_groups()
 
-    def _on_rename_home_group(self, index: int, title: str) -> None:
+    def _on_rename_home_group(self, group_id: str, title_var: tk.StringVar) -> None:
+        """Save a typed group title. Home is not redrawn: that would end a drag that is just starting."""
         current = normalize_home_groups(self.config.home_action_groups)
-        renamed = rename_home_group(current, index, title)
-        if index < 0 or index >= len(current):
+        index = next((i for i, group in enumerate(current) if group["id"] == group_id), None)
+        if index is None:
             return
+        renamed = rename_home_group(current, index, title_var.get())
+        title_var.set(renamed[index]["title"])
         if renamed[index]["title"] == current[index]["title"]:
             return
         self.config.home_action_groups = renamed
         self._persist_home_groups()
-        self._render_home_action_groups()
 
-    def _on_move_home_group(self, index: int, delta: int) -> None:
-        self.config.home_action_groups = move_home_group(self.config.home_action_groups, index, delta)
-        self._persist_home_groups()
-        self._render_home_action_groups()
+    def _redraw_home_rows(self, old: list, new: list) -> None:
+        """Redraw the buttons of the groups that changed. Redrawing all of Home takes half a second."""
+        drag = getattr(self, "_home_drag", None)
+        for index, (before, after) in enumerate(zip(old, new)):
+            if before["actions"] == after["actions"]:
+                continue
+            panel, row = self._home_rows[index]
+            height = row.winfo_height()
+            new_row = self._build_home_row(panel, index, after, drag)
+            row.destroy()
+            if height > 1:
+                new_row.configure(height=height)  # so the page below does not jump while it is laid out
+            self._home_rows[index] = (panel, new_row)
 
-    def _on_move_home_action(self, action_id: str, delta: int) -> None:
-        self.config.home_action_groups = move_home_action(self.config.home_action_groups, action_id, delta)
+    def _save_typed_home_titles(self) -> None:
+        """Keep a title that was typed but not entered: Done arranging does not move the cursor out of its box."""
+        boxes, self._home_title_boxes = getattr(self, "_home_title_boxes", []), []
+        for group_id, title_var, started_with in boxes:
+            try:
+                if title_var.get() != started_with:
+                    self._on_rename_home_group(group_id, title_var)
+            except tk.TclError:
+                continue
+
+    def _on_drop_home_action(self, action_id: str, group_index: int, before: str | None) -> None:
+        self._apply_home_groups(place_home_action(self.config.home_action_groups, action_id, group_index, before))
+
+    def _on_drop_home_group(self, index: int, gap: int) -> None:
+        self._apply_home_groups(place_home_group(self.config.home_action_groups, index, gap))
+
+    def _apply_home_groups(self, groups: list) -> None:
+        """Save a new order and redraw Home without moving the page."""
+        old = normalize_home_groups(self.config.home_action_groups)
+        if groups == old:
+            return
+        self.config.home_action_groups = groups
         self._persist_home_groups()
-        self._render_home_action_groups()
+        canvas = getattr(self, "_home_canvas", None)
+        top = canvas.yview()[0] if canvas is not None else 0.0
+        if [group["id"] for group in groups] == [group["id"] for group in old]:
+            self._redraw_home_rows(old, groups)
+        else:
+            self._render_home_action_groups()
+        if canvas is not None:
+            canvas.update_idletasks()
+            canvas.yview_moveto(top)
 
     LOOP_CONTROL_COMMANDS = {
         "Bug hunt": ("Enable", "Check install"),
@@ -4120,6 +4189,9 @@ class HivePlannerApp:
         self.cfg_hive = tk.StringVar(value=str(self.config.normalized_hive_root()))
         self.cfg_python = tk.StringVar(value=self.config.python_executable)
         self.cfg_cursor = tk.StringVar(value=self.config.cursor_executable)
+        self.cfg_ide = tk.StringVar(
+            value=ide_projects.editor_name(self.config.ide) if self.config.ide else IDE_AUTOMATIC
+        )
         self.cfg_profile = tk.StringVar(value=self.config.default_profile)
         self.cfg_agent_handoff = tk.StringVar(value=self.config.default_agent_handoff)
         nav = tk.Frame(parent, bg=COLORS["bg"])  # as wide as its longest category
@@ -4205,13 +4277,23 @@ class HivePlannerApp:
                 "The command that runs Python 3.11 or newer, for example py -3.11.",
                 "Search this computer for Python 3.11 or newer.",
             )
+        _name, controls = form.field("Your IDE")
+        ide_box = ttk.Combobox(controls, textvariable=self.cfg_ide, state="readonly", width=28)
+
+        def list_ides() -> None:  # looked up when the list is opened, not at start-up
+            names = [editor.name for editor in ide_projects.installed_editors()]
+            ide_box.configure(values=[IDE_AUTOMATIC, *names])
+
+        ide_box.configure(postcommand=list_ides, values=[IDE_AUTOMATIC])
+        ide_box.pack(side="left")
+        form.help("The editor Open in IDE uses. A choice made in Add link wins for that project.")
         self._setting_path(
             form,
             "IDE program",
             self.cfg_cursor,
             "Browse…",
             lambda: self._browse_exe_into(self.cfg_cursor),
-            "Your code editor. Leave blank and Hive finds it automatically.",
+            "Only needed if your IDE is not found. Used when Your IDE is Automatic.",
             "Browse to your IDE's program file if automatic detection fails.",
         )
         buttons = settings_ui.actions(tools)
@@ -4278,7 +4360,7 @@ class HivePlannerApp:
         self.cfg_home_arrange = tk.BooleanVar(value=bool(self.config.home_arrange_enabled))
         _name, controls = form.field("Layout")
         settings_ui.option(controls, tk.Checkbutton, "Arrange Home groups", variable=self.cfg_home_arrange)
-        form.help("Shows arrows on Home to move groups and buttons, and lets you rename the groups.")
+        form.help("Lets you drag Home buttons and groups where you want them, and rename the groups.")
         buttons = settings_ui.actions(defaults)
         primary_button(
             buttons,
@@ -4340,27 +4422,46 @@ class HivePlannerApp:
             "Agent MCP (control Hive Planner)",
             "An AI agent that speaks MCP can run health checks, loops and map sync for you.",
         )
+        _name, controls = settings_ui.Form(mcp).field("Agent")
+        self.mcp_agent_var = tk.StringVar(value=ide_agent_files.AGENT_NAMES["cursor"])
+        self._mcp_agent_for = None  # the (project, IDE) the shown agent was suggested for
+        agent_box = ttk.Combobox(
+            controls,
+            textvariable=self.mcp_agent_var,
+            values=list(ide_agent_files.AGENT_NAMES.values()),
+            state="readonly",
+            width=28,
+        )
+        agent_box.pack(side="left")
+        agent_box.bind("<<ComboboxSelected>>", lambda _event: self._sync_mcp_status_for_active())
         status = tk.Frame(mcp, bg=COLORS["secondary"])
         status.pack(fill="x")
         self.mcp_status_label = settings_ui.text(status, muted=False, bg=COLORS["secondary"])
         self.mcp_status_label.pack(fill="x", padx=12, pady=10)
         settings_ui.text(
             mcp,
-            "Enable adds Hive Planner to the active project's IDE MCP settings. For any other agent, use "
-            "Copy launch command. Reload MCP in that agent afterwards.",
+            "Enable adds Hive Planner to the MCP settings the chosen agent reads in the active project. For any "
+            "other agent, use Copy launch command. Add rules and commands copies the project's Hive rules and "
+            "commands to where that agent looks for them.",
         ).pack(fill="x", pady=(8, 0))
         buttons = settings_ui.actions(mcp)
         primary_button(
             buttons,
             "Enable",
             self._on_enable_hive_mcp,
-            tooltip="Let an MCP agent call this Hive Planner. Enable writes hive-planner into the active project's IDE MCP settings.",
+            tooltip="Let the chosen agent call this Hive Planner. Writes hive-planner into its MCP settings in the active project.",
         )
         secondary_button(
             buttons,
             "Disable",
             self._on_disable_hive_mcp,
-            tooltip="Stop the agent MCP entry in the active project's IDE MCP settings.",
+            tooltip="Turn the Hive Planner entry off in the chosen agent's MCP settings.",
+        )
+        secondary_button(
+            buttons,
+            "Add rules and commands",
+            self._on_add_agent_files,
+            tooltip="Copy the project's Hive rules and commands for the chosen agent. Your own files are not replaced.",
         )
         secondary_button(
             buttons,
@@ -4668,7 +4769,8 @@ class HivePlannerApp:
                     text="Link a project first. Enable writes hive-planner into that repo's IDE MCP settings. Copy launch command for any other agent."
                 )
                 return
-            result = peek_hive_planner_mcp(Path(self.config.active_project), self.config)
+            self._suggest_mcp_agent()
+            result = peek_hive_planner_mcp(Path(self.config.active_project), self.config, **self._mcp_agent_option())
             if not result.get("ok"):
                 self.mcp_status_label.config(text=str(result.get("error") or "Could not read MCP config."))
                 return
@@ -4685,13 +4787,63 @@ class HivePlannerApp:
     def _mcp_dialog_parent(self):
         return getattr(self, "root", None)
 
+    def _suggest_mcp_agent(self) -> None:
+        """When the active project or its IDE changes, show the agent that goes with that IDE."""
+        variable = getattr(self, "mcp_agent_var", None)
+        active = self.config.active_project
+        if variable is None or not active:
+            return
+        ide_key = self.config.project_ides.get(normalize_project_path(active)) or self.config.ide
+        if getattr(self, "_mcp_agent_for", None) == (active, ide_key):
+            return
+        self._mcp_agent_for = (active, ide_key)
+        variable.set(ide_agent_files.AGENT_NAMES[ide_agent_files.agent_for_ide(ide_key)])
+
+    def _selected_agent(self) -> str:
+        variable = getattr(self, "mcp_agent_var", None)
+        shown = variable.get() if variable is not None else ""
+        return next((key for key, name in ide_agent_files.AGENT_NAMES.items() if name == shown), "cursor")
+
+    def _mcp_agent_option(self) -> dict:
+        agent = self._selected_agent()
+        return {} if agent == "cursor" else {"agent": agent}
+
+    def _on_add_agent_files(self) -> None:
+        path = self._require_active_link()
+        if path is None:
+            return
+        parent = self._mcp_dialog_parent()
+        agent = self._selected_agent()
+        name = ide_agent_files.AGENT_NAMES[agent]
+        try:
+            result = run_setup_agent_files(path, agent)
+        except Exception as exc:  # a button must say something; a silent one looks broken
+            result = {"ok": False, "error": str(exc)}
+        if not result.get("ok"):
+            messagebox.showerror("Rules and commands", result.get("error") or "Could not add the files.", parent=parent)
+            return
+        if result.get("note"):
+            messagebox.showinfo("Rules and commands", result["note"], parent=parent)
+            return
+        lines = [f"{name}: {len(result['written'])} file(s) written."]
+        if not result["written"] and not result.get("failed"):
+            lines = [f"{name}: already up to date."]
+        if result.get("failed"):
+            lines.append("Could not write (read-only or in use):\n" + "\n".join(result["failed"][:5]))
+        if result.get("kept"):
+            listed = "\n".join(result["kept"][:5])
+            lines.append(f"Left alone because they are your own files:\n{listed}")
+        if result.get("skipped"):
+            lines.append("Could not read: " + ", ".join(result["skipped"][:5]))
+        messagebox.showinfo("Rules and commands", "\n\n".join(lines), parent=parent)
+
     def _on_enable_hive_mcp(self) -> None:
         path = self._require_active_link()
         if path is None:
             return
         parent = self._mcp_dialog_parent()
         try:
-            result = run_set_hive_planner_mcp(path, self.config, enabled=True)
+            result = run_set_hive_planner_mcp(path, self.config, enabled=True, **self._mcp_agent_option())
             self._sync_mcp_status_for_active()
             if not result.get("ok"):
                 messagebox.showerror(
@@ -4702,7 +4854,7 @@ class HivePlannerApp:
                 return
             messagebox.showinfo(
                 "Agent MCP",
-                "Enabled. Reload MCP in your IDE, or paste the launch command into another agent's MCP settings.",
+                "Enabled. Reload MCP in your agent. It may ask you to approve the new server.",
                 parent=parent,
             )
         except Exception as exc:
@@ -4718,7 +4870,7 @@ class HivePlannerApp:
             return
         parent = self._mcp_dialog_parent()
         try:
-            result = run_set_hive_planner_mcp(path, self.config, enabled=False)
+            result = run_set_hive_planner_mcp(path, self.config, enabled=False, **self._mcp_agent_option())
             self._sync_mcp_status_for_active()
             if not result.get("ok"):
                 messagebox.showerror(
@@ -4739,7 +4891,7 @@ class HivePlannerApp:
         if path is None:
             return
         parent = self._mcp_dialog_parent()
-        result = peek_hive_planner_mcp(path, self.config)
+        result = peek_hive_planner_mcp(path, self.config, **self._mcp_agent_option())
         snippet = str(result.get("launch_snippet") or "").strip()
         if not result.get("ok") or not snippet:
             messagebox.showerror(
@@ -8498,7 +8650,7 @@ class HivePlannerApp:
             self._home_guide_body.pack(fill="x", padx=0, pady=0)
             self._home_guide_toggle_btn.configure(text="▼")
             self._home_guide_summary.configure(
-                text="What HIVE is (context for agents) and how to use this app. Scroll to read.",
+                text="Quick start, button reference and troubleshooting.",
             )
         else:
             self._home_guide_body.pack_forget()
@@ -8536,7 +8688,7 @@ class HivePlannerApp:
         self._home_guide_summary = tk.Label(
             title_block,
             text=(
-                "What HIVE is (context for agents) and how to use this app. Scroll to read."
+                "Quick start, button reference and troubleshooting."
                 if self._home_guide_expanded
                 else "Collapsed — expand to read the Hive Planner guide."
             ),
@@ -8553,19 +8705,37 @@ class HivePlannerApp:
         if self._home_guide_expanded:
             self._home_guide_body.pack(fill="x")
 
+        jump_row = tk.Frame(self._home_guide_body, bg=COLORS["card"])
+        jump_row.pack(fill="x", padx=12, pady=(0, 6))
+        jump_label = tk.Label(jump_row, text="Jump to", font=FONT, bg=COLORS["card"], fg=COLORS["fg"])
+        jump_label.pack(side="left")
+        jump_box = ttk.Combobox(jump_row, state="readonly", width=32)
+        jump_box.pack(side="left")
+        self._home_guide_jump = jump_box
+
         self.home_guide = scrolledtext.ScrolledText(
             self._home_guide_body,
-            height=12,
+            height=22,
             font=FONT,
             bg=COLORS["secondary"],
             fg=COLORS["fg"],
             relief="flat",
             wrap="word",
+            padx=14,
+            pady=10,
         )
         self.home_guide.pack(fill="both", expand=True, padx=12, pady=(0, 8))
-        self.home_guide.insert("1.0", load_user_guide(self.config))
+        sections = render_guide(self.home_guide, load_user_guide(self.config))
         self.home_guide.configure(state="disabled")
         bind_mousewheel(self.home_guide)
+        positions = dict(sections)
+        jump_box.configure(values=[title for title, _position in sections])
+        jump_box.set("Choose a section…")
+        jump_box.bind(
+            "<<ComboboxSelected>>",
+            lambda _event: self.home_guide.yview(positions.get(jump_box.get(), "1.0")),
+        )
+        responsive.Flow(jump_row, stretch=[jump_box])
 
         guide_actions = tk.Frame(self._home_guide_body, bg=COLORS["card"])
         guide_actions.pack(fill="x", padx=12, pady=(0, 12))
@@ -9089,14 +9259,19 @@ class HivePlannerApp:
         linked_paths = {
             normalize_project_path(entry) for entry in self.config.recent_projects if entry
         }
-        workspaces = discover_cursor_workspaces()
+        workspaces = discover_workspaces()
+        editors = {editor.name: editor.key for editor in ide_projects.installed_editors()}
+        sources = {ide_projects.editor_name(w.source): w.source for w in workspaces if w.source}
         dialog = self._dialog()
         dialog.title("Add workspace link")
         dialog.transient(self.root)
         dialog.grab_set()
         dialog.configure(bg=COLORS["bg"])
-        dialog.geometry("600x440")
-        dialog.minsize(480, 320)
+        # Sized for the zoom level, but never larger than the screen.
+        wide, high = dialog.winfo_screenwidth() - 40, dialog.winfo_screenheight() - 80
+        px = settings_ui.px
+        dialog.geometry(f"{min(px(dialog, 640), wide)}x{min(px(dialog, 500), high)}")
+        dialog.minsize(min(px(dialog, 520), wide), min(px(dialog, 400), high))
 
         tk.Label(
             dialog,
@@ -9105,16 +9280,42 @@ class HivePlannerApp:
             bg=COLORS["bg"],
             fg=COLORS["fg"],
         ).pack(anchor="w", padx=16, pady=(16, 4))
-        tk.Label(
+        intro = tk.Label(
             dialog,
-            text="Pick from your IDE's recent workspaces, or browse to any folder. "
+            text="Pick a recent project from any of your IDEs, or browse to a folder or project file. "
             "Links are saved only in Hive Planner — your IDE is not changed.",
-            wraplength=560,
+            wraplength=590,
             justify="left",
+            anchor="w",
             font=FONT_SUBTITLE,
             bg=COLORS["bg"],
             fg=COLORS["muted"],
-        ).pack(anchor="w", padx=16, pady=(0, 12))
+        )
+        intro.pack(fill="x", padx=16, pady=(0, 12))
+        responsive.wrap_to_width(intro)
+
+        def choice_row(label: str, values: list[str], variable: tk.StringVar) -> tuple[tk.Frame, ttk.Combobox]:
+            row = tk.Frame(dialog, bg=COLORS["bg"])
+            tk.Label(row, text=label, width=18, anchor="w", font=FONT, bg=COLORS["bg"], fg=COLORS["fg"]).pack(
+                side="left"
+            )
+            box = ttk.Combobox(row, textvariable=variable, values=values, state="readonly", width=28)
+            box.pack(side="left")
+            return row, box
+
+        show_all = "All IDEs"
+        show_var = tk.StringVar(master=dialog, value=show_all)
+        show_row, show_box = choice_row("Show projects from", [show_all, *sources], show_var)
+        show_row.pack(fill="x", padx=16, pady=(0, 8))
+
+        # Packed from the bottom first, so a short window shrinks the list and never hides the buttons.
+        actions = tk.Frame(dialog, bg=COLORS["bg"])
+        actions.pack(side="bottom", fill="x", padx=16, pady=(0, 16))
+        use_default = "Default (from Settings)"
+        open_var = tk.StringVar(master=dialog, value=use_default)
+        open_row, open_box = choice_row("Open with", [use_default, *editors], open_var)
+        open_row.pack(side="bottom", fill="x", padx=16, pady=(0, 12))
+        chosen_by_person = [False]
 
         list_card = tk.Frame(dialog, bg=COLORS["card"], highlightbackground=COLORS["border"], highlightthickness=1)
         list_card.pack(fill="both", expand=True, padx=16, pady=(0, 12))
@@ -9128,6 +9329,7 @@ class HivePlannerApp:
             activestyle="none",
             relief="flat",
             highlightthickness=0,
+            exportselection=False,
         )
         picker_list.pack(side="left", fill="both", expand=True, padx=8, pady=8)
         picker_scroll = ttk.Scrollbar(list_card, orient="vertical", command=picker_list.yview)
@@ -9137,23 +9339,69 @@ class HivePlannerApp:
         bind_mousewheel(list_card, target=picker_list)
         bind_mousewheel(picker_list)
 
-        workspace_rows: list[CursorWorkspace] = list(workspaces)
-        if workspace_rows:
+        workspace_rows: list[CursorWorkspace] = []
+
+        def suggestion(workspace: CursorWorkspace) -> str:
+            """The IDE a new link should be tied to: the one it came from, when Settings leaves that open
+            and Hive would otherwise open it in a different one. "" ties it to none."""
+            if self.config.ide or self.config.cursor_executable.strip():
+                return ""
+            if workspace.source not in editors.values():
+                return ""
+            automatic = ide_for_project(Path(workspace.path))[0] or "cursor"
+            return "" if workspace.source == automatic else workspace.source
+
+        def follow_selection(_event=None) -> None:
+            """Show what Add link will use, unless the person already chose."""
+            selection = picker_list.curselection()
+            if chosen_by_person[0] or not selection or not workspace_rows:
+                return
+            workspace = workspace_rows[selection[0]]
+            key = normalize_project_path(workspace.path)
+            ide_key = self.config.project_ides.get(key, "") if key in linked_paths else suggestion(workspace)
+            name = ide_projects.editor_name(ide_key)
+            open_var.set(name if name in editors else use_default)
+
+        def fill_list(_event=None) -> None:
+            wanted = sources.get(show_var.get(), "")
+            workspace_rows.clear()
+            seen: set[str] = set()
+            for workspace in workspaces:
+                if wanted and workspace.source != wanted:
+                    continue
+                key = normalize_project_path(workspace.path)
+                if key not in seen:
+                    seen.add(key)
+                    workspace_rows.append(workspace)
+            picker_list.delete(0, "end")
             for workspace in workspace_rows:
                 label = format_workspace_picker_label(workspace)
                 if normalize_project_path(workspace.path) in linked_paths:
                     label = f"{label}  (linked)"
                 picker_list.insert("end", label)
-            picker_list.selection_set(0)
-        else:
-            picker_list.insert("end", "(No IDE workspaces found — use Browse folder…)")
+            if workspace_rows:
+                picker_list.selection_set(0)
+                follow_selection()
+            else:
+                picker_list.insert("end", "(No recent projects found — use Browse folder…)")
 
-        actions = tk.Frame(dialog, bg=COLORS["bg"])
-        actions.pack(fill="x", padx=16, pady=(0, 16))
+        def person_chose(_event=None) -> None:
+            chosen_by_person[0] = True
 
-        def finish_link(path: Path) -> None:
-            linked = self._link_workspace(path)
-            if linked and open_after_link:
+        show_box.bind("<<ComboboxSelected>>", fill_list)
+        open_box.bind("<<ComboboxSelected>>", person_chose)
+        picker_list.bind("<<ListboxSelect>>", follow_selection)
+        fill_list()
+
+        def finish_link(path: Path, ide_key: str | None) -> None:
+            """``ide_key`` None keeps what the link already has."""
+            key = normalize_project_path(path)
+            previous = self.config.project_ides.get(key, "")
+            if ide_key is not None:
+                self._set_project_ide(key, ide_key)
+            if not self._link_workspace(path):
+                self._set_project_ide(key, previous)
+            elif open_after_link:
                 self._on_open_cursor()
 
         def link_selected() -> None:
@@ -9161,7 +9409,7 @@ class HivePlannerApp:
             if not selection or not workspace_rows:
                 messagebox.showwarning(
                     "No selection",
-                    "Pick a workspace from the list, or use Browse folder…",
+                    "Pick a project from the list, or use Browse folder…",
                     parent=dialog,
                 )
                 return
@@ -9170,26 +9418,55 @@ class HivePlannerApp:
                 messagebox.showerror(
                     "Missing folder",
                     f"That workspace folder no longer exists:\n{workspace.path}\n\n"
-                    "Pick another workspace or browse to a valid folder.",
+                    "Pick another project or browse to a valid folder.",
                     parent=dialog,
                 )
                 return
+            if chosen_by_person[0]:
+                ide_key = editors.get(open_var.get(), "")
+            elif normalize_project_path(workspace.path) in linked_paths:
+                ide_key = None  # already linked: keep what it has
+            else:
+                ide_key = suggestion(workspace)
             dialog.destroy()
-            finish_link(Path(workspace.path))
+            finish_link(Path(workspace.path), ide_key)
+
+        def browsed_choice() -> str | None:
+            """For a browsed path only a choice the person made counts, not the one the list suggested."""
+            return editors.get(open_var.get(), "") if chosen_by_person[0] else None
 
         def browse_folder() -> None:
+            ide_key = browsed_choice()
             dialog.destroy()
-            path = filedialog.askdirectory(title="Choose IDE workspace folder")
+            path = filedialog.askdirectory(title="Choose project folder")
             if path:
-                finish_link(Path(path))
+                finish_link(Path(path), ide_key)
+
+        def browse_file() -> None:
+            ide_key = browsed_choice()
+            dialog.destroy()
+            path = filedialog.askopenfilename(title="Choose project file", filetypes=ide_projects.BROWSE_FILE_TYPES)
+            if path:
+                finish_link(Path(path), ide_key)
 
         primary_button(actions, "Add link", link_selected)
-        secondary_button(actions, "Browse…", browse_folder)
+        secondary_button(actions, "Browse folder…", browse_folder)
+        secondary_button(actions, "Browse file…", browse_file)
         secondary_button(actions, "Cancel", dialog.destroy)
 
         picker_list.bind("<Double-Button-1>", lambda _event: link_selected())
         dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
         dialog.wait_window()
+
+    def _set_project_ide(self, key: str, ide_key: str) -> None:
+        """Remember which IDE opens one link. "" forgets it, so Settings decides."""
+        if ide_key == self.config.project_ides.get(key, ""):
+            return
+        if ide_key:
+            self.config.project_ides[key] = ide_key
+        else:
+            self.config.project_ides.pop(key, None)
+        save_config(self.config)
 
     def _link_workspace(self, path: Path, *, notify: bool = True) -> bool:
         workspace = classify_workspace(path)
@@ -9641,7 +9918,7 @@ class HivePlannerApp:
         if not root:
             if messagebox.askyesno(
                 "No linked workspace",
-                "Link an IDE workspace first?\n\n"
+                "Link a project first?\n\n"
                 "Pick one from your IDE's recent list, or browse to your repo folder.",
             ):
                 self._show_workspace_picker(open_after_link=True)
@@ -9668,7 +9945,9 @@ class HivePlannerApp:
         if hasattr(self, "home_log"):
             name = _linked_display_name(root)
             hive_note = "hive ready" if result.get("hive_ready") else "IDE workspace"
-            self._emit_home_log(f"Opened in IDE: {name} ({hive_note})")
+            ide_name = result.get("ide")
+            with_ide = f" with {ide_name}" if ide_name else ""
+            self._emit_home_log(f"Opened in IDE{with_ide}: {name} ({hive_note})")
 
     def _on_create_project(self) -> None:
         target = self.new_target.get().strip()
@@ -9830,6 +10109,11 @@ class HivePlannerApp:
             self.config.hive_planner_root = self.cfg_hive.get().strip()
             self.config.python_executable = self.cfg_python.get().strip() or "py -3.11"
         self.config.cursor_executable = self.cfg_cursor.get().strip()
+        ide_var = getattr(self, "cfg_ide", None)
+        if ide_var is not None:
+            self.config.ide = next(
+                (editor.key for editor in ide_projects.EDITORS if editor.name == ide_var.get()), ""
+            )
         self.config.default_profile = self.cfg_profile.get().strip() or "full"
         from hive_planner.agent_handoff import normalize_agent_handoff_mode
 
@@ -9845,6 +10129,7 @@ class HivePlannerApp:
         self._sync_new_project_defaults()
         self._refresh_home_dashboard()
         self._fill_home_action_groups()
+        self._sync_mcp_status_for_active()
         messagebox.showinfo("Saved", "Settings updated.")
 
     def _on_reset_onboarding(self) -> None:

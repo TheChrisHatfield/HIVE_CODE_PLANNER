@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import importlib.metadata
 import json
 import os
@@ -24,7 +25,8 @@ from hive_planner.config import SUPPORTED_EXTENSIONS, RepoPaths, is_repo_root, v
 from hive_planner.emitter import emit_cartridge
 from hive_planner.fs_links import is_reparse_dir as _is_reparse_dir
 from hive_planner.fs_links import walk_files
-from hive_planner.launcher.config import LauncherConfig
+from hive_planner.launcher import ide_agent_files, ide_projects, ide_targets
+from hive_planner.launcher.config import LauncherConfig, normalize_project_path
 from hive_planner.map_sync import sync_impact_maps
 from hive_planner.pipeline import ingest
 from hive_planner.project_profile import read_project_profile
@@ -509,6 +511,7 @@ class CursorWorkspace:
     has_cursor_dir: bool
     has_git: bool
     entry_kind: str = "folder"
+    source: str = ""  # key of the IDE whose recent list it came from
 
     def to_dict(self) -> dict:
         return {
@@ -541,7 +544,8 @@ def file_uri_to_path(uri: str) -> str | None:
 
 
 def is_code_workspace_file(path: Path) -> bool:
-    return path.suffix.lower() == ".code-workspace"
+    """True for a project file of any IDE Hive knows, not only a .code-workspace."""
+    return ide_projects.is_workspace_file(path)
 
 
 def _read_workspace_text(workspace_file: Path) -> str | None:
@@ -556,12 +560,16 @@ def _loads_workspace_json(text: str):
     """Parse a .code-workspace file. Cursor accepts comments and trailing commas."""
     try:
         return json.loads(text)
+    except RecursionError:  # brackets nested thousands deep
+        return None
     except json.JSONDecodeError:
         pass
+    except ValueError:  # a number too long to read
+        return None
     stripped = _strip_jsonc(text)
     try:
         return json.loads(stripped)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         return None
 
 
@@ -660,6 +668,12 @@ def _workspace_folder_text(entry: object) -> str:
 
 
 def read_code_workspace_folders(workspace_file: Path) -> list[Path]:
+    """The folders a project file stands for. A solution file stands for the folder it is in."""
+    if workspace_file.suffix.lower() in ide_projects.SOLUTION_SUFFIXES:
+        try:
+            return [workspace_file.parent.resolve()]
+        except OSError:
+            return []
     text = _read_workspace_text(workspace_file)
     if text is None:
         return []
@@ -667,7 +681,8 @@ def read_code_workspace_folders(workspace_file: Path) -> list[Path]:
     if not isinstance(data, dict):
         return []
     folders: list[Path] = []
-    for entry in data.get("folders") or []:
+    entries = data.get("folders")
+    for entry in entries if isinstance(entries, list) else []:
         rel_text = _workspace_folder_text(entry)
         if not rel_text:
             continue
@@ -679,7 +694,7 @@ def read_code_workspace_folders(workspace_file: Path) -> list[Path]:
                 folders.append(workspace_file.parent.resolve())
             else:
                 folders.append((workspace_file.parent / rel_text).resolve())
-        except OSError:
+        except (OSError, ValueError):  # ValueError: a path too long, or with a zero byte in it
             continue
     return folders
 
@@ -931,8 +946,11 @@ def _open_cursor_state_db(db: Path, *, immutable: bool) -> sqlite3.Connection:
 
 def _read_cursor_recent_entries() -> list[dict]:
     db = _cursor_state_db_path()
-    if not db:
-        return []
+    return read_recent_entries(db) if db else []
+
+
+def read_recent_entries(db: Path) -> list[dict]:
+    """The recent list in the state database of Cursor, VS Code or another editor built on it."""
     row = None
     # Read-only sees the write-ahead log, so a project opened in this session
     # is listed. That query raises "database is locked" when Cursor holds an
@@ -957,12 +975,12 @@ def _read_cursor_recent_entries() -> list[dict]:
     if not row:
         return []
     raw = row[0]
-    text = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
     try:
+        text = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
         data = json.loads(text)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):  # not UTF-8, not JSON, or nested thousands deep
         return []
-    entries = data.get("entries")
+    entries = data.get("entries") if isinstance(data, dict) else None
     return entries if isinstance(entries, list) else []
 
 
@@ -980,7 +998,7 @@ def build_cursor_workspace(path: Path, *, entry_kind: str, display_name: str | N
     if entry_kind == "workspace" or is_code_workspace_file(path):
         exists = path.is_file()
         location = str(path.parent)
-        name = display_name or f"{path.stem} (Workspace)"
+        name = display_name or ide_projects.file_display_name(path)
         primary = workspace_primary_folder(path) if exists else None
         hive_ready, has_cursor_dir, has_git = (
             _folder_workspace_flags(primary) if primary else (False, False, False)
@@ -1046,7 +1064,10 @@ def discover_cursor_workspaces() -> list[CursorWorkspace]:
     for entry in _read_cursor_recent_entries():
         if not isinstance(entry, dict):
             continue
-        workspace = _workspace_from_recent_entry(entry)
+        try:
+            workspace = _workspace_from_recent_entry(entry)
+        except (OSError, ValueError):  # one bad entry must not empty the whole list
+            continue
         if not workspace:
             continue
         key = workspace.path.lower()
@@ -1054,6 +1075,32 @@ def discover_cursor_workspaces() -> list[CursorWorkspace]:
             continue
         seen.add(key)
         workspaces.append(workspace)
+    return workspaces
+
+
+def discover_workspaces() -> list[CursorWorkspace]:
+    """Recent projects of every IDE on this computer. Each says which IDE listed it.
+
+    A project two IDEs list appears once for each, so the picker can filter by IDE."""
+    workspaces: list[CursorWorkspace] = []
+    for editor in ide_projects.EDITORS:
+        if editor.key == "cursor":
+            found = discover_cursor_workspaces()
+        else:
+            found = []
+            seen: set[str] = set()
+            for path in ide_projects.recent_paths(editor.key):
+                try:
+                    workspace = classify_workspace(path)
+                except (OSError, ValueError):  # a drive that is gone, a name Windows rejects
+                    continue
+                key = workspace.path.lower()
+                if key not in seen:
+                    seen.add(key)
+                    found.append(workspace)
+        for workspace in found:
+            workspace.source = editor.key
+            workspaces.append(workspace)
     return workspaces
 
 
@@ -1616,6 +1663,43 @@ def run_project_ci_check(project_root: Path) -> dict:
     return payload
 
 
+def run_setup_agent_files(project_root: Path, agent: str) -> dict:
+    """Copy the linked project's rules and commands to where `agent` reads them."""
+    target, error = linked_install_directory(project_root)
+    if error:
+        return {"ok": False, "error": error}
+    try:
+        return ide_agent_files.write_agent_files(target, agent)
+    except OSError as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def _refresh_agent_copies(target: Path, result: dict) -> None:
+    """Update the copies, and put anything that could not be updated in the result's warnings."""
+    try:
+        failed = ide_agent_files.refresh_agent_files(target)
+    except OSError as exc:
+        failed = [str(exc)]
+    if failed:
+        result.setdefault("warnings", []).append("Could not update the copied agent files: " + ", ".join(failed[:5]))
+
+
+def _then_refresh_agent_files(action):
+    """After an action that writes rules or commands, update the copies other agents read."""
+
+    @functools.wraps(action)
+    def run(project_root: Path, *args, **kwargs) -> dict:
+        result = action(project_root, *args, **kwargs)
+        if isinstance(result, dict) and result.get("ok"):
+            target, error = linked_install_directory(project_root)
+            if not error:
+                _refresh_agent_copies(target, result)
+        return result
+
+    return run
+
+
+@_then_refresh_agent_files
 def run_deploy_agent_handoff(
     project_root: Path,
     *,
@@ -1710,6 +1794,7 @@ def run_deploy_agent_handoff(
     return payload
 
 
+@_then_refresh_agent_files
 def run_update_linked_repo(
     project_root: Path,
     *,
@@ -1732,6 +1817,7 @@ def run_update_linked_repo(
     )
 
 
+@_then_refresh_agent_files
 def run_project_bug_hunt_install(
     project_root: Path,
     *,
@@ -1763,6 +1849,7 @@ def run_project_bug_hunt_install(
     return payload
 
 
+@_then_refresh_agent_files
 def run_project_agnostic_loop_install(project_root: Path) -> dict:
     """Install the pause-cycle agnostic loop into a linked project."""
     from hive_planner.agnostic_loop import install_agnostic_loop, missing_agnostic_loop_artifacts
@@ -1962,7 +2049,7 @@ def linked_install_directory(project_root: Path) -> tuple[Path | None, str | Non
     target = project_root.resolve()
     if not target.exists():
         return None, "Path does not exist"
-    if target.is_file() and target.suffix.lower() == ".code-workspace":
+    if target.is_file() and is_code_workspace_file(target):
         folder = resolve_linked_project_root(target)
         if folder is None:
             return None, "Workspace file has no folder on disk"
@@ -1990,6 +2077,7 @@ def peek_implementation_loop_pack(project_root: Path) -> dict:
     return {"ok": True, "pack": read_installed_pack(target), "root": str(target)}
 
 
+@_then_refresh_agent_files
 def run_project_implementation_loop_install(
     project_root: Path,
     pack: str,
@@ -2181,8 +2269,8 @@ def run_project_map_sync(project_root: Path, *, dry_run: bool = False) -> dict:
     }
 
 
-def peek_hive_planner_mcp(project_root: Path, config: LauncherConfig) -> dict:
-    """Whether the active project lets a Cursor agent call this Hive Planner over MCP."""
+def peek_hive_planner_mcp(project_root: Path, config: LauncherConfig, agent: str = "cursor") -> dict:
+    """Whether the active project lets `agent` call this Hive Planner over MCP."""
     from hive_planner.launcher.mcp_servers import (
         HIVE_PLANNER_MCP_NAME,
         McpConfigError,
@@ -2197,13 +2285,13 @@ def peek_hive_planner_mcp(project_root: Path, config: LauncherConfig) -> dict:
     target, error = linked_install_directory(project_root)
     if error:
         return {"ok": False, "error": error, "enabled": False}
-    path = mcp_config_path(target)
+    path = mcp_config_path(target, agent)
     try:
         command, args = hive_planner_stdio_launch(config)
     except McpConfigError as exc:
         return {"ok": False, "error": str(exc), "enabled": False, "root": str(target)}
     try:
-        doc = load_mcp_document(target)
+        doc = load_mcp_document(target, agent)
     except McpConfigError as exc:
         return {
             "ok": False,
@@ -2227,7 +2315,10 @@ def peek_hive_planner_mcp(project_root: Path, config: LauncherConfig) -> dict:
             if raw_stored_args is not None and not isinstance(raw_stored_args, list):
                 return {
                     "ok": False,
-                    "error": "The hive-planner args in .cursor/mcp.json must be a JSON array of strings.",
+                    "error": (
+                        f"The hive-planner args in {path.relative_to(target).as_posix()} "
+                        "must be a JSON array of strings."
+                    ),
                     "enabled": enabled,
                     "path": str(path),
                     "root": str(target),
@@ -2253,12 +2344,17 @@ def peek_hive_planner_mcp(project_root: Path, config: LauncherConfig) -> dict:
     }
 
 
-def run_set_hive_planner_mcp(project_root: Path, config: LauncherConfig, *, enabled: bool) -> dict:
-    """Write or disable the hive-planner entry in the linked project's `.cursor/mcp.json`."""
+def run_set_hive_planner_mcp(
+    project_root: Path, config: LauncherConfig, *, enabled: bool, agent: str = "cursor"
+) -> dict:
+    """Write or turn off the hive-planner entry in the MCP file `agent` reads in the linked project."""
     from hive_planner.launcher.mcp_servers import (
+        HIVE_PLANNER_MCP_NAME,
+        MCP_TARGETS,
         McpConfigError,
         hive_planner_stdio_launch,
         load_mcp_document,
+        mcp_config_path,
         save_mcp_document,
         set_hive_planner_mcp,
     )
@@ -2268,12 +2364,15 @@ def run_set_hive_planner_mcp(project_root: Path, config: LauncherConfig, *, enab
         return {"ok": False, "error": error, "enabled": False}
     try:
         command, args = hive_planner_stdio_launch(config)
-        doc = load_mcp_document(target)
-        set_hive_planner_mcp(doc, enabled=enabled, command=command, args=args)
-        save_mcp_document(target, doc)
+        doc = load_mcp_document(target, agent)
+        if enabled or (MCP_TARGETS[agent].flag_off and mcp_config_path(target, agent).is_file()):
+            set_hive_planner_mcp(doc, enabled=enabled, command=command, args=args)
+            save_mcp_document(target, doc, agent)
+        elif doc["mcpServers"].pop(HIVE_PLANNER_MCP_NAME, None) is not None:
+            save_mcp_document(target, doc, agent)
     except (McpConfigError, OSError) as exc:
         return {"ok": False, "error": str(exc), "enabled": False, "root": str(target)}
-    payload = peek_hive_planner_mcp(target, config)
+    payload = peek_hive_planner_mcp(target, config, agent)
     payload["action"] = "enable" if enabled else "disable"
     return payload
 
@@ -2945,6 +3044,8 @@ def run_project_init(
             }
     else:
         payload["ok"] = True
+    if payload["ok"]:
+        _refresh_agent_copies(target, payload)
     return payload
 
 
@@ -3250,7 +3351,80 @@ def _cursor_launch_prefix_error(prefix: list[str]) -> str | None:
     return None
 
 
+# A project file that one IDE reads and the others do not.
+_FILE_TYPE_EDITORS = {".sln": ("visualstudio", "rider"), ".slnx": ("visualstudio", "rider"),
+                      ".sublime-project": ("sublime",)}
+
+
+def _cursor_program(config: LauncherConfig | None) -> str | None:
+    """Cursor itself: the Settings "IDE program" counts only when it is Cursor."""
+    if config is not None and Path(config.cursor_executable.strip() or "x").stem.lower() != "cursor":
+        config = None
+    return find_cursor_executable(config)
+
+
+def _ide_available(key: str, config: LauncherConfig | None) -> bool:
+    if key == "cursor":
+        return bool(_cursor_program(config))
+    return bool(ide_projects.find_editor_program(key))
+
+
+def ide_for_project(project: Path, config: LauncherConfig | None = None) -> tuple[str, str | None]:
+    """(IDE key, error) for opening a project. "" means the IDE program from Settings, else Cursor.
+
+    The order: the IDE chosen for this link, the IDE chosen in Settings, the IDE program, the IDE that reads
+    this kind of file, Cursor, then any IDE that is installed."""
+    if config is not None:
+        pinned = config.project_ides.get(normalize_project_path(project), "")
+        if pinned and _ide_available(pinned, config):
+            return pinned, None
+        if config.ide:
+            if _ide_available(config.ide, config):
+                return config.ide, None
+            return "", (
+                f"{ide_projects.editor_name(config.ide)} was not found on this computer. "
+                "Pick another IDE in Settings."
+            )
+    if _cursor_from_config(config):  # a program the person named beats a guess from the file type
+        return "", None
+    for key in _FILE_TYPE_EDITORS.get(project.suffix.lower(), ()):
+        if _ide_available(key, config):
+            return key, None
+    if find_cursor_executable(config):
+        return "", None
+    for editor in ide_projects.EDITORS:
+        if editor.key != "cursor" and ide_projects.find_editor_program(editor.key):
+            return editor.key, None
+    return "", None
+
+
+def _open_in_editor(key: str, launch_path: Path, cwd: str) -> tuple[list[str], str | None, str | None]:
+    """Start an IDE other than Cursor. Returns (command, program, error)."""
+    name = ide_projects.editor_name(key)
+    program = ide_projects.find_editor_program(key)
+    if not program:
+        return [], None, f"{name} was not found on this computer."
+    try:
+        arguments = ide_projects.open_arguments(key, launch_path)
+    except OSError as exc:
+        return [], program, str(exc)
+    cmd = [program, *arguments]
+    flags = 0
+    if sys.platform == "win32" and program.lower().endswith((".cmd", ".bat")):
+        # cmd.exe would read these characters in a folder name as commands
+        if any(ch in part for part in arguments for ch in "&|<>^%!"):
+            return [], program, f"{name} cannot be started for a path with & | < > ^ % or ! in it."
+        cmd = ["cmd.exe", "/c", "call", *cmd]
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # the script's console, not the IDE's window
+    try:
+        subprocess.Popen(cmd, cwd=cwd, shell=False, env=ide_targets.clean_env(dict(os.environ)), creationflags=flags)
+    except OSError as exc:
+        return cmd, program, str(exc)
+    return cmd, program, None
+
+
 def open_in_cursor(project_root: Path, *, config: LauncherConfig | None = None) -> dict:
+    """Open a linked project in the IDE that `ide_for_project` picks."""
     raw = Path(project_root)
     if is_code_workspace_file(raw):
         target = raw
@@ -3268,7 +3442,15 @@ def open_in_cursor(project_root: Path, *, config: LauncherConfig | None = None) 
             return {"ok": False, "error": "Directory not found"}
         cwd = str(launch_path)
         entry_kind = "folder"
-    cursor_exe = find_cursor_executable(config)
+    key, route_error = ide_for_project(raw, config)
+    if route_error:
+        return {"ok": False, "error": route_error}
+    if key not in ("", "cursor"):
+        cmd, program, error = _open_in_editor(key, launch_path, cwd)
+        if error:
+            return {"ok": False, "error": error}
+        return _opened_result(raw, launch_path, entry_kind, ide_projects.editor_name(key), program, cmd)
+    cursor_exe = _cursor_program(config) if key == "cursor" else find_cursor_executable(config)
     if not cursor_exe:
         return {
             "ok": False,
@@ -3283,20 +3465,32 @@ def open_in_cursor(project_root: Path, *, config: LauncherConfig | None = None) 
         return {"ok": False, "error": prefix_error}
     # --classic: Cursor 3.x opens the editor workspace instead of Agents/Glass.
     # Another IDE set in Settings does not know that flag, so it gets the path alone.
-    classic = ["--classic"] if Path(cursor_exe).stem.lower() == "cursor" else []
-    cmd = [*prefix, *classic, str(launch_path)]
+    is_cursor = Path(cursor_exe).stem.lower() == "cursor"
+    classic = ["--classic"] if is_cursor else []
+    target = [str(launch_path)]
+    known = ide_projects.editor_for_program(cursor_exe)
+    if known and entry_kind == "workspace":
+        # an IDE that does not read this kind of project file gets the folder
+        target = ide_projects.open_arguments(known, launch_path)
+    cmd = [*prefix, *classic, *target]
     env = os.environ.copy()
     env.update(extra_env)
     try:
         subprocess.Popen(cmd, cwd=cwd, shell=False, env=env)
     except OSError as exc:
         return {"ok": False, "error": str(exc)}
+    name = "Cursor" if is_cursor else Path(cursor_exe).stem
+    return _opened_result(raw, launch_path, entry_kind, name, cursor_exe, cmd)
+
+
+def _opened_result(raw: Path, launch_path: Path, entry_kind: str, name: str, program: str, cmd: list[str]) -> dict:
     hive_root = resolve_linked_project_root(raw if is_code_workspace_file(raw) else launch_path)
     summary = summarize_project(hive_root) if hive_root else summarize_project(launch_path)
     return {
         "ok": True,
         "path": str(launch_path),
-        "cursor": cursor_exe,
+        "ide": name,
+        "cursor": program,
         "launch_cmd": cmd,
         "hive_ready": summary.ok,
         "bootstrap_profile": summary.bootstrap_profile,

@@ -806,9 +806,17 @@ def _notify(root: Path, slot: str, seq: int) -> None:
         _log(root, "notify_failed", slot=slot, seq=seq, error=str(exc))
 
 
+def command_for(root: Path) -> str:
+    """The pager command for this folder, as text an agent will run. PowerShell and bash read `$` and backticks
+    inside double quotes (`$(...)` in a folder name would run), so such a path takes single quotes."""
+    text = str(root)
+    quote = "'" if ("$" in text or "`" in text) and "'" not in text else '"'
+    return f"py -3.11 -m hive_planner.pager --root {quote}{text}{quote}"
+
+
 def _wake_prompt(root: Path, slot: str) -> str:
     """The turn a waking session receives. It names the commands; page bodies are never pasted in (R14)."""
-    cmd = f'py -3.11 -m hive_planner.pager --root "{root.resolve()}"'
+    cmd = command_for(root.resolve())
     try:  # TL57: the configured wait timeout, as the CLI and the brief use
         wait_s = int(load_config(root)["timing"]["wait_timeout_s"])
     except PagerError:
@@ -1029,12 +1037,29 @@ def _lookup(root: Path, page_id: str) -> tuple[str, dict]:
 
 def _wakes(config: dict, slot: str) -> bool:
     """True when a page to this slot is a wake: the slot has a wake command or a `session` binding (the W4
-    listener wakes that chat; TL66), and is not the operator (D18)."""
+    listener wakes that chat; TL66), and is not the operator (D18). An agent from another IDE is bound but
+    nothing wakes it (R120)."""
+    from hive_planner import pager_onboard
+
     body = config["slots"].get(slot, {})
-    return slot != OPERATOR_SLOT and (body.get("wake") is not None or bool(body.get("session")))
+    session = body.get("session")
+    listened = bool(session) and not pager_onboard.is_other_ide(session)
+    return slot != OPERATOR_SLOT and (body.get("wake") is not None or listened)
 
 
 _WAKE_STATES = frozenset({"pending", "overdue"})  # records that wake: a new page and a re-page (TL66)
+
+
+def _other_ide_slots(root: Path) -> set[str]:
+    """Slots held by agents from other IDEs (R120). Empty when the config cannot be read just now."""
+    from hive_planner import pager_onboard
+
+    try:
+        slots = load_config(root)["slots"]
+    except PagerError:
+        return set()
+    return {name for name, body in slots.items()
+            if body.get("wake") is None and pager_onboard.is_other_ide(body.get("session"))}
 
 
 def _wake_allowed(root: Path, slot: str, timing: dict, now: dt.datetime, wakes: bool = True) -> bool:
@@ -1048,8 +1073,9 @@ def _wake_allowed(root: Path, slot: str, timing: dict, now: dt.datetime, wakes: 
     if recent >= timing["wake_rate"]:
         return False
     today = now.date()
-    daily = sum(1 for _, r in _all_records(root)
-                if r["status"] in _WAKE_STATES and _parse(r["ts_utc"]).date() == today)
+    unwoken = _other_ide_slots(root)  # R120: their pages wake nobody, so they spend none of the budget
+    daily = sum(1 for name, r in _all_records(root)
+                if name not in unwoken and r["status"] in _WAKE_STATES and _parse(r["ts_utc"]).date() == today)
     return daily < timing["daily_wake_budget"]
 
 
@@ -1517,7 +1543,8 @@ def status(root: Path, name: str | None = None) -> dict:
             "overdue": overdue,
             "listener": listening,
             "offline": slot not in RESERVED and not _fresh(beat, now) and not listening,
-            "diagnosis": _diagnose(slot, cursor, latest, _fresh(beat, now), now, listening),
+            "diagnosis": _diagnose(slot, cursor, latest, _fresh(beat, now), now, listening,
+                                   config["slots"].get(slot, {}).get("session")),
         })
     bound = {row["slot"]: config["slots"][row["slot"]].get("session") for row in rows}
     if any(bound.values()):  # R92, TL78: one session listing per call, only when a slot is bound
@@ -1531,7 +1558,8 @@ def status(root: Path, name: str | None = None) -> dict:
                                       "alive": _fresh(daemon_beat, now)}}
 
 
-def _diagnose(slot: str, cursor: int, latest, watching: bool, now: dt.datetime, listening: bool = False) -> str:
+def _diagnose(slot: str, cursor: int, latest, watching: bool, now: dt.datetime, listening: bool = False,
+              session: str | None = None) -> str:
     """Why a slot is or is not reachable, in one line. Pages reach an agent only through a reader:
     a `watch` Monitor in the agent's runtime (it prints PAGE lines) or the stop hook. A watcher
     started by this program has no reader, so it is never counted as one."""
@@ -1539,6 +1567,11 @@ def _diagnose(slot: str, cursor: int, latest, watching: bool, now: dt.datetime, 
         return "reserved slot: never woken"
     records = list(latest)
     unread = sum(1 for r in records if _unread(r, cursor))  # overdue pages are unread too: count once
+    from hive_planner import pager_onboard
+    if pager_onboard.is_other_ide(session) and not watching:  # R120: there is no reader to set up
+        waiting = f"{unread} page(s) waiting; " if unread else ""
+        return (f"{waiting}agent in another IDE: nothing wakes it, it reads pages when it checks "
+                f"(`wait {slot} --one --timeout 1`)")
     if listening and not watching:  # R64, D45: the idle listener (W4) wakes the bound chat on its own
         return (f"{unread} unread page(s); the idle listener (W4) is live and wakes the chat" if unread
                 else "idle listener (W4) live; nothing unread")
@@ -1824,7 +1857,7 @@ def brief(root: Path, slot: str) -> str:
     is the one that wakes it: pages reach a session only through a live reader (a watch Monitor).
     """
     config, name = _resolve(root, slot)
-    cmd = f'py -3.11 -m hive_planner.pager --root "{root.resolve()}"'  # absolute: works from any directory
+    cmd = command_for(root.resolve())  # absolute: works from any directory
     watch_s = int(config["timing"]["watch_timeout_s"])
     monitor_ms = min(watch_s * 1000, MONITOR_MAX_MS)  # TL64: the Monitor call ends the watch on its own timeout_ms
     return "\n".join([
@@ -1964,7 +1997,10 @@ def main(argv: list[str] | None = None) -> int:
     import_p.add_argument("file", type=Path)
     join_p = sub.add_parser("join", help="bind a slot to this chat, creating it if needed (R101)")
     join_p.add_argument("slot", nargs="?", help="default: this chat's agent id (R102)")
-    join_p.add_argument("--session", default=None, help="default: CLAUDE_CODE_SESSION_ID")
+    who_joins = join_p.add_mutually_exclusive_group()
+    who_joins.add_argument("--session", default=None, help="default: CLAUDE_CODE_SESSION_ID")
+    who_joins.add_argument("--other-ide", action="store_true",
+                           help="an agent outside Claude Code joins by name (R120)")
     join_p.add_argument("--force", action="store_true", help="take over a bound slot, or move from this chat's slot")
     leave_p = sub.add_parser("leave", help="remove this chat's slot binding (mail stays)")
     leave_p.add_argument("--session", default=None, help="default: CLAUDE_CODE_SESSION_ID")
@@ -2142,7 +2178,9 @@ def main(argv: list[str] | None = None) -> int:
                 payload = {"left": onboard.leave(root, onboard.current_session(args.session),
                                                  operator_confirm=args.operator_confirm)}
             else:
-                payload = onboard.join(root, args.slot, onboard.current_session(args.session), force=args.force,
+                session = (onboard.other_ide_session(args.slot) if args.other_ide
+                           else onboard.current_session(args.session))
+                payload = onboard.join(root, args.slot, session, force=args.force,
                                        operator_confirm=args.operator_confirm)
                 hooks = onboard.hooks_installed(root)
                 if not args.json:
@@ -2158,6 +2196,9 @@ def main(argv: list[str] | None = None) -> int:
         if getattr(args, "interval", None) is not None and not args.interval > 0:
             # zero spins the daemon with no pause; a negative sleep raises and stops it on its first cycle
             raise PagerError(f"--interval must be more than 0 seconds, not {args.interval:g}")
+        if args.command == "page" and args.sender:
+            from hive_planner import pager_onboard
+            pager_onboard.note_activity(root, args.sender)  # R120
         if args.command == "brief":
             print(brief(root, _slot_for_cli(args)))
             return EXIT_OK
@@ -2203,6 +2244,8 @@ def main(argv: list[str] | None = None) -> int:
                         payload["peer_notice"] = notice  # the sender passes this to SendMessage (W6)
         elif args.command in ("wait", "read", "wait-reply", "ack"):
             slot = _slot_for_cli(args)
+            from hive_planner import pager_onboard
+            pager_onboard.note_activity(root, slot)  # R120
             if args.command == "wait":
                 if args.one and args.take_all:
                     raise PagerError("--one and --all cannot be used together")
@@ -2215,7 +2258,7 @@ def main(argv: list[str] | None = None) -> int:
                 if one:  # R100: one page; the card is the plain-text form, JSON keeps the record
                     more = unread_count(root, slot)
                     if not args.json:
-                        cmd = f'py -3.11 -m hive_planner.pager --root "{root.resolve()}"'
+                        cmd = command_for(root.resolve())
                         print(page_card(pages[0], _resolve(root, slot)[1], cmd, more))
                         return EXIT_OK
                     payload["more"] = more

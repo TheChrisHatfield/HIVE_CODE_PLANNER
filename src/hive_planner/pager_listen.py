@@ -170,7 +170,7 @@ def listen(root: Path, slot_name: str, session_id: str, *, seconds: float, out: 
                 pager._write_small(state, json.dumps({"woke_seq": woke}))
                 if won:
                     more = sum(1 for rec in fresh if rec["seq"] > woke)
-                    out.write(f'Take it with: py -3.11 -m hive_planner.pager --root "{root}" wait {slot} --one\n')
+                    out.write(f"Take it with: {pager.command_for(root)} wait {slot} --one\n")
                     out.write(f"PAGE {slot} seq={won['seq']} id={won['id']} {pager.sender_fields(won)}\n")
                     if more:
                         out.write(f"{more} more waiting; each one pages you after this one\n")

@@ -34,6 +34,7 @@ from hive_planner.voice_bot import (
     VoiceBotError,
     evidence_register_path,
 )
+from hive_planner.voice_gpu import SKIP_GPU_CHECK_ENV, gpu_refusal
 from hive_planner.voice_moshi_server import (
     ENCODER,
     SERVER,
@@ -43,6 +44,7 @@ from hive_planner.voice_moshi_server import (
     ensure_loopback_encoder,
     ensure_loopback_llm,
     hive_owned_env_stale,
+    is_loopback,
     moshi_child_env,
     moshi_http_up,
     moshi_pythonpath_missing,
@@ -212,12 +214,27 @@ MOSHI_SPOKEN = {
     "moshi_rag_encoder_unreachable": "The reference encoder is not answering. Type the instruction.",
     "moshi_rag_pythonpath_missing": "The speech child's source path is missing. Type the instruction.",
     "encoder_paths_missing": "Encoder weight paths are missing. Type the instruction.",
-    "encoder_gpu_forbidden": "The reference encoder cannot use GPU 0. Type the instruction.",
+    "encoder_gpu_forbidden": (
+        "The reference encoder needs its own graphics card, apart from the speech model's, and this machine has no free one. "
+        "Add a second card or type the instruction."
+    ),
     "encoder_server_exited": "The reference encoder stopped while starting. Type the instruction.",
     "encoder_server_timeout": "The reference encoder did not become ready in time. Type the instruction.",
     "speech_port_busy": "Something else is already on the speech port. Stop it, then Listen. Type the instruction.",
     "personaplex_voice_prompt_missing": "The PersonaPlex voice prompt file is missing. Type the instruction.",
     "personaplex_paths_missing": "PersonaPlex weight paths are missing. Type the instruction.",
+    "gpu_none": (
+        "No NVIDIA graphics card that can run the speech model was found (it needs CUDA and an up-to-date driver). "
+        "Type the instruction, or point Hive at a speech server on a machine that has one."
+    ),
+    "gpu_index_missing": (
+        "The graphics card chosen in Settings is not on this machine. "
+        "Pick another card in Settings. Type the instruction."
+    ),
+    "gpu_unsupported": (
+        "This graphics card is too old to run the speech model (it needs tensor cores, GeForce RTX 20 series or newer). "
+        "Type the instruction, or use a speech server on a newer card."
+    ),
 }
 
 
@@ -548,9 +565,33 @@ def close_live_session() -> None:
         session.close()
 
 
+_GPU_PASSED: set[int | None] = set()
+
+
+def _gpu_gate(config: Any) -> str | None:
+    """Refusal code when a local spawn would run on a machine without a usable GPU, else None.
+
+    Only a loopback speech URL is checked: a remote server brings its own card. Runs before any
+    child is started, so the encoder and LLM children are not spawned only to fail on a missing GPU.
+    """
+    if not is_loopback(str(getattr(config, "moshi_url", "") or "")):
+        return None
+    index = getattr(config, "gpu_index", None)
+    if index in _GPU_PASSED:
+        # A card that passed once still passes: `nvidia-smi` can time out while the model has the GPU busy.
+        return None
+    refused = gpu_refusal(index)
+    if refused is None and os.environ.get(SKIP_GPU_CHECK_ENV) is None:
+        _GPU_PASSED.add(index)
+    return refused
+
+
 def _q8_preflight(config: Any) -> tuple[str | None, dict[str, str] | None]:
     """Refuse q8 spawn when env/encoder/LLM would fail. May start the loopback encoder. Does not start Moshi or llama.cpp."""
     env = moshi_child_env(os.environ, config)
+    no_gpu = _gpu_gate(config)
+    if no_gpu:
+        return no_gpu, env
     if q8_missing_env(env):
         return "moshi_rag_env_missing", env
     if moshi_pythonpath_missing(env):
@@ -576,6 +617,9 @@ def _q8_preflight(config: Any) -> tuple[str | None, dict[str, str] | None]:
 def _personaplex_preflight(config: Any) -> tuple[str | None, dict[str, str] | None]:
     """PersonaPlex spawn checks. RAG-off skips encoder and LLM (G137). Missing voice file refuses (G209)."""
     env = moshi_child_env(os.environ, config)
+    no_gpu = _gpu_gate(config)
+    if no_gpu:
+        return no_gpu, env
     src = str(getattr(config, "personaplex_src", "") or "").strip()
     weights = str(getattr(config, "personaplex_weights", "") or "").strip()
     mimi = str(getattr(config, "personaplex_mimi", "") or "").strip()
@@ -729,6 +773,9 @@ def _listen_gate_body(config: Any, hold: bool, abort: Callable[[], bool] | None)
             return _port_busy_or_http()
         launch = None
         child_env = None
+        no_gpu = _gpu_gate(config)
+        if no_gpu:
+            return no_gpu
         if not moshi_installed():
             return "moshi_unavailable"
         if getattr(config, "gpu_index", None) is not None:

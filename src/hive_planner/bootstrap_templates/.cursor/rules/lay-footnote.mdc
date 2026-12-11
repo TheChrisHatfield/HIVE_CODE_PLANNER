@@ -1,0 +1,15 @@
+---
+description: End every agent reply with a short plain-language footnote (lay summary).
+alwaysApply: true
+---
+
+# Lay footnote (every inference)
+
+Finish tool work, edits, and the technical answer first.
+
+Then end the **user-facing reply** with one short paragraph labeled **Footnote** (or *Footnote:* inline).
+
+- Restate what was done or decided in everyday words; mirror the jargon you used above.
+- One paragraph only; keep it simple and concise.
+- If the turn requires an exact quoted sentence or command, keep that intact and put the footnote after it.
+- Do not write the footnote text into `AGENTS.md`, specs, or journals—the convention lives in rules and memory, not the footnote copy.

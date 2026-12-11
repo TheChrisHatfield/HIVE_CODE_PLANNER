@@ -106,7 +106,7 @@ def peer_notice(root: Path, rec: dict, listing: dict | None = None) -> dict | No
     name = notify_name(root, slot, listing)
     if not name or not pager_claims.claim(root, slot, rec, "W6")["won"]:
         return None
-    cmd = f'py -3.11 -m hive_planner.pager --root "{root.resolve()}"'
+    cmd = pager.command_for(root.resolve())
     # R100: one page; the card `wait --one` prints names the reply and ack commands
     message = (f"Page {rec['id']} from {rec['from']} is waiting for slot {slot}.\n"
                f"Take it with: {cmd} wait {slot} --one --timeout 30\n"

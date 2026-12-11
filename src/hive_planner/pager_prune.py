@@ -201,7 +201,10 @@ def plan(root: Path, *, idle_days: int | None = None, now: float | None = None, 
             seen[session] = slot
             if pager.session_live(session, sessions_dir):
                 continue
-            if not transcript_exists(session, projects_dir):
+            if pager_onboard.is_other_ide(session):  # R120: Claude Code knows nothing about it
+                if idle:
+                    stale, why = True, f"agent from another IDE, idle over {days} days"
+            elif not transcript_exists(session, projects_dir):
                 stale, why = True, "chat is gone (no transcript)"
             elif idle:
                 stale, why = True, f"chat not running and idle over {days} days"

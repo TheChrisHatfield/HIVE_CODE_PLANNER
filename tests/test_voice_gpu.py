@@ -12,7 +12,7 @@ from hive_planner import voice_moshi as vm
 from hive_planner.config import RepoPaths
 from hive_planner.launcher.voice_panel_controller import CODE_GPU_CALL_ACTIVE, CODE_GPU_SAVED, VoicePanelController
 from hive_planner.voice_bot import VoiceBotConfig, VoiceBotError, load_voice_bot_config, voice_bot_config_path
-from hive_planner.voice_gpu import apply_gpu_env, gpu_env_overlay, list_gpus, parse_nvidia_smi
+from hive_planner.voice_gpu import GpuInfo, apply_gpu_env, gpu_env_overlay, gpu_refusal, list_gpus, parse_nvidia_smi
 from hive_planner.voice_moshi_server import moshi_child_env
 
 SMI_TWO_GPUS = "0, NVIDIA GeForce RTX 4090, 24564\n1, NVIDIA GeForce RTX 3060, 12288\n"
@@ -411,3 +411,145 @@ def test_bridge_stop_route_refuses_without_the_token(monkeypatch, tmp_path):
     finally:
         bridge.close()
         runner.close()
+
+
+NEW = GpuInfo(0, "RTX 4090", 24564, 8.9)
+OLD = GpuInfo(1, "GTX 1080", 8192, 6.1)
+
+
+def test_gpu_refusal_none_when_no_gpu_is_detected():
+    assert gpu_refusal(None, environ={}, gpus=[]) == "gpu_none"
+
+
+def test_gpu_refusal_when_the_chosen_card_is_missing():
+    assert gpu_refusal(3, environ={}, gpus=[NEW, OLD]) == "gpu_index_missing"
+
+
+def test_gpu_refusal_when_every_card_lacks_tensor_cores():
+    assert gpu_refusal(None, environ={}, gpus=[OLD]) == "gpu_unsupported"
+
+
+def test_gpu_refusal_checks_only_the_chosen_card():
+    assert gpu_refusal(1, environ={}, gpus=[NEW, OLD]) == "gpu_unsupported"
+    assert gpu_refusal(0, environ={}, gpus=[NEW, OLD]) is None
+
+
+def test_gpu_refusal_passes_with_one_capable_card_and_no_choice():
+    assert gpu_refusal(None, environ={}, gpus=[OLD, NEW]) is None
+
+
+def test_gpu_refusal_small_memory_is_not_a_reason():
+    assert gpu_refusal(None, environ={}, gpus=[GpuInfo(0, "RTX 2060", 6144, 7.5)]) is None
+
+
+def test_gpu_refusal_boundary_is_volta():
+    assert gpu_refusal(None, environ={}, gpus=[GpuInfo(0, "V100", 16384, 7.0)]) is None
+    assert gpu_refusal(None, environ={}, gpus=[GpuInfo(0, "P100", 16384, 6.0)]) == "gpu_unsupported"
+
+
+def test_gpu_refusal_never_refuses_unknown_capability():
+    assert gpu_refusal(None, environ={}, gpus=[GpuInfo(0, "X", 8000, None)]) is None
+
+
+def test_gpu_refusal_skip_comes_from_the_environment():
+    assert gpu_refusal(None, environ={"HIVE_VOICE_SKIP_GPU_CHECK": "1"}, gpus=[]) is None
+
+
+def test_parse_reads_compute_capability_and_names_with_commas():
+    gpus = parse_nvidia_smi("0, NVIDIA RTX A2000, 12GB edition, 12282, 8.6\n1, Old Card, 4096\n")
+    assert [(g.name, g.memory_mib, g.compute_capability) for g in gpus] == [
+        ("NVIDIA RTX A2000,12GB edition", 12282, 8.6),
+        ("Old Card", 4096, None),
+    ]
+
+
+def test_list_gpus_retries_without_compute_cap_on_an_old_driver():
+    queries: list[str] = []
+
+    def run(args, **_k):
+        queries.append(args[1])
+        if "compute_cap" in args[1]:
+            return subprocess.CompletedProcess(args=args, returncode=2, stdout="", stderr="Field not found")
+        return subprocess.CompletedProcess(args=args, returncode=0, stdout=SMI_TWO_GPUS, stderr="")
+
+    gpus = list_gpus(run=run)
+    assert [g.compute_capability for g in gpus] == [None, None]
+    assert len(queries) == 2
+
+
+def test_list_gpus_falls_back_to_the_driver_folder_copy():
+    seen: list[str] = []
+
+    def run(args, **_k):
+        seen.append(args[0])
+        if args[0] == "nvidia-smi":
+            raise FileNotFoundError(args[0])
+        return subprocess.CompletedProcess(args=args, returncode=0, stdout=SMI_TWO_GPUS, stderr="")
+
+    assert [g.index for g in list_gpus(run=run)] == [0, 1]
+    assert seen[0] == "nvidia-smi" and seen[-1] != "nvidia-smi"
+
+
+@pytest.mark.parametrize("child", ["moshi_q8", "personaplex"])
+def test_listen_gate_refuses_before_any_child_starts_when_no_gpu(monkeypatch, child):
+    monkeypatch.delenv("HIVE_VOICE_SKIP_GPU_CHECK", raising=False)
+    monkeypatch.setattr(vm, "_GPU_PASSED", set())
+    monkeypatch.setattr("hive_planner.voice_gpu.list_gpus", lambda **_k: [])
+    cfg = VoiceBotConfig(
+        voice_layer="moshi", speech_child=child, moshi_autostart=True,
+        moshi_q8_weights="w.safetensors", moshi_mimi_weights="m.safetensors",
+        moshi_tokenizer="t.model", moshi_model_config="c.json",
+        personaplex_src="s", personaplex_weights="w", personaplex_mimi="m", personaplex_tokenizer="t",
+    )
+    started: list[str] = []
+    monkeypatch.setattr(vm, "ensure_loopback_encoder", lambda *a, **k: started.append("encoder"))
+    monkeypatch.setattr(vm, "_probe_code", lambda _url: "moshi_unreachable")
+    assert vm.moshi_listen_gate(cfg) == "gpu_none"
+    assert started == []
+
+
+def test_remote_speech_url_skips_the_gpu_check(monkeypatch):
+    monkeypatch.delenv("HIVE_VOICE_SKIP_GPU_CHECK", raising=False)
+    monkeypatch.setattr("hive_planner.voice_gpu.list_gpus", lambda **_k: [])
+    cfg = VoiceBotConfig(moshi_url="ws://example.com:8998/api/chat")
+    assert vm._gpu_gate(cfg) is None
+
+
+def test_every_gpu_refusal_has_spoken_text():
+    for code in ("gpu_none", "gpu_index_missing", "gpu_unsupported"):
+        assert "ype the instruction" in vm.MOSHI_SPOKEN[code]
+
+
+def test_prestart_notice_says_what_is_wrong_and_does_not_promise_a_retry(tmp_path):
+    ctl = VoicePanelController(lambda: tmp_path)
+    notices: list[str] = []
+    ctl._add_notice = notices.append  # type: ignore[method-assign]
+    ctl._listen_config = lambda: VoiceBotConfig(voice_layer="moshi", moshi_autostart=True)  # type: ignore[method-assign]
+    thread = ctl.prestart_moshi(gate=lambda _cfg: "gpu_unsupported")
+    assert thread is not None
+    thread.join(5)
+    assert len(notices) == 1
+    assert "too old" in notices[0] and "gpu_unsupported" in notices[0]
+    assert "try again" not in notices[0]
+
+
+def test_a_card_that_passed_once_is_not_refused_when_nvidia_smi_later_fails(monkeypatch):
+    monkeypatch.delenv("HIVE_VOICE_SKIP_GPU_CHECK", raising=False)
+    monkeypatch.setattr(vm, "_GPU_PASSED", set())
+    cfg = VoiceBotConfig()
+    monkeypatch.setattr("hive_planner.voice_gpu.list_gpus", lambda **_k: [NEW])
+    assert vm._gpu_gate(cfg) is None
+    monkeypatch.setattr("hive_planner.voice_gpu.list_gpus", lambda **_k: [])  # smi timed out under load
+    assert vm._gpu_gate(cfg) is None
+    monkeypatch.setattr(vm, "_GPU_PASSED", set())
+    assert vm._gpu_gate(cfg) == "gpu_none"
+
+
+def test_plain_moshi_autostart_is_refused_without_a_gpu_before_the_bare_spawn(monkeypatch):
+    monkeypatch.delenv("HIVE_VOICE_SKIP_GPU_CHECK", raising=False)
+    monkeypatch.setattr(vm, "_GPU_PASSED", set())
+    monkeypatch.setattr("hive_planner.voice_gpu.list_gpus", lambda **_k: [])
+    monkeypatch.setattr(vm, "_probe_code", lambda _url: "moshi_unreachable")
+    monkeypatch.setattr(vm, "moshi_http_up", lambda _url: False)
+    cfg = VoiceBotConfig(voice_layer="moshi", speech_child="moshi_q8", moshi_autostart=True)
+    assert vm.moshi_listen_gate(cfg) == "gpu_none"

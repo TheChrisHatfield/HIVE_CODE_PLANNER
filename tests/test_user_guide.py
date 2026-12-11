@@ -96,7 +96,7 @@ def test_load_user_guide_uses_builtin_help_when_the_readme_is_not_utf8(tmp_path:
 
     text = load_user_guide(cfg)
 
-    assert text.startswith("Hive Planner — quick help")
+    assert text.startswith("# Hive Planner — quick help")
     assert "Home → CodeSpec" in text
 
 

@@ -19,6 +19,13 @@ def _no_memory_popup(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _voice_gpu_check_off(monkeypatch):
+    """The speech GPU check never reads the real machine, so a test passes on a box with no GPU.
+    A test of the check clears this variable and passes its own inventory."""
+    monkeypatch.setenv("HIVE_VOICE_SKIP_GPU_CHECK", "1")
+
+
+@pytest.fixture(autouse=True)
 def _no_real_moshi_spawn(monkeypatch):
     """Tests never start a real `moshi.server` (GPU model). Tests that need a child process
     replace `SERVER` with their own `MoshiServerProcess` using a stub command."""

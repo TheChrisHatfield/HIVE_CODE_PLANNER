@@ -744,6 +744,8 @@ def test_open_in_cursor_errors_when_cursor_missing(tmp_path: Path, monkeypatch: 
     project.mkdir()
     (project / "START_HERE.md").write_text("# start\n", encoding="utf-8")
     monkeypatch.setattr("hive_planner.launcher.service.find_cursor_executable", lambda _config=None: None)
+    # No other IDE either: with one installed, Open in IDE would use it.
+    monkeypatch.setattr("hive_planner.launcher.ide_projects.find_editor_program", lambda _key: None)
     result = open_in_cursor(project)
     assert result["ok"] is False
     assert "IDE not found" in result["error"]

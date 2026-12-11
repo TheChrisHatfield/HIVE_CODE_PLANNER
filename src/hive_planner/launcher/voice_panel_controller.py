@@ -41,6 +41,7 @@ from hive_planner.voice_bot import (
     speech_child_inspect,
 )
 from hive_planner.voice_bridge import bridge_endpoint_path, bridge_is_live, bridge_token_path
+from hive_planner.voice_gpu import GPU_REFUSAL_CODES
 from hive_planner.voice_moshi import (
     MOSHI_SPOKEN,
     PREWARM_S,
@@ -549,6 +550,10 @@ class VoicePanelController:
 
         def _run() -> None:
             code = run_gate(cfg)
+            if code in GPU_REFUSAL_CODES:
+                # Pressing the mic again cannot fix a missing or too-old card: say what is wrong, once.
+                self._add_notice(f"Voice is off: {MOSHI_SPOKEN[code]} ({code})")
+                return
             if code is not None:
                 label = speech_child_inspect(cfg).get("speech_label") or "Speech child"
                 self._add_notice(

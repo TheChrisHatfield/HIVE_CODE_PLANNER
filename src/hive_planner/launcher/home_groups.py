@@ -211,47 +211,26 @@ def rename_home_group(groups: list[dict[str, Any]], index: int, title: str) -> l
     return next_groups
 
 
-def move_home_group(groups: list[dict[str, Any]], index: int, delta: int) -> list[dict[str, Any]]:
+def place_home_action(
+    groups: list[dict[str, Any]], action_id: str, group_index: int, before: str | None = None
+) -> list[dict[str, Any]]:
+    """Put one action in a group, in front of ``before``, or last when ``before`` is None."""
     next_groups = normalize_home_groups(groups)
-    target = index + int(delta)
-    if index < 0 or index >= len(next_groups) or target < 0 or target >= len(next_groups) or target == index:
+    if action_id not in HOME_ACTIONS or not 0 <= group_index < len(next_groups) or before == action_id:
         return next_groups
-    item = next_groups.pop(index)
-    next_groups.insert(target, item)
+    for group in next_groups:
+        if action_id in group["actions"]:
+            group["actions"].remove(action_id)
+    actions = next_groups[group_index]["actions"]
+    actions.insert(actions.index(before) if before in actions else len(actions), action_id)
     return next_groups
 
 
-def move_home_action(groups: list[dict[str, Any]], action_id: str, delta: int) -> list[dict[str, Any]]:
-    """Move one action left/right. At a group edge, the button changes groups."""
+def place_home_group(groups: list[dict[str, Any]], index: int, gap: int) -> list[dict[str, Any]]:
+    """Move a group into a gap: 0 is above the first group, len(groups) below the last."""
     next_groups = normalize_home_groups(groups)
-    group_index = None
-    position = None
-    for index, group in enumerate(next_groups):
-        actions = list(group.get("actions") or [])
-        if action_id in actions:
-            group_index = index
-            position = actions.index(action_id)
-            break
-    if group_index is None or position is None:
+    if not 0 <= index < len(next_groups) or not 0 <= gap <= len(next_groups):
         return next_groups
-    step = int(delta)
-    if step == 0:
-        return next_groups
-    current = next_groups[group_index]["actions"]
-    if step < 0:
-        if position > 0:
-            current[position], current[position - 1] = current[position - 1], current[position]
-            return next_groups
-        if group_index == 0:
-            return next_groups
-        current.pop(position)
-        next_groups[group_index - 1]["actions"].append(action_id)
-        return next_groups
-    if position < len(current) - 1:
-        current[position], current[position + 1] = current[position + 1], current[position]
-        return next_groups
-    if group_index >= len(next_groups) - 1:
-        return next_groups
-    current.pop(position)
-    next_groups[group_index + 1]["actions"].insert(0, action_id)
+    item = next_groups.pop(index)
+    next_groups.insert(gap - 1 if gap > index else gap, item)
     return next_groups

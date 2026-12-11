@@ -343,6 +343,7 @@ def join(root: Path, name: str, session: str, *, mode: str = "all", operator_con
             raise
         raise pager.PagerError(f"{exc} (This chat did join the pager, as {slot!r}; only the cluster step was "
                                "refused.)") from exc
+    pager_onboard.note_activity(root, slot)  # R120
     pager._log(root, "cluster_join", cluster=name, slot=slot)
     extra = {"joined_pager": True, "hooks": pager_onboard.hooks_installed(root)} if onboarded else {}
     return {**result, "slot": slot, **extra}
@@ -352,6 +353,7 @@ def leave(root: Path, name: str, session: str, *, operator_confirm: bool = False
     slot = _own_slot(root, session)
     result = _set_members(root, name, lambda listed, config: [m for m in listed if m != slot],
                           operator_confirm=operator_confirm)
+    pager_onboard.note_activity(root, slot)  # R120
     pager._log(root, "cluster_leave", cluster=name, slot=slot)
     return {**result, "slot": slot}
 
@@ -369,13 +371,20 @@ def clusters_of(config: dict, slot: str) -> list[str]:
 # --- sending ----------------------------------------------------------------------
 
 
-def _readiness(root: Path, slots: list[str]) -> tuple[int, int]:
-    """(0 when some slot has a live idle listener else 1, fewest unread among them): lower is readier."""
-    from hive_planner.pager_listen import listener_live
+def _readiness(root: Path, config: dict, slots: list[str]) -> tuple[int, int]:
+    """(tier, fewest unread among them): lower is readier. Tier 0: a live idle listener. 1: someone holds the
+    slot (a chat, a wake command or a watching reader). 2: nobody does, such as an agent that left."""
+    from hive_planner.pager_listen import listener_live, reader_live
+
+    def tier(slot: str) -> int:
+        if listener_live(root, slot):
+            return 0
+        body = config["slots"].get(slot, {})
+        return 1 if body.get("session") or body.get("wake") or reader_live(root, slot) else 2
 
     if not slots:
-        return (2, 0)
-    return min((0 if listener_live(root, s) else 1, pager.unread_count(root, s)) for s in slots)
+        return (3, 0)
+    return min((tier(s), pager.unread_count(root, s)) for s in slots)
 
 
 def _pick(root: Path, config: dict, name: str, entries: list[str], sender: str) -> str:
@@ -395,7 +404,7 @@ def _pick(root: Path, config: dict, name: str, entries: list[str], sender: str) 
             return [s for s in config["clusters"][entry]["expanded"] if s != sender]
         return [entry]
 
-    choice = min(order, key=lambda e: _readiness(root, slots_of(e)))
+    choice = min(order, key=lambda e: _readiness(root, config, slots_of(e)))
     last_file.parent.mkdir(parents=True, exist_ok=True)
     pager._write_small(last_file, choice)
     return choice

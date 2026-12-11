@@ -47,7 +47,16 @@ py -3.11 -m hive_planner.pager roster
 
 - Rounded panels, pill buttons and chip tabs; the voice panel hides in narrow windows; window position is remembered; touch mode setting.
 - Smoother window resizing and dragging, with the paint mode chosen from measured layout cost.
-- Home buttons can be grouped and rearranged.
+- Home buttons can be grouped and rearranged by dragging.
+- Home, Controls, Projects and Settings rearrange to fit narrow or zoomed windows; Settings is split into categories.
+- **Works with your IDE:** Add link and Open in IDE recognise projects from the VS Code family, JetBrains IDEs, Zed, Visual Studio and Sublime Text. Hive can copy the project's rules and commands to the places other coding agents read them.
+- **Controls Execute** can send a loop's start phrase to a chosen chat, including agents that joined the pager and new chats in several editors, or copy the command.
+- **Update** follows the packaged files, refreshes installed features, removes retired files, and backs up before it rewrites anything.
+- The user guide shows as formatted text inside the app.
+
+### CodeSpec
+
+- Commits only the files it chose, so other staged files stay staged; survives `git rm` and `git mv` during a task; keeps a task's work when started again; stops the whole process tree when a command times out; hides more kinds of secrets in its output.
 
 ### Also added
 

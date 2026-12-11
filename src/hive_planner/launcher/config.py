@@ -5,6 +5,7 @@ import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from hive_planner.launcher.ide_projects import is_workspace_file
 from hive_planner.text_files import read_text as _read_json_text
 
 
@@ -36,6 +37,20 @@ def _read_config_bool(value: object, *, default: bool) -> bool:
     return default
 
 
+def _read_project_ides(raw: object) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        return {}
+    choices: dict[str, str] = {}
+    for key, value in raw.items():
+        if not (str(key).strip() and isinstance(value, str) and value):
+            continue
+        try:
+            choices[normalize_project_path(key)] = value
+        except (OSError, ValueError):  # a damaged path must not stop the app from starting
+            continue
+    return choices
+
+
 def normalize_project_path(path: str | Path) -> str:
     raw = str(path).strip()
     if not raw:
@@ -45,7 +60,7 @@ def normalize_project_path(path: str | Path) -> str:
 
 def linked_project_exists(path: str | Path) -> bool:
     entry = Path(path)
-    if entry.suffix.lower() == ".code-workspace":
+    if is_workspace_file(entry):
         if not entry.is_file():
             return False
         # Require at least one resolvable folder so Home does not treat dead
@@ -115,6 +130,10 @@ class LauncherConfig:
     hive_planner_root: str = ""
     python_executable: str = "py -3.11"
     cursor_executable: str = ""
+    # The IDE Open in IDE uses. "": automatic.
+    ide: str = ""
+    # Link path -> IDE chosen for that link in Add link. It wins over `ide`.
+    project_ides: dict[str, str] = field(default_factory=dict)
     default_profile: str = "full"
     default_agent_handoff: str = "unified"
     theme: str = "light"
@@ -159,7 +178,7 @@ class LauncherConfig:
         self.recent_projects = self.recent_projects[:8]
         self.active_project = value
         profile_root = Path(value)
-        if profile_root.suffix.lower() == ".code-workspace":
+        if is_workspace_file(profile_root):
             from hive_planner.launcher.service import workspace_primary_folder
 
             primary = workspace_primary_folder(profile_root)
@@ -177,7 +196,7 @@ class LauncherConfig:
             if recent in self.project_profiles:
                 continue
             root = Path(recent)
-            if root.suffix.lower() == ".code-workspace":
+            if is_workspace_file(root):
                 from hive_planner.launcher.service import workspace_primary_folder
 
                 primary = workspace_primary_folder(root)
@@ -196,6 +215,7 @@ class LauncherConfig:
             return False
         self.recent_projects = [p for p in self.recent_projects if normalize_project_path(p) != value]
         clear_project_profile_cache(self, project_root)
+        self.project_ides.pop(value, None)
         if normalize_project_path(self.active_project) == value:
             self.active_project = first_existing_recent_project(self)
         return True
@@ -331,6 +351,8 @@ def load_config() -> LauncherConfig:
         hive_planner_root=str(data.get("hive_planner_root") or default_hive_root().resolve()),
         python_executable=str(data.get("python_executable") or "py -3.11"),
         cursor_executable=str(data.get("cursor_executable") or ""),
+        ide=str(data.get("ide") or ""),
+        project_ides=_read_project_ides(data.get("project_ides")),
         default_profile=str(data.get("default_profile") or "full"),
         default_agent_handoff=normalize_agent_handoff_mode(
             data.get("default_agent_handoff"),

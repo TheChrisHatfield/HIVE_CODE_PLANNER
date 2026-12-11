@@ -2,7 +2,8 @@
 param(
     [string]$TargetDir = "",
     [string]$SourceExe = "",
-    [switch]$ScanDDrive
+    [switch]$ScanDDrive,
+    [switch]$NoDownload
 )
 
 $ErrorActionPreference = "Stop"
@@ -52,7 +53,53 @@ function Find-TesseractExe {
     return $null
 }
 
+# Pinned installer: version and SHA-256 match the winget manifest for
+# UB-Mannheim.TesseractOCR v5.3.0.20221214 (x64). To upgrade, change both.
+$TesseractSetupName = "tesseract-ocr-w64-setup-v5.3.0.20221214.exe"
+$TesseractSetupUrl = "https://digi.bib.uni-mannheim.de/tesseract/$TesseractSetupName"
+$TesseractSetupSha256 = "175A326853F87474132C284072A821DD819C63B707B01879B309F80BD6C0AB1E"
+
+function Get-TesseractFromDownload {
+    # Download the pinned installer, refuse it unless the SHA-256 matches, then
+    # run it silently into a scratch folder, and copy the files out of there.
+    # The installer is an NSIS setup that asks for administrator rights (a UAC
+    # prompt) and may add an uninstall entry; the files it drops are removed
+    # after staging. Where that is not possible, install Tesseract by hand or
+    # set HIVE_TESSERACT_EXE instead.
+    $work = Join-Path ([System.IO.Path]::GetTempPath()) ("hive-tesseract-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+    New-Item -ItemType Directory -Force -Path $work | Out-Null
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        $ProgressPreference = "SilentlyContinue"  # the progress bar makes a 50 MB download crawl in PowerShell 5.1
+        Write-Host "Tesseract not found locally; downloading $TesseractSetupName"
+        $setup = Join-Path $work $TesseractSetupName
+        # The host answers 403 to PowerShell's default agent, so name this tool.
+        Invoke-WebRequest -UseBasicParsing -UserAgent "HivePlanner-build" -Uri $TesseractSetupUrl -OutFile $setup
+        $actual = (Get-FileHash -Algorithm SHA256 -Path $setup).Hash
+        if ($actual -ne $TesseractSetupSha256) {
+            throw "checksum mismatch (got $actual, expected $TesseractSetupSha256); not running it"
+        }
+        $dest = Join-Path $work "install"
+        # NSIS: /S is silent, /D sets the folder and must be the last argument.
+        $proc = Start-Process -FilePath $setup -ArgumentList @("/S", "/D=$dest") -Wait -PassThru
+        $candidate = Join-Path $dest "tesseract.exe"
+        if (-not (Test-TesseractInstall $candidate)) {
+            throw "installer exit $($proc.ExitCode) did not produce a usable Tesseract at $dest"
+        }
+        return @{ Exe = $candidate; Work = $work }
+    } catch {
+        Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
+        Write-Warning "Tesseract download failed: $($_.Exception.Message)"
+        return $null
+    }
+}
+
+$downloadWork = $null
 $exe = Find-TesseractExe -Hint $SourceExe
+if (-not $exe -and -not $NoDownload) {
+    $got = Get-TesseractFromDownload
+    if ($got) { $exe = $got.Exe; $downloadWork = $got.Work }
+}
 if (-not $exe) {
     Write-Warning "Tesseract not found. OCR will use system install at runtime if available."
     Write-Warning "Install to D:\Program Files\Tesseract-OCR or set HIVE_TESSERACT_EXE, then re-run."
@@ -85,4 +132,5 @@ Used for image-only PDF conversion during Load Sources ingest.
 Override with HIVE_TESSERACT_EXE if needed.
 "@ | Set-Content -Path (Join-Path $TargetDir "README.txt") -Encoding UTF8
 
+if ($downloadWork) { Remove-Item -Recurse -Force $downloadWork -ErrorAction SilentlyContinue }
 Write-Host "Tesseract staged successfully."

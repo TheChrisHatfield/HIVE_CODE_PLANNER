@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from hive_planner.bootstrap import FOOTNOTE_BULLET
 from hive_planner.config import RepoPaths
 from hive_planner.launcher.service import (
     prepare_linked_project_root,
@@ -97,7 +98,9 @@ def test_deploy_does_not_set_active_feature_when_existing_spec_fails_gates(tmp_p
     result = run_deploy_agent_handoff(project, hive_planner_root=_hive_source(tmp_path), force=False)
 
     assert result.get("repair") is None
-    assert (project / "AGENTS.md").read_text(encoding="utf-8") == before
+    # Deploy appends the lay footnote line and changes nothing else.
+    footnote = f"\n## Durable Workspace Facts\n\n{FOOTNOTE_BULLET}\n"
+    assert (project / "AGENTS.md").read_text(encoding="utf-8") == before + footnote
     assert parse_active_feature(RepoPaths(root=project)) is None
 
 

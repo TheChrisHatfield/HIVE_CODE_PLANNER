@@ -5,37 +5,40 @@ from pathlib import Path
 from hive_planner.launcher.config import LauncherConfig, default_hive_root
 from hive_planner.text_files import read_text_strict as _read_guide_text
 
-_FALLBACK_GUIDE = """Hive Planner — quick help
+_FALLBACK_GUIDE = """# Hive Planner — quick help
 
-What is this?
-  HIVE (Hierarchical, Inference, Versatile Engine) Code Planner.
-  Prompting is not enough context for an agent. Hive feeds project memory,
-  source documents, and long ideation (Rosetta Stone) into Spec Kit so the
-  agent gets a spec, plan, and tasks before it codes.
-  This desktop app runs that workflow on your PC. No browser.
+## Overview
 
-First time?
-  Settings → General → Reset onboarding to run the setup wizard, or:
-  Settings → General → Scan for Python → Install / update Hive
-  Settings → Agent access → Enable — any MCP agent can call this Hive Planner
+Hive Planner prepares your project for an AI coding agent. It runs on your PC.
 
-Daily use:
-  Projects → Add link… (or Create project), then Set as active
-  Home → Open in IDE
-  Home → Run health check before you hand the project to someone else
-  Home → Loop controls — opens Controls for bug hunt, CodeSpec, and the agnostic loop
-  Home → CodeSpec — opens Controls on a CodeSpec block (same tab as Loop controls)
-  Controls — each block is one loop. Pick the loop, pick the command, then Run.
-  Use + to add another block. The last block stays.
-  Say implementation loop, code spec, or agnostic loop in the IDE chat to start that loop there.
-  Controls → Install CodeSpec installs on the IDE window in front (folds settings, then Enable).
-  Home → Agent prompt templates — copy a prompt into the IDE chat
-  Home → Rosetta cartridge eject — export a planning pack for Gemini, Perplexity, or ChatGPT
-  Home → Verify vendor pins / Scan legacy deployment (or unified-verify from a terminal)
-  Home → Deploy agent handoff — copies Spec Kit and Continual Learning files into the project
+## First time?
 
-Full guide:
-  scripts/README.md in this repo, also shown on the Home tab when the file is available.
+1. In **Settings → General**, click **Scan…** to find Python, then **Install / update Hive**.
+2. To let an agent run Hive, go to **Settings → Agent access** and click **Enable**.
+
+To run setup again, click **Settings → General → Reset onboarding**.
+
+## Daily use
+
+1. On **Projects**, click **Add link…** or **Create project**, then **Set as active**.
+   To change the editor that opens, go to **Settings → General → Your IDE**.
+2. Click **Home → Open in IDE**.
+3. Before sharing the project, click **Home → Run health check**.
+
+## Loops
+
+- **Home → Loop controls:** opens the **Controls** tab. Select a loop and a command, then click **Run**.
+- **Home → CodeSpec:** builds code from a finished spec.
+- Chat commands: **code spec**, **implementation loop**, **agnostic loop**.
+
+## Other buttons
+
+- **Home → Deploy agent handoff:** adds the planning and memory tools to a project.
+- **Home → Verify vendor pins:** checks those tools. Terminal: `unified-verify`.
+- **Home → Agent prompt templates:** prompts to copy into your chat.
+- **Home → Rosetta cartridge eject:** exports a planning pack for Gemini, Perplexity or ChatGPT.
+
+Full guide: `scripts/README.md` in the Hive Planner folder.
 """
 
 

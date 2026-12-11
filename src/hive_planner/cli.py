@@ -2134,7 +2134,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "mcp-serve":
         return _cmd_mcp_serve()
     root, auto_detected = resolve_root(args.root)
-    if root.suffix.lower() == ".code-workspace" and not root.is_dir():
+    from hive_planner.launcher.ide_projects import is_workspace_file
+
+    if is_workspace_file(root) and not root.is_dir():
         if not root.is_file():
             print(f"Error: Workspace file not found: {root}", file=sys.stderr)
             return 1
@@ -2157,4 +2159,26 @@ def main(argv: list[str] | None = None) -> int:
     handler = _COMMANDS.get(args.command)
     if handler is None:
         return 1
-    return handler(args, paths, root)
+    code = handler(args, paths, root)
+    if code == 0 and args.command in _WRITES_AGENT_RULES:
+        _refresh_agent_copies(Path(args.target) if args.command == "init" else root)
+    return code
+
+
+# Commands that can change .cursor/rules or .cursor/commands, which other agents have copies of.
+_WRITES_AGENT_RULES = {
+    "init", "vendor-sync", "cl-runtime", "cl-migrate", "ground-truth-on-mine", "bug-hunt",
+    "implementation-loop", "agnostic-loop",
+}
+
+
+def _refresh_agent_copies(project: Path) -> None:
+    """Does nothing for a project that never asked for copies."""
+    from hive_planner.launcher.ide_agent_files import refresh_agent_files
+
+    try:
+        failed = refresh_agent_files(project.resolve())
+    except OSError as exc:
+        failed = [str(exc)]
+    if failed:
+        print(f"Warning: could not update the copied agent files: {', '.join(failed[:5])}", file=sys.stderr)

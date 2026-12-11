@@ -160,6 +160,68 @@ def _copy_bootstrap_rules(
             warnings.append(f"Missing rule template {rule_name} — not copied")
 
 
+FOOTNOTE_BULLET = (
+    "- Every agent reply ends with one short lay footnote: a plain-language paragraph restating "
+    "what was done or decided; see `.cursor/rules/lay-footnote.mdc`. # operational"
+)
+# Written once the project has the line, so a user who then removes it keeps it removed.
+_FOOTNOTE_MARKER = ".hive/lay-footnote-added"
+
+
+def _with_footnote_bullet(text: str) -> str:
+    """AGENTS.md text with the footnote line first under Durable Workspace Facts."""
+    from hive_planner.agents_memory import EDITABLE_SECTION, _heading_continues
+
+    lines = text.split("\n")
+    fenced = False
+    for index, line in enumerate(lines):
+        if line.lstrip().startswith("```"):
+            fenced = not fenced
+            continue
+        heading = re.match(r"##\s+(.*?)\s*$", line)
+        title = heading.group(1) if heading and not fenced else ""
+        # The same headings memory saves go to: "... Archive" is a different section.
+        if title == EDITABLE_SECTION or _heading_continues(title, EDITABLE_SECTION):
+            rest = lines[index + 1 :]
+            while rest and not rest[0].strip():
+                rest = rest[1:]
+            gap = [""] if rest and not rest[0].startswith("- ") else []
+            return "\n".join([*lines[: index + 1], "", FOOTNOTE_BULLET, *gap, *rest]).rstrip("\n") + "\n"
+    return text.rstrip("\n") + "\n\n## Durable Workspace Facts\n\n" + FOOTNOTE_BULLET + "\n"
+
+
+def _ensure_footnote_in_agents_md(
+    target: Path,
+    *,
+    written: list[str],
+    warnings: list[str],
+    refresh_stats: dict | None = None,
+) -> None:
+    """Give a project's own AGENTS.md the lay footnote line, once. Nothing else in it changes."""
+    from hive_planner.agents_memory import AgentsMemoryError, _memory_lock
+    from hive_planner.text_files import decode_text_strict, lf_newlines, write_text_like
+    from hive_planner.vendor_sync import keep_replaced_file
+
+    agents = target / "AGENTS.md"
+    marker = target / _FOOTNOTE_MARKER
+    if marker.exists() or not agents.is_file():
+        return
+    try:
+        # A chat may be saving a memory fact into the same file right now: take turns.
+        with _memory_lock(RepoPaths(root=target)):
+            previous = agents.read_bytes()
+            text = lf_newlines(decode_text_strict(previous))
+            if not re.search(r"\blay[- ]footnote", text, re.IGNORECASE):
+                keep_replaced_file(target, agents, refresh_stats)
+                write_text_like(agents, _with_footnote_bullet(text), previous)
+                if "AGENTS.md" not in written:
+                    written.append("AGENTS.md")
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text("AGENTS.md has been given the lay footnote line.\n", encoding="utf-8")
+    except (OSError, UnicodeError, AgentsMemoryError) as exc:
+        warnings.append(f"The lay footnote line was not added to AGENTS.md: {exc}")
+
+
 def _cursor_hooks_template_dir() -> Path:
     return Path(__file__).resolve().parent / "bootstrap_templates" / ".cursor"
 
@@ -633,6 +695,7 @@ See [`START_HERE.md`](START_HERE.md).
 
 ## Durable Workspace Facts
 {symbiotic_block}
+{FOOTNOTE_BULLET}
 - Install Hive CLI from your Hive Code Planner repo: `py -3.11 -m pip install -e ".[dev]"` (run from that repo).
 - Run `py -3.11 -m hive_planner ci-check` before handoff when Hive tooling is wired.
 """
@@ -1362,6 +1425,7 @@ def _write_bootstrap_tree(
             pass
 
     _install_bug_hunt_artifacts(target, force=force, written=written, warnings=warnings)
+    _ensure_footnote_in_agents_md(target, written=written, warnings=warnings)
 
 
 def deploy_agent_handoff_scaffold(
@@ -1508,4 +1572,10 @@ def deploy_agent_handoff_scaffold(
     )
     if refresh_changed:
         _refresh_installed_features(target, written=written, warnings=warnings, refresh_stats=refresh_stats)
+    _ensure_footnote_in_agents_md(
+        target,
+        written=written,
+        warnings=warnings,
+        refresh_stats=refresh_stats if refresh_changed else None,
+    )
     return sorted(set(written)), warnings

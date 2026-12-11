@@ -1,10 +1,14 @@
-"""Read and write Cursor project MCP config (`.cursor/mcp.json`)."""
+"""Read and write a project's MCP config, in the file each coding agent reads (Cursor's by default).
+
+In memory the servers are always under ``mcpServers``; each agent's own key is used on disk.
+"""
 
 from __future__ import annotations
 
 import json
 import re
 import shlex
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -13,12 +17,35 @@ HIVE_PLANNER_MCP_NAME = "hive-planner"
 _SERVER_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
+@dataclass(frozen=True)
+class McpTarget:
+    path: Path  # inside the project
+    key: str = "mcpServers"  # the object that holds the servers
+    stdio_type: bool = False  # the entry must say "type": "stdio"
+    flag_off: bool = False  # the agent honours "disabled"; the others only stop when the entry is removed
+
+
+_VSCODE_MCP = McpTarget(Path(".vscode") / "mcp.json", key="servers", stdio_type=True)
+# docs/specs/controls-execute/ide-support.md, "Rules, commands and MCP"
+MCP_TARGETS = {
+    "cursor": McpTarget(MCP_REL, flag_off=True),
+    "vscode": _VSCODE_MCP,
+    "visualstudio": _VSCODE_MCP,  # Visual Studio reads VS Code's file
+    "claude": McpTarget(Path(".mcp.json")),
+    "windsurf": McpTarget(Path(".devin") / "mcp_config.json"),
+    "junie": McpTarget(Path(".junie") / "mcp" / "mcp.json"),
+    "zed": McpTarget(Path(".zed") / "settings.json", key="context_servers"),
+}
+_HAS_COMMENTS = "__has_comments__"
+_OTHER_SERVERS = "__other_mcpServers__"
+
+
 class McpConfigError(ValueError):
     """User-facing MCP config problem."""
 
 
-def mcp_config_path(root: Path) -> Path:
-    return Path(root).resolve() / MCP_REL
+def mcp_config_path(root: Path, agent: str = "cursor") -> Path:
+    return Path(root).resolve() / MCP_TARGETS[agent].path
 
 
 def validate_mcp_name(name: str) -> str:
@@ -120,8 +147,10 @@ def _is_utf16_le_json(raw: bytes) -> bool:
     return True
 
 
-def load_mcp_document(root: Path) -> dict[str, Any]:
-    path = mcp_config_path(root)
+def load_mcp_document(root: Path, agent: str = "cursor") -> dict[str, Any]:
+    target = MCP_TARGETS[agent]
+    label = target.path.as_posix()
+    path = mcp_config_path(root, agent)
     if not path.is_file():
         return {"mcpServers": {}}
     try:
@@ -130,40 +159,83 @@ def load_mcp_document(root: Path) -> dict[str, Any]:
         raise McpConfigError(str(exc)) from exc
     bom = raw.startswith(b"\xef\xbb\xbf")
     if raw.startswith((b"\xff\xfe", b"\xfe\xff")) or _is_utf16_le_json(raw):
-        raise McpConfigError(".cursor/mcp.json is not UTF-8 (save it without UTF-16 encoding)")
+        raise McpConfigError(f"{label} is not UTF-8 (save it without UTF-16 encoding)")
+    comments = False
     try:
         text = raw.decode("utf-8-sig")
         data = json.loads(text)
     except json.JSONDecodeError as exc:
-        raise McpConfigError(".cursor/mcp.json is not valid JSON") from exc
+        data = None if agent == "cursor" else _loads_with_comments(text)
+        if data is None:
+            raise McpConfigError(f"{label} is not valid JSON") from exc
+        comments = True
     except UnicodeDecodeError as exc:
-        raise McpConfigError(".cursor/mcp.json is not UTF-8 (save it without UTF-16 encoding)") from exc
+        raise McpConfigError(f"{label} is not UTF-8 (save it without UTF-16 encoding)") from exc
+    except (ValueError, RecursionError) as exc:  # a number or a nesting too big to read
+        raise McpConfigError(f"{label} is not valid JSON") from exc
     if not isinstance(data, dict):
-        raise McpConfigError(".cursor/mcp.json must be a JSON object")
+        raise McpConfigError(f"{label} must be a JSON object")
+    if target.key != "mcpServers":
+        if "mcpServers" in data:
+            data[_OTHER_SERVERS] = data.pop("mcpServers")
+        if target.key in data:
+            data["mcpServers"] = data.pop(target.key)
     servers = data.get("mcpServers")
     if servers is None:
         data["mcpServers"] = {}
     elif not isinstance(servers, dict):
-        raise McpConfigError("mcpServers must be an object")
-    if bom:
+        raise McpConfigError(f"{target.key} must be an object")
+    if comments:
+        data[_HAS_COMMENTS] = True
+    # Cursor does not accept the byte-order mark. Other agents' files are left as they are until a save.
+    if bom and agent == "cursor":
         tmp = path.with_name(path.name + ".tmp")
         try:
             tmp.write_text(text, encoding="utf-8", newline="\n")
             tmp.replace(path)
         except OSError as exc:
             raise McpConfigError(
-                f"Could not remove the UTF-8 BOM from .cursor/mcp.json: {exc}"
+                f"Could not remove the UTF-8 BOM from {label}: {exc}"
             ) from exc
     return data
 
 
-def save_mcp_document(root: Path, data: dict[str, Any]) -> Path:
-    path = mcp_config_path(root)
+def _loads_with_comments(text: str):
+    """VS Code and Zed allow comments and trailing commas in these files."""
+    from hive_planner.launcher.service import _loads_workspace_json
+
+    return _loads_workspace_json(text)
+
+
+def save_mcp_document(root: Path, data: dict[str, Any], agent: str = "cursor") -> Path:
+    target = MCP_TARGETS[agent]
+    path = mcp_config_path(root, agent)
+    if data.get(_HAS_COMMENTS):
+        raise McpConfigError(
+            f"{target.path.as_posix()} has comments, which saving would delete. "
+            "Add Hive Planner there by hand: use Copy launch command."
+        )
+    out = dict(data)
+    if target.key != "mcpServers":
+        out[target.key] = out.pop("mcpServers", {})
+        if _OTHER_SERVERS in out:
+            out["mcpServers"] = out.pop(_OTHER_SERVERS)
+    if target.stdio_type:
+        entry = out[target.key].get(HIVE_PLANNER_MCP_NAME)
+        if isinstance(entry, dict) and entry.get("command"):
+            out[target.key] = {**out[target.key], HIVE_PLANNER_MCP_NAME: {"type": "stdio", **entry}}
     path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(data, indent=2) + "\n"
+    text = json.dumps(out, indent=2, ensure_ascii=False) + "\n"
+    try:
+        raw = text.encode("utf-8")
+    except UnicodeEncodeError:  # half of a surrogate pair can only be written as an escape
+        raw = (json.dumps(out, indent=2) + "\n").encode("utf-8")
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8", newline="\n")
-    tmp.replace(path)
+    try:
+        tmp.write_bytes(raw)
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)  # already gone when the replace worked
     return path
 
 
