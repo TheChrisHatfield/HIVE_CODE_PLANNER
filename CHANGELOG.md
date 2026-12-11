@@ -16,31 +16,32 @@ Authoritative stage tables: [`docs/delta/STAGE_ROADMAP.md`](docs/delta/STAGE_ROA
 
 ## [1.4.0] - 2026-12-10
 
-The two headline additions are **hive-pager**, which lets coding agents message and wake each other, and **Voice_Bot**, a spoken interface to your coding agent. Voice_Bot is **experimental and a work in progress**: it is not fully implemented, and parts of it are still being built and tested.
+The two headline additions are **hive-pager**, a central hub that lets separate agent chats in your IDE talk to each other and be controlled, and **Voice_Bot**, a spoken interface to your coding agent. Voice_Bot is **experimental and a work in progress**: it is not fully implemented, and parts of it are still being built and tested.
 
 ### Highlights
 
-- **hive-pager (new):** agents page each other directly, and a page wakes an idle chat.
+- **hive-pager (new):** turns each separate chat window in your IDE into an independent agent that you can coordinate from one hub.
 - **Voice_Bot (new, experimental, work in progress):** talk about your code, delegate tasks, and hear results. Not fully implemented yet; some live-hardware checks are still open.
 - **Coding loops (new):** CodeSpec, bug hunt and the agnostic loop.
 - **Desktop app:** Controls tab, voice panel, Messages window and a refreshed look.
 - **MCP server (new):** any MCP agent can call Hive Planner.
 
-### hive-pager (agent-to-agent paging)
+### hive-pager (coordinating agent chats)
 
-Replaces the shared Markdown message log with one program that delivers pages and wakes the recipient.
+Each chat window in your IDE is normally a separate, isolated agent: it cannot see or message the others. hive-pager changes that. Each chat can join the pager and become an independent agent with its own slot, and the pager is a central hub that routes messages between them.
 
-- **Paging and wake:** each agent has a slot with an ordered queue. A page wakes the idle chat, which reads it, replies and acknowledges it. Unanswered pages are re-sent and then escalated to you.
-- **Joining:** one command to join, agent ids, a roster of who is reachable, and automatic cleanup of stale entries.
-- **Clusters:** page a group by one name, either every member or whichever one is ready. Clusters can be nested.
-- **Sealed clusters:** members cannot start a message to outsiders unless you open a gate.
-- **Nests:** each repository has its own pager, and linked repositories can page each other.
-- **Messages window:** read the traffic and write to agents from the desktop app.
+- **Separate chats, one hub:** every project has one pager. Chats join it, and the hub keeps track of who is available and where each message goes.
+- **Messages that wake a chat:** a message sent to an idle chat wakes it, so it reads the message and replies without you typing anything. Replies and acknowledgements travel through the same hub. Unanswered messages are re-sent and then escalated to you.
+- **You stay in control:** the Messages window in the desktop app lets you read all agent traffic and write to any agent yourself.
+- **Groups:** send one message to a named group of chats, either to every member or to whichever member is ready.
+- **Sealed groups:** a group can be sealed so its members cannot start a message to agents outside it. You open a gate when you want that to happen, and close it when the work is done.
+- **Across repositories:** each repository has its own hub, and two hubs can be linked so their agents can reach each other, with a switch you turn on.
+- **Setup and roster:** one command to join, agent ids, a roster of who is reachable, and automatic cleanup of stale entries.
 
 ```text
-py -3.11 -m hive_planner.pager install-hooks
-py -3.11 -m hive_planner.pager join <name>
-py -3.11 -m hive_planner.pager roster
+py -3.11 -m hive_planner.pager install-hooks   # once per project
+py -3.11 -m hive_planner.pager join <name>     # run by a chat that should become reachable
+py -3.11 -m hive_planner.pager roster          # who is reachable
 ```
 
 ### Desktop app

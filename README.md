@@ -35,7 +35,7 @@ Each feature works on its own. Most are available both as a button in the deskto
 | [CodeSpec](#codespec-implementation-loop) | Code a finished spec one task at a time | `implementation-loop` |
 | [Bug hunt](#bug-hunt) | Find and fix bugs in repeated passes | `bug-hunt` |
 | [Agnostic loop](#agnostic-loop) | Choose the next small slice of work | `agnostic-loop` |
-| [hive-pager](#hive-pager) | Let coding agents message and wake each other | `py -3.11 -m hive_planner.pager` |
+| [hive-pager](#hive-pager) | Turn separate IDE chats into coordinated agents through one hub | `py -3.11 -m hive_planner.pager` |
 | [Change impact](#change-impact-and-health-checks) | See what an edit touches before making it | `impact`, `ci-check` |
 | [MCP server](#mcp-server) | Let an agent call Hive Planner as a tool | `mcp-serve` |
 | [Voice Bot](#voice-bot-experimental) | Talk to your coding agent (experimental) | `voice-bot` |
@@ -88,12 +88,14 @@ For work that has no task list yet. It picks one kind of work (such as inspect, 
 
 ### hive-pager
 
-A pager for coding agents. One agent sends a page to another, and the page wakes the idle chat so it reads and replies without you typing anything. It supports:
+Each chat window in your IDE is normally a separate, isolated agent: it cannot see or message the others. hive-pager changes that. Each chat can join the pager and become an independent agent with its own slot, and the pager is a central hub that routes messages between them, so you can coordinate several chats and control how they communicate.
 
-- **Clusters:** groups of agents paged by one name.
-- **Sealed clusters:** members cannot start a message to outsiders unless you approve it.
-- **Nests:** each repo has its own pager, and two repos can be linked so their agents can reach each other.
-- **Messages:** a window in the desktop app where you can read the traffic and write to agents yourself.
+- **Separate chats, one hub:** every project has one pager. Chats join it, and the hub keeps track of who is available and where each message goes.
+- **Messages that wake a chat:** a message sent to an idle chat wakes it, so it reads the message and replies without you typing anything. Unanswered messages are re-sent and then escalated to you.
+- **You stay in control:** the Messages window in the desktop app lets you read all agent traffic and write to any agent yourself.
+- **Groups:** send one message to a named group of chats, either to every member or to whichever member is ready.
+- **Sealed groups:** a sealed group's members cannot start a message to agents outside it unless you open a gate.
+- **Across repositories:** each repository has its own hub, and two hubs can be linked so their agents can reach each other, with a switch you turn on.
 
 ```powershell
 py -3.11 -m hive_planner.pager install-hooks   # once per project
