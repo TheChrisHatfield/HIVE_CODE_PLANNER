@@ -86,9 +86,9 @@ In your IDE chat, say **bug hunt** to start and **stop the bug hunt** to stop.
 
 For work that has no task list yet. It picks one kind of work (such as inspect, fill or extend), does one slice, pauses for your review, and uses your hit or miss feedback to choose the next one. You can replace the kinds of work by editing `.hive/agnostic-loop/catalog.json`.
 
-### hive-pager
+### HIVE-pager
 
-Each chat window in your IDE is normally a separate, isolated agent: it cannot see or message the others. hive-pager changes that. Each chat can join the pager and become an independent agent with its own slot, and the pager is a central hub that routes messages between them, so you can coordinate several chats and control how they communicate.
+IDE chat windows traditionally operate as isolated agents that cannot see or message one another. HIVE-pager connects these chat windows through a central hub. Each chat window joins a dedicated slot as an independent agent, and  enables agent-to-agent communication by routing messages between slots. 
 
 - **Separate chats, one hub:** every project has one pager. Chats join it, and the hub keeps track of who is available and where each message goes.
 - **Messages that wake a chat:** a message sent to an idle chat wakes it, so it reads the message and replies without you typing anything. Unanswered messages are re-sent and then escalated to you.
