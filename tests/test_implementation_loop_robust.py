@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -110,3 +111,17 @@ def test_recovery_commits_only_what_it_regenerated(tmp_path: Path) -> None:
     loop._commit_regenerated(tmp_path, "f", ["generated.md"])
     assert git("show", "--name-only", "--format=", "HEAD").stdout.split() == ["generated.md"]
     assert "mine.py" in git("status", "--porcelain").stdout
+
+
+def test_the_time_limit_holds_when_the_command_leaves_a_process_running(tmp_path: Path) -> None:
+    (tmp_path / "leaves_one.py").write_text(
+        "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])",
+        encoding="utf-8",
+    )
+    _commands(tmp_path, build=f'"{sys.executable}" leaves_one.py')
+    started = time.monotonic()
+
+    result = loop._run_named_command(tmp_path, "build", timeout_seconds=3)
+
+    assert result.returncode == 124
+    assert time.monotonic() - started < 20

@@ -76,3 +76,19 @@ def test_a_block_set_in_the_middle_of_a_task_is_left_to_the_human(tmp_path: Path
     _state_dir(tmp_path)
     state = loop.LoopState(feature="f", status="blocked", current_task="T001")
     assert loop._retest_block(tmp_path, state) is None
+
+
+def test_blocker_evidence_hides_secrets_under_longer_names() -> None:
+    from hive_planner.implementation_loop import _redact_blocker_evidence
+
+    for line in (
+        "OPENAI_API_KEY=sk-hunter2",
+        "GITHUB_TOKEN=ghp_hunter2",
+        "AWS_SECRET_ACCESS_KEY=hunter2",
+        "DB_PASSWORD: hunter2",
+        '"password": "hunter2"',
+        "https://user:hunter2@host/repo",
+    ):
+        assert "hunter2" not in _redact_blocker_evidence(line), line
+    for plain in ("https://host:8080/path", "the tokenizer failed on line 4"):
+        assert _redact_blocker_evidence(plain) == plain

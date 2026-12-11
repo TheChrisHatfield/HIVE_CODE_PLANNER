@@ -1387,11 +1387,11 @@ def test_run_named_command_preserves_windows_exe_path(loop_root: Path, monkeypat
     _install_ready(loop_root)
     captured: dict[str, object] = {}
 
-    def fake_run(args, **_kwargs):  # type: ignore[no-untyped-def]
+    def fake_run(args, *_rest):  # type: ignore[no-untyped-def]
         captured["args"] = list(args)
         return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
 
-    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(mod, "_run_to_end", fake_run)
     commands_path = loop_root / ".hive/implementation-loop/commands.json"
     commands = json.loads(commands_path.read_text(encoding="utf-8"))
     commands["test:full"] = r"C:\Python311\python.exe -m pytest"

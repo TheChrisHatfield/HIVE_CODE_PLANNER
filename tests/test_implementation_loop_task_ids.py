@@ -21,6 +21,18 @@ def test_leading_task_id_handles_t_and_bold_prefixed_ids() -> None:
     assert _leading_task_id("Phase-2 notes") == ""
 
 
+def test_tl_ids_are_ids_so_a_reworded_task_is_still_found() -> None:
+    assert _leading_task_id("TL83 pager prune") == "TL83"
+    assert _leading_task_id("**TX2** spike") == "TX2"
+    assert _task_token_matches("TL8 short", "TL83", "TL83 long") is False
+
+    text = "# tasks\n\n- [ ] TL83 prune idle slots, reworded mid-task\n"
+    assert _open_task_for_current(text, "TL83", action="commit")[0] == "TL83"
+    # a loop started before ids were read holds the full text; it still resolves
+    old = "TL83 prune idle slots, reworded mid-task"
+    assert _open_task_for_current(text, old, action="commit")[0] == "TL83"
+
+
 def test_bold_task_ids_are_recognized_and_match_result_entries() -> None:
     text = "# tasks\n\n- [ ] **PP-T12** Architecture delta + port\n- [ ] **PP-T3** RAG context\n"
     task_id, _heading, body = _first_open_task(text)

@@ -11,6 +11,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -19,6 +20,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
+from hive_planner import child_job
 from hive_planner.chunker import _closes_fence, _open_fence
 from hive_planner.config import FEATURE_ID_RE
 from hive_planner.text_files import read_json_object as _read_json
@@ -767,9 +769,12 @@ def install_implementation_loop(root: Path, pack: str, *, force_pack: bool = Fal
     return written
 
 
-def _state_report_fields(state: dict[str, Any] | None) -> dict[str, Any]:
+def _state_report_fields(state: dict[str, Any] | None, feature: str) -> dict[str, Any]:
     if not state:
         return {}
+    if str(state.get("feature") or "") not in ("", feature):
+        # The loop holds another feature: its task, round trips and PR are not this one's.
+        return {"pack": str(state.get("pack", "")), "state_status": str(state.get("status", ""))}
     try:
         trips = int(state.get("round_trips", 0) or 0)
     except (TypeError, ValueError):
@@ -866,7 +871,7 @@ def assess_implementation_readiness(root: Path, feature: str) -> ReadinessReport
             feature=feature,
             missing=[],
             blocked_reason="complete",
-            **_state_report_fields(state),
+            **_state_report_fields(state, feature),
         )
 
     if tasks_path.is_file() and not _has_open_task(tasks_path):
@@ -885,7 +890,7 @@ def assess_implementation_readiness(root: Path, feature: str) -> ReadinessReport
         feature=feature,
         missing=missing,
         blocked_reason="; ".join(missing) if missing else _saved_block_reason(state),
-        **_state_report_fields(state),
+        **_state_report_fields(state, feature),
     )
 
 
@@ -1533,7 +1538,8 @@ def _assess_dirty_scope(
     )
 
 
-_LEADING_TASK_ID_RE = re.compile(r"^\**\s*((?:[A-Za-z][A-Za-z0-9]*-)?T\d+[a-z]?)\b\**", re.IGNORECASE)
+# T001, PP-T10a, TL83, TX2. Without an id a task is known only by its full text, and rewording loses it.
+_LEADING_TASK_ID_RE = re.compile(r"^\**\s*((?:[A-Za-z][A-Za-z0-9]*-)?T[LX]?\d+[a-z]?)\b\**", re.IGNORECASE)
 
 
 def _leading_task_id(text: str) -> str:
@@ -1989,6 +1995,15 @@ def diagnose_checker_blocker(evidence: str) -> dict[str, Any]:
 
 def _redact_blocker_evidence(evidence: str) -> str:
     text = str(evidence or "").replace("\n", " ").replace("\r", " ").strip()
+    # name=value or "name": "value", with the secret word anywhere in the name (GITHUB_TOKEN,
+    # AWS_SECRET_ACCESS_KEY): `\b` alone sees no word boundary at an underscore.
+    text = re.sub(
+        r"(?i)([A-Za-z0-9_-]*(?:password|passwd|secret|token|api[_-]?key|authorization)[A-Za-z0-9_-]*)"
+        r"[\"']?\s*[:=]\s*(?:bearer\s+)?(?:\"[^\"]*\"|'[^']*'|\S+)",
+        r"\1=<redacted>",
+        text,
+    )
+    text = re.sub(r"(\w+://[^/\s:@]*):[^/\s@]+@", r"\1:<redacted>@", text)  # password in a URL
     text = re.sub(
         r"(?i)\b(password|passwd|secret|token|api[_-]?key|authorization)\b"
         r"(\s*[:=]\s*|\s+)(bearer\s+)?\S+",
@@ -2563,6 +2578,18 @@ def coordinator_start(
     current = task_id or body
     previous_task = state.current_task
     previous_feature = state.feature
+    # A second start of the task in progress: what was dirty before its first start is still the
+    # baseline. Reading it again would count the task's own work as pre-existing and never commit it.
+    resumed = (
+        previous_feature == feature
+        and previous_task == current
+        and state.status in {"running", "blocked", "idle"}
+    )
+    baseline = [path for path in dirty if not resumed or path in state.baseline_dirty]
+    kept = [path for path in _unrelated_dirty(dirty) if path not in baseline]
+    if kept:
+        note = "Resumed this task; these changed since it started and go in its commit: " + ", ".join(kept[:8])
+        recovered = f"{recovered} {note}{' …' if len(kept) > 8 else ''}".strip()
     state.feature = feature
     state.branch = _current_branch(root)
     state.status = "running"
@@ -2571,7 +2598,7 @@ def coordinator_start(
     # Product paths are pre-existing work and are excluded from this loop's
     # commit; the active feature's plan/tasks remain intentional commit inputs
     # because the coordinator checks them off and carries the spec handoff.
-    state.baseline_dirty = list(dirty)
+    state.baseline_dirty = baseline
     if previous_task != current or previous_feature != feature:
         state.round_trips = 0
         _reset_result(root, current)
@@ -2607,6 +2634,11 @@ def coordinator_handoff(
     role = (role or "").strip().lower()
     if state.status != "running" or not state.feature:
         raise CoordinatorError(_not_running(state), action="handoff", role=role)
+    if role not in {"coder", "checker", "reviewer", "coordinator"}:
+        # A typo would write a handoff nobody can answer and use up one of the round trips.
+        raise CoordinatorError(
+            "role must be coder, checker, reviewer, or coordinator", action="handoff", role=role
+        )
     _require_loop_branch(root, state, "handoff")
     pack = state.pack if state.pack in VALID_PACKS else PACK_4
     if state.round_trips >= ROUND_TRIP_CAP and not continue_after_cap:
@@ -2866,6 +2898,48 @@ def _split_command(raw: str) -> list[str]:
         ctypes.windll.kernel32.LocalFree(argv)
 
 
+def _run_to_end(args: list[str], cwd: Path, limit: float) -> subprocess.CompletedProcess[str]:
+    """`subprocess.run` with a time limit that holds.
+
+    Its own timeout kills only the first process, then waits as long as anything that process
+    started (npm's node, a dev server) keeps the output open. Here the whole tree ends.
+    """
+    proc = subprocess.Popen(
+        args,
+        cwd=cwd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        start_new_session=sys.platform != "win32",
+    )
+    job = child_job.contain(proc)
+
+    def end_tree() -> None:
+        if job is not None:
+            job.end()
+        elif sys.platform != "win32":
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+        if proc.poll() is None:
+            proc.kill()
+
+    try:
+        try:
+            out, err = proc.communicate(timeout=limit)
+        except subprocess.TimeoutExpired:
+            end_tree()
+            out, err = proc.communicate(timeout=10)
+            raise subprocess.TimeoutExpired(args, limit, output=out, stderr=err) from None
+        return subprocess.CompletedProcess(args, proc.returncode, out, err)
+    finally:
+        end_tree()
+
+
 def _run_named_command(
     root: Path,
     key: str,
@@ -2898,16 +2972,7 @@ def _run_named_command(
     if args and not any(sep in args[0] for sep in ("/", "\\")):
         args = [shutil.which(args[0]) or args[0], *args[1:]]
     try:
-        return subprocess.run(
-            args,
-            cwd=root,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            stdin=subprocess.DEVNULL,
-            timeout=timeout_seconds or COMMAND_TIMEOUT_S,
-        )
+        return _run_to_end(args, root, timeout_seconds or COMMAND_TIMEOUT_S)
     except subprocess.TimeoutExpired as exc:
         return subprocess.CompletedProcess(
             args,
@@ -3032,6 +3097,53 @@ def _commit_regenerated(root: Path, feature: str, paths: list[str]) -> None:
         _git(root, "reset", "-q", "HEAD", "--", *paths)
 
 
+def _renamed_from(root: Path) -> dict[str, str]:
+    """New name -> old name for every staged rename. `_dirty_paths` lists only the new one."""
+    records = iter(_git(root, "status", "--porcelain", "-z", "-uall").stdout.split("\0"))
+    renames: dict[str, str] = {}
+    for record in records:
+        if len(record) < 4 or not ("R" in record[:2] or "C" in record[:2]):
+            continue
+        old = next(records, "")
+        if "R" in record[:2] and old:
+            renames[record[3:]] = old
+    return renames
+
+
+def _in_index(root: Path, rel: str) -> bool:
+    return _git(root, "ls-files", "--error-unmatch", "--", f":(literal){rel}").returncode == 0
+
+
+def _commit_only(root: Path, message: str, paths: list[str]) -> subprocess.CompletedProcess[str]:
+    """Commit these paths and nothing else.
+
+    A bare `git commit` also takes whatever was already staged: the human's own files from before
+    start, or a key file someone ran `git add` on. Those stay staged and uncommitted.
+    """
+    if _git(root, "rev-parse", "-q", "--verify", "MERGE_HEAD").returncode == 0:
+        return subprocess.CompletedProcess(
+            ["git", "commit"], 1, stdout="",
+            stderr="a merge is in progress: finish it with `git commit` (or `git merge --abort`), then run commit again",
+        )
+    diff = _git(root, "diff", "--cached", "--name-only", "--no-renames", "-z")
+    if diff.returncode != 0:
+        return diff
+    changed = set(diff.stdout.split("\0"))
+    chosen = [path for path in paths if path in changed]  # git refuses a path with nothing staged
+    if not chosen:
+        return subprocess.CompletedProcess(["git", "commit"], 1, stdout="", stderr="nothing to commit")
+    listing = _loop_dir(root) / "commit-paths"  # a file: hundreds of paths overflow a Windows command line
+    listing.write_bytes("".join(f":(literal){path}\0" for path in chosen).encode("utf-8"))
+    try:
+        return _git(
+            root, "commit", "-m", message,
+            f"--pathspec-from-file={listing}", "--pathspec-file-nul",
+            extra_env=GIT_IDENTITY,
+        )
+    finally:
+        listing.unlink(missing_ok=True)
+
+
 def _restore_tasks_after_git_failure(
     root: Path,
     tasks_path: Path,
@@ -3040,7 +3152,7 @@ def _restore_tasks_after_git_failure(
 ) -> None:
     tasks_path.write_text(original, encoding="utf-8", newline="")  # newlines as read: no CR added on Windows
     if staged:
-        _git(root, "reset", "HEAD", "--", *[path.replace("\\", "/") for path in staged])
+        _git(root, "reset", "HEAD", "--", *[f":(literal){path}" for path in staged])
 
 
 def coordinator_commit(root: Path) -> CoordinatorReport:
@@ -3093,19 +3205,24 @@ def coordinator_commit(root: Path) -> CoordinatorReport:
     # newline="" keeps the line endings as read (_read_text returns them as saved); text mode on
     # Windows would turn every saved \r\n into \r\r\n, one more \r on each commit.
     tasks_path.write_text(checked, encoding="utf-8", newline="")
-    if not _slice_has_open_after(checked, heading):
-        # test:full runs after this commit. Repair what is mechanical first, so it rides along.
-        _refresh_generated_files(root, feature)
-        checked = _read_feature_tasks(root, feature, "commit")
-
-    to_add = _paths_for_commit(root, feature, state.baseline_dirty)
-    if not to_add:
+    try:
+        if not _slice_has_open_after(checked, heading):
+            # test:full runs after this commit. Repair what is mechanical first, so it rides along.
+            _refresh_generated_files(root, feature)
+            checked = _read_feature_tasks(root, feature, "commit")
+        to_add = _paths_for_commit(root, feature, state.baseline_dirty)
+        if not to_add:
+            raise CoordinatorError("nothing to commit", action="commit", feature=feature, task=current)
+    except (CoordinatorError, OSError):
         _restore_tasks_after_git_failure(root, tasks_path, tasks_text, [])
-        raise CoordinatorError("nothing to commit", action="commit", feature=feature, task=current)
+        raise  # a ticked box with no commit would read as done
     staged: list[str] = []
     try:
+        renames = _renamed_from(root)
         for rel in to_add:
-            add = _git(root, "add", "--", rel.replace("\\", "/"))
+            if not os.path.lexists(root / rel) and not _in_index(root, rel):
+                continue  # `git rm` already staged it, and `git add` refuses a path that is gone
+            add = _git(root, "add", "--", f":(literal){rel}")
             if add.returncode != 0:
                 raise CoordinatorError(
                     add.stderr.strip() or f"git add failed for {rel}",
@@ -3117,7 +3234,7 @@ def coordinator_commit(root: Path) -> CoordinatorReport:
 
         label = task_id or _task_slug(body)
         message = f"implementation-loop {feature} {label}"
-        committed = _git(root, "commit", "-m", message, extra_env=GIT_IDENTITY)
+        committed = _commit_only(root, message, to_add + [renames[p] for p in to_add if p in renames])
         if committed.returncode != 0:
             raise CoordinatorError(
                 committed.stderr.strip() or committed.stdout.strip() or "git commit failed",

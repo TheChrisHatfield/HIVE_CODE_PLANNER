@@ -346,7 +346,7 @@ a hard block handled by R11. For unrelated paths, `start` runs a bounded preflig
 | `status` | `idle`, `running`, `blocked`, or `complete` |
 | `pr_url` | Open pull request, or empty |
 | `slice_signoff` | `continue` or `needs-sign-off` |
-| `baseline_dirty` | Paths that were dirty at `start` (not under `.hive/`). `commit` does not stage these except `tasks.md` / `plan.md` |
+| `baseline_dirty` | Paths that were dirty at the task's first `start` (not under `.hive/`). `commit` does not stage these except `tasks.md` / `plan.md`. A second `start` of the same feature and task keeps this list and names the later changes in `detail`, so the task's own work is still committed. `commit` takes only the paths it chose: files already staged by someone else stay staged and uncommitted |
 | `last_retrospective_n` | Completed-feature count at the last retrospective stub |
 | `blocker` | Latest bounded checker diagnosis, or empty when none is pending |
 
