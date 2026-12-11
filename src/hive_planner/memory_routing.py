@@ -24,6 +24,9 @@ DEFAULT_ARMS = (ARM_SPLIT, ARM_ACCEPT, ARM_ROUTE_SPEC, ARM_REJECT, ARM_OPERATION
 
 _SENTENCE_SPLIT = re.compile(r"(?<=[.!;:])\s+|(?<=\))\s+(?=[A-Z])|\s+[—–-]\s+|\s*;\s*")
 _CLAUSE_SPLIT = re.compile(r",\s+(?=and |or |then |which |with |for |when )", re.IGNORECASE)
+# Punctuation left over where a bullet was split. A dash goes only when it stands alone,
+# so a flag such as --apply keeps its dashes.
+_SPLIT_EDGE = re.compile(r"^(?:\s|[,;\u2014\u2013]|-(?=\s|$))+|(?:\s|[,;\u2014\u2013]|(?<=\s)-)+$")
 _TAG_TRAILING = re.compile(r"(?:\s+#\s*(?:operational|behavioral|ambiguous)\s*)$", re.IGNORECASE)
 
 
@@ -172,8 +175,8 @@ def split_long_bullet(bullet: str, *, max_chars: int) -> list[str]:
         if cut <= 0:
             space = window.rfind(" ")
             cut = space if space > 24 else len(window)
-        piece = remaining[:cut].strip(" ,;—–-")
-        remaining = remaining[cut:].strip(" ,;—–-")
+        piece = _SPLIT_EDGE.sub("", remaining[:cut])
+        remaining = _SPLIT_EDGE.sub("", remaining[cut:])
         if piece:
             chunks.append(_reattach_tag(piece, tag))
     if remaining:
@@ -231,9 +234,12 @@ def _append_behavioral_candidate(paths: RepoPaths, feature: str | None, bullet: 
     proposals.mkdir(parents=True, exist_ok=True)
     out = proposals / "cl-candidates.md"
     feature_label = feature or "<feature>"
+    # The tag must be alone on its line: with anything after it the line is not read as a tag, and
+    # the bullet would take whatever tag came above it (often "# operational").
     block = [
         "",
-        f"# behavioral  <!-- routed by memory_routing → docs/specs/{feature_label}/spec.md -->",
+        "# behavioral",
+        f"<!-- routed by memory_routing → docs/specs/{feature_label}/spec.md -->",
         f"- {bullet.strip()}",
         "",
     ]

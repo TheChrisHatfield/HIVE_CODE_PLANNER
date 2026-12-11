@@ -34,7 +34,15 @@ hive-planner-ui = "hive_planner.launcher.__main__:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-hive_planner = ["bootstrap_templates/**/*", "vendor_templates/**/*", "browser_extension/**/*"]
+# "**" skips folders that start with a dot, so those are named here.
+hive_planner = [
+    "bootstrap_templates/**/*",
+    "bootstrap_templates/.cursor/*",
+    "bootstrap_templates/.cursor/**/*",
+    "vendor_templates/**/*",
+    "vendor_templates/continual-learning/.cursor-plugin/*",
+    "browser_extension/**/*",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -114,7 +114,7 @@ py -3.11 -m hive_planner ci-check
 
 ### MCP server
 
-Any agent that speaks MCP can call Hive Planner directly: run health checks, drive CodeSpec and the agnostic loop, and manage memory. Enable it with **Settings → Agent MCP → Enable**, or run `py -3.11 -m hive_planner mcp-serve`.
+Any agent that speaks MCP can call Hive Planner directly: run health checks, drive CodeSpec and the agnostic loop, and manage memory. Enable it with **Settings → Agent access → Enable**, or run `py -3.11 -m hive_planner mcp-serve`.
 
 ### Voice Bot (experimental)
 

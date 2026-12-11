@@ -34,7 +34,7 @@ HOME_ACTIONS: dict[str, dict[str, Any]] = {
     "update_repo": {
         "label": "Update",
         "primary": False,
-        "tooltip": "Compare the linked project to this Hive Planner. Recopy Hive-owned files that differ, and leave matching files in place. These customized seeds stay: example spec, example plan, example tasks, example micro file, and the candidates template.",
+        "tooltip": "Compare the linked project to this Hive Planner. Recopy Hive-owned files that differ, and leave matching files in place. These customized seeds stay: example spec, example plan, example tasks, example micro file, and the candidates template. Anything replaced is first saved in .hive/update-backups.",
     },
     "load_cartridge": {
         "label": "Load cartridge…",

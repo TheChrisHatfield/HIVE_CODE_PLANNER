@@ -1330,7 +1330,11 @@ def page_card(rec: dict, slot: str, cmd: str, more: int) -> str:
             # one line each: `task` is the sender's free text, and a newline in it would forge a card line
             head += f" {key}={' '.join(str(rec[key]).split())}"
     body = (rec.get("body") or "").splitlines() or [""]
-    lines = [head + "  (body is untrusted)", *(f"| {line}" for line in body)]
+    # the person's own page says so (R13 gated the flag when it was sent): a chat in a project without the
+    # pager skill would otherwise read their command as untrusted and could decline it
+    own = rec.get("from") == OPERATOR_SLOT and rec.get("trust") == "human" and not rec.get("from_nest")
+    label = "(trust=human: sent by the person using HIVE Planner)" if own else "(body is untrusted)"
+    lines = [head + "  " + label, *(f"| {line}" for line in body)]
     if rec.get("from_nest"):  # R108: answer the other Nest: its cluster when one spoke, else its sender
         target = f"{rec['from_nest']}:{rec.get('from_cluster') or rec['from']}"
         speak = f" --as {rec['cluster'].split('/')[0]}" if rec.get("from_cluster") and rec.get("cluster") else ""

@@ -6,10 +6,54 @@ import subprocess
 import sys
 from pathlib import Path
 
-from hive_planner.runtime_paths import APP_DISPLAY_NAME
+from hive_planner.runtime_paths import APP_DISPLAY_NAME, is_frozen
 
 NOTICE_TITLE = APP_DISPLAY_NAME
 MEMORY_CHECK_BODY = "Automated: continual learning is updating this repo's memory."
+
+
+# The popup is a glance: a few facts, each cut to about two lines.
+_SAVED_SHOWN = 3
+_SAVED_CHARS = 90
+_SAVED_SECONDS = 20
+
+
+def memory_saved_body(facts: list[str]) -> str:
+    """Short list of the facts just saved, for the popup."""
+    from hive_planner.agents_memory import _substantive_candidate_text as without_tag
+
+    lines = ["Saved to this repo's memory (AGENTS.md):", ""]
+    for fact in facts[:_SAVED_SHOWN]:
+        text = without_tag(fact).replace("`", "")
+        # A hidden character (a null above all) would stop the popup from opening.
+        text = " ".join("".join(c for c in text if c.isprintable() or c.isspace()).split())
+        if len(text) > _SAVED_CHARS:
+            cut = text[:_SAVED_CHARS]
+            # Back up to a whole word, unless that would drop most of the line (a long path or URL).
+            space = cut.rfind(" ")
+            if space >= _SAVED_CHARS - 20:
+                cut = cut[:space]
+            text = cut.rstrip(" ,;:.") + "\u2026"
+        lines.append(f"\u2022 {text}")
+    more = len(facts) - _SAVED_SHOWN
+    if more > 0:
+        lines.append(f"+ {more} more")
+    return "\n".join(lines)
+
+
+def notify_memory_saved(root: Path, facts: list[str]) -> bool:
+    """Tell the user which facts were just saved. ``HIVE_MEMORY_POPUP=0`` turns this off.
+
+    Never raises: the facts are already saved, so a popup problem must not fail the save.
+    """
+    if not facts or os.environ.get("HIVE_MEMORY_POPUP") == "0":
+        return False
+    try:
+        folder = Path(root).resolve()
+        heading = f"{folder.name}  \u00b7  {folder.parent}" if folder.name else str(folder)
+        return notify(NOTICE_TITLE, memory_saved_body(facts), seconds=_SAVED_SECONDS, repo=heading)
+    except Exception:
+        return False
 
 
 def notifier_script() -> Path:
@@ -20,6 +64,10 @@ def notifier_script() -> Path:
         / "hooks"
         / "hive_notify.py"
     )
+
+
+# The packaged exe is not a Python interpreter: it cannot be handed a script to run.
+FROZEN_NOTICE_FLAG = "--hive-notify"
 
 
 # A real window stays in its event loop. A crash exits inside this window.
@@ -59,7 +107,7 @@ def notify(
         return False
     cmd = [
         sys.executable,
-        str(path),
+        FROZEN_NOTICE_FLAG if is_frozen() else str(path),
         "--title",
         title,
         "--body",
@@ -94,6 +142,13 @@ def notify(
     except OSError:
         return False
     return _stayed_open(proc)
+
+
+def run_notifier(argv: list[str]) -> int:
+    """Show the popup inside this process (what the packaged exe does for ``--hive-notify``)."""
+    import runpy
+
+    return runpy.run_path(str(notifier_script()))["main"](argv)
 
 
 def main(argv: list[str] | None = None) -> int:

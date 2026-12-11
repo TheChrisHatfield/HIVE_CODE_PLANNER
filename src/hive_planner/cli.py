@@ -1201,6 +1201,12 @@ def _cmd_agents_lint(args: argparse.Namespace, paths: RepoPaths, root: Path) -> 
     return 0 if report.ok else 1
 
 
+def _show_saved_memory(root: Path, facts: list[str]) -> None:
+    from hive_planner.notify import notify_memory_saved
+
+    notify_memory_saved(root, facts)
+
+
 def _cmd_agents_propose(args: argparse.Namespace, paths: RepoPaths, root: Path) -> int:
     try:
         result = run_agents_memory(
@@ -1222,6 +1228,7 @@ def _cmd_agents_propose(args: argparse.Namespace, paths: RepoPaths, root: Path) 
     print(f"Wrote proposal: {result.proposal_path.relative_to(root)}")
     if result.applied:
         print("Applied accepted bullets to AGENTS.md (guarded v2 apply)")
+        _show_saved_memory(root, result.accepted)
     else:
         print("AGENTS.md unchanged (proposal-only workflow)")
     if result.routing:
@@ -1251,6 +1258,7 @@ def _cmd_agents_apply(args: argparse.Namespace, paths: RepoPaths, root: Path) ->
     print(f"Wrote proposal: {result.proposal_path.relative_to(root)}")
     if result.applied:
         print("Applied accepted bullets to AGENTS.md (guarded v2 apply)")
+        _show_saved_memory(root, result.accepted)
     else:
         print("AGENTS.md unchanged (all accepted bullets already present — no-op)")
     if result.routing:

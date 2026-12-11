@@ -21,7 +21,7 @@ from hive_planner.agents_memory import (
     _read_text,
 )
 from hive_planner.config import RepoPaths
-from hive_planner.text_files import read_text as _plugin_manifest_text
+from hive_planner.text_files import read_text as _plugin_manifest_text, write_text_like
 
 LEGACY_WORKSPACE_FACTS = "Learned Workspace Facts"
 CL_MIGRATION_REL = ".hive/cl-migration.json"
@@ -233,7 +233,7 @@ def migrate_marketplace_cl(
     if merged_text != original and agents_path.is_file():
         report.agents_updated = True
         if not dry_run:
-            agents_path.write_text(merged_text, encoding="utf-8")
+            write_text_like(agents_path, merged_text, agents_path.read_bytes())
             lint = lint_agents_md(paths, agents_path=agents_path)
             if not lint.ok:
                 if before_bytes is not None:

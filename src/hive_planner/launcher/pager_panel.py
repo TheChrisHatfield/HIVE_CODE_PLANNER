@@ -14,6 +14,8 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Callable
 
+from hive_planner.launcher import responsive
+from hive_planner.launcher import settings_layout as settings_ui
 from hive_planner.launcher.theme import (
     COLORS,
     ENTRY_LOOK,
@@ -125,7 +127,8 @@ def snapshot(root: Path) -> dict:
         config = pager.load_config(root)
         rows = pager_onboard.roster(root)
         nest = pager_nests.show(root)
-        chats = pager_onboard.open_chats(root)
+        # without `busy`: the card does not show it, and it flips with every reply, which would redraw the card
+        chats = [{k: v for k, v in c.items() if k != "busy"} for c in pager_onboard.open_chats(root)]
     except (pager.PagerError, OSError) as exc:
         return {"error": str(exc), "root": str(root)}
     agents = {r["slot"]: {"slot": r["slot"], "id": r["id"], "display": r["display"], "bound": r["bound"],
@@ -155,7 +158,8 @@ def snapshot(root: Path) -> dict:
 def chat_label(chat: dict) -> str:
     """One open chat in the picker: its title, its agent id (titles can repeat), and whether it has joined."""
     where = f"joined as {chat['slot']}" if chat["slot"] else "not joined"
-    return f"{_short(chat['name'] or 'chat', LABEL_NAME)}  ({chat['id']})  · {where}"
+    title = chat.get("title") or chat["name"] or "chat"
+    return f"{_short(title, LABEL_NAME)}  ({chat['id']})  · {where}"
 
 
 def signature(snap: dict) -> str:
@@ -276,7 +280,8 @@ def draw_nests(canvas: tk.Canvas, snap: dict, width: int) -> int:
     canvas.create_polygon(hexagon_points(cx, cy, NEST_HEX_R), fill=COLORS["primary"] if me_on
                           else COLORS["secondary"], outline=COLORS["fg"], width=2)
     canvas.create_text(cx, cy, text="this", font=FONT_SMALL_BOLD, fill=COLORS["card"] if me_on else COLORS["fg"])
-    canvas.create_text(cx, cy + NEST_HEX_R + 12, text=snap["nest"]["name"], font=FONT_BOLD, fill=COLORS["fg"])
+    name = canvas.create_text(cx, cy + NEST_HEX_R + 12, text=snap["nest"]["name"], font=FONT_BOLD,
+                              fill=COLORS["fg"])
     for peer, (x, y) in zip(peers, spots):
         lit = peer["handshake"]
         tags = ("nestpick", f"peer:{peer['nest']}")  # a tap opens that Nest's chat in Messages (R114)
@@ -288,9 +293,11 @@ def draw_nests(canvas: tk.Canvas, snap: dict, width: int) -> int:
             canvas.create_text(x, y + NEST_HEX_R + 24, text=peer["gap"] or "switched off here", font=FONT_SMALL,
                                fill=COLORS["muted"], tags=tags)
     if not peers:
-        canvas.create_text(cx, cy + NEST_HEX_R + 30, text="No linked Nests. Link another repo in Settings.",
-                           font=FONT, fill=COLORS["muted"])
-        return int(cy + NEST_HEX_R + 48)
+        # placed under the name as drawn: zoomed text is taller, and a fixed offset ran into it
+        top = canvas.bbox(name)[3] + 4
+        note = canvas.create_text(cx, top, anchor="n", text="No linked Nests. Link another repo in Settings.",
+                                  font=FONT, fill=COLORS["muted"], width=max(120, width - 24), justify="center")
+        return int(canvas.bbox(note)[3] + 8)
     lowest = max(max(y for _, y in spots), cy)
     return int(lowest + NEST_HEX_R + 40)
 
@@ -357,6 +364,7 @@ class PagerPanel:
         summary.pack(side="left", fill="x", expand=True)
         # wraps to the room it really has: a fixed wrap was cut off at the launcher's narrowest
         summary.bind("<Configure>", lambda e: summary.configure(wraplength=max(120, e.width - 8)))
+        responsive.Flow(top_row, stretch=[summary])
 
         chat_row = tk.Frame(panel, bg=COLORS["card"])
         chat_row.pack(fill="x", padx=12, pady=2)
@@ -365,10 +373,12 @@ class PagerPanel:
         self._chat_combo = ttk.Combobox(chat_row, textvariable=self.chat_pick, state="readonly", width=46)
         self._chat_combo.pack(side="left", fill="x", expand=True)
         attach_hover_tooltip(self._chat_combo, "Chats running in this project right now.")
+        responsive.Flow(chat_row, stretch=[self._chat_combo])
         join_row = tk.Frame(panel, bg=COLORS["card"])
         join_row.pack(fill="x", padx=12, pady=(2, 8))
-        tk.Label(join_row, text="Name it", width=12, anchor="w", bg=COLORS["card"], fg=COLORS["fg"],
-                 font=FONT).pack(side="left")
+        name_label = tk.Label(join_row, text="Name it", width=12, anchor="w", bg=COLORS["card"], fg=COLORS["fg"],
+                              font=FONT)
+        name_label.pack(side="left")
         name_box = tk.Entry(join_row, textvariable=self.join_name, width=16, font=FONT, **ENTRY_LOOK)
         name_box.pack(side="left", padx=(0, 6))
         attach_hover_tooltip(name_box, "Optional, e.g. builder. Blank uses the chat's agent id.")
@@ -376,12 +386,15 @@ class PagerPanel:
                        tooltip="Sign the picked chat up to the pager, the same as asking it to join.")
         secondary_button(join_row, "Leave pager", self.on_leave,
                          tooltip="Take the picked chat off the pager. Its mail stays.")
+        responsive.Flow(join_row, together=[(name_label, name_box)])
 
         new_row = tk.Frame(panel, bg=COLORS["card"])
         new_row.pack(fill="x", padx=12, pady=2)
-        tk.Label(new_row, text="New cluster", width=12, anchor="w", bg=COLORS["card"], fg=COLORS["fg"],
-                 font=FONT).pack(side="left")
-        tk.Entry(new_row, textvariable=self.new_name, width=16, font=FONT, **ENTRY_LOOK).pack(side="left", padx=(0, 6))
+        new_label = tk.Label(new_row, text="New cluster", width=12, anchor="w", bg=COLORS["card"], fg=COLORS["fg"],
+                             font=FONT)
+        new_label.pack(side="left")
+        new_box = tk.Entry(new_row, textvariable=self.new_name, width=16, font=FONT, **ENTRY_LOOK)
+        new_box.pack(side="left", padx=(0, 6))
         mode = ttk.Combobox(new_row, textvariable=self.new_mode, values=["all", "any"], state="readonly", width=5)
         mode.pack(side="left", padx=(0, 6))
         attach_hover_tooltip(mode, "all: every member gets a copy. any: one ready member takes it.")
@@ -391,18 +404,22 @@ class PagerPanel:
         attach_hover_tooltip(silo, "A silo is sealed: members page each other freely; outside, only whole clusters.")
         primary_button(new_row, "Create cluster", self.on_create,
                        tooltip="Add an empty cluster. Then add agents to it below.")
+        responsive.Flow(new_row, together=[(new_label, new_box)])
 
         member_row = tk.Frame(panel, bg=COLORS["card"])
         member_row.pack(fill="x", padx=12, pady=2)
-        tk.Label(member_row, text="Agent", width=12, anchor="w", bg=COLORS["card"], fg=COLORS["fg"],
-                 font=FONT).pack(side="left")
+        agent_label = tk.Label(member_row, text="Agent", width=12, anchor="w", bg=COLORS["card"], fg=COLORS["fg"],
+                               font=FONT)
+        agent_label.pack(side="left")
         pick = ttk.Combobox(member_row, textvariable=self.pick, width=16)
         pick.pack(side="left", padx=(0, 6))
         attach_hover_tooltip(pick, "An agent (or a cluster, to nest it). Click a hex below to pick it.")
-        tk.Label(member_row, text="into", bg=COLORS["card"], fg=COLORS["muted"], font=FONT).pack(side="left")
+        into_label = tk.Label(member_row, text="into", bg=COLORS["card"], fg=COLORS["muted"], font=FONT)
+        into_label.pack(side="left")
         into = ttk.Combobox(member_row, textvariable=self.into, state="readonly", width=14)
         into.pack(side="left", padx=6)
         self._combos = [pick, into]
+        responsive.Flow(member_row, together=[(agent_label, pick), (into_label, into)])
         # their own row: beside the pickers the last button was cut off at the launcher's narrowest
         action_row = tk.Frame(panel, bg=COLORS["card"])
         action_row.pack(fill="x", padx=12)
@@ -413,15 +430,17 @@ class PagerPanel:
                          tooltip="Make this agent the cluster's gateway: it takes every page from outside.")
         secondary_button(action_row, "Delete cluster", self.on_delete,
                          tooltip="Remove the cluster. Its agents and their mail stay.")
+        responsive.Flow(action_row)
 
         tk.Label(panel, text="Agents  (green = active: chat running or listening)", bg=COLORS["card"],
-                 fg=COLORS["fg"], font=FONT_BOLD, anchor="w").pack(fill="x", padx=12, pady=(8, 0))
+                 fg=COLORS["fg"], font=FONT_BOLD, anchor="w", wraplength=640).pack(fill="x", padx=12, pady=(8, 0))
         self.agents_canvas = self._canvas(panel, 60)
         tk.Label(panel, text="Clusters", bg=COLORS["card"], fg=COLORS["fg"], font=FONT_BOLD,
                  anchor="w").pack(fill="x", padx=12, pady=(6, 0))
         self.canvas = self._canvas(panel, 180)
         tk.Label(panel, text="Nests  (solid green = handshake: linked both ways and switched on; tap one to message it)",
-                 bg=COLORS["card"], fg=COLORS["fg"], font=FONT_BOLD, anchor="w").pack(fill="x", padx=12, pady=(6, 0))
+                 bg=COLORS["card"], fg=COLORS["fg"], font=FONT_BOLD, anchor="w",
+                 wraplength=640).pack(fill="x", padx=12, pady=(6, 0))
         self.nest_canvas = self._canvas(panel, 120)
         self.nest_canvas.tag_bind("nestpick", "<ButtonRelease-1>",
                                   lambda e: None if touch_dragging() else self._on_nest_pick())
@@ -748,62 +767,52 @@ class PagerPanel:
 
     # -- Settings ---------------------------------------------------------------------------------------
 
-    def build_settings(self, parent: tk.Misc) -> ttk.Frame:
+    def build_settings(self, parent: tk.Misc) -> tk.Frame:
+        """The Settings page for the pager: this project's options, then its links to other repos."""
         from hive_planner import pager
 
-        panel = card(parent)
-        card_title(panel, "Pager — active project")
-        tk.Label(panel, textvariable=self.settings_note, bg=COLORS["card"], fg=COLORS["muted"], font=FONT,
-                 anchor="w", justify="left", wraplength=760).pack(fill="x", padx=12, pady=(0, 4))
-        self._combo_row(panel, "Self-join", self.self_join, list(pager.SELF_JOIN_MODES),
-                        "request: a chat joins only when asked. auto: every new chat joins. off: never.")
-        self._combo_row(panel, "Auto prune", self.prune_auto, list(pager.PRUNE_MODES),
-                        "safe: trim old mail and files, keep bindings. full: also drop idle bindings. off: never.")
-        nest_cb = tk.Checkbutton(panel, text="Nest communication with other repos", variable=self.nest_on,
-                                 bg=COLORS["card"], fg=COLORS["fg"], activebackground=COLORS["card"], font=FONT)
-        nest_cb.pack(anchor="w", padx=12, pady=(4, 0))
-        attach_hover_tooltip(nest_cb, "When on, linked repos whose Nest is also on can page this repo's clusters.")
-        name_row = tk.Frame(panel, bg=COLORS["card"])
-        name_row.pack(fill="x", padx=12, pady=2)
-        tk.Label(name_row, text="Nest name", width=14, anchor="w", bg=COLORS["card"], fg=COLORS["fg"],
-                 font=FONT).pack(side="left")
-        name_entry = tk.Entry(name_row, textvariable=self.nest_name, width=24, font=FONT, **ENTRY_LOOK)
-        name_entry.pack(side="left")
-        attach_hover_tooltip(name_entry, "How other repos address this one. Blank = the folder name. "
-                                         "Renaming breaks links until the other repos link again.")
-        save_row = tk.Frame(panel, bg=COLORS["card"])
-        save_row.pack(fill="x", padx=12, pady=(4, 6))
-        primary_button(save_row, "Save pager settings", self.on_save_settings,
+        panel = settings_ui.section(parent, "This project")
+        settings_ui.text(panel, textvariable=self.settings_note).pack(fill="x", pady=(0, 6))
+        form = settings_ui.Form(panel)
+        self._combo_row(form, "Self-join", self.self_join, list(pager.SELF_JOIN_MODES),
+                        "request: a chat joins only when asked.  auto: every new chat joins.  off: never.")
+        self._combo_row(form, "Auto prune", self.prune_auto, list(pager.PRUNE_MODES),
+                        "safe: trim old mail and files.  full: also drop idle agents.  off: never.")
+        _name, controls = form.field("Other repos")
+        settings_ui.option(controls, tk.Checkbutton, "Nest communication with other repos", variable=self.nest_on)
+        form.help("Linked repos whose Nest is also on can page this repo's clusters.")
+        _name, controls = form.field("Nest name")
+        tk.Entry(controls, textvariable=self.nest_name, width=24, font=FONT, **ENTRY_LOOK).pack(side="left")
+        form.help("How other repos address this one. Blank uses the folder name. "
+                  "Renaming breaks links until the other repos link again.")
+        buttons = settings_ui.actions(panel)
+        primary_button(buttons, "Save pager settings", self.on_save_settings,
                        tooltip="Write these options into the project's hive-pager.toml.")
 
-        tk.Label(panel, text="Link another repo's Nest", bg=COLORS["card"], fg=COLORS["fg"], font=FONT_BOLD,
-                 anchor="w").pack(fill="x", padx=12, pady=(6, 0))
-        folder_row = tk.Frame(panel, bg=COLORS["card"])
-        folder_row.pack(fill="x", padx=12, pady=2)
-        tk.Label(folder_row, text="Folder", width=14, anchor="w", bg=COLORS["card"], fg=COLORS["fg"],
-                 font=FONT).pack(side="left")
-        tk.Entry(folder_row, textvariable=self.peer_folder, font=FONT, **ENTRY_LOOK).pack(side="left", fill="x", expand=True,
-                                                                             padx=(0, 6))
-        secondary_button(folder_row, "Browse…", self.on_browse_peer, tooltip="Pick the other repo's folder.")
-        peer_row = tk.Frame(panel, bg=COLORS["card"])
-        peer_row.pack(fill="x", padx=12, pady=2)
-        tk.Label(peer_row, text="Its Nest name", width=14, anchor="w", bg=COLORS["card"], fg=COLORS["fg"],
-                 font=FONT).pack(side="left")
-        tk.Entry(peer_row, textvariable=self.peer_name, width=24, font=FONT, **ENTRY_LOOK).pack(side="left", padx=(0, 6))
-        primary_button(peer_row, "Link both ways", self.on_link,
+        links = settings_ui.section(parent, "Link another repo's Nest",
+                                    "Lets two repos page each other. Both need communication switched on.")
+        form = settings_ui.Form(links)
+        _name, controls = form.field("Folder")
+        secondary_button(controls, "Browse…", self.on_browse_peer,
+                         tooltip="Pick the other repo's folder.").pack_configure(side="right", padx=(8, 0))
+        tk.Entry(controls, textvariable=self.peer_folder, font=FONT, **ENTRY_LOOK).pack(side="left", fill="x",
+                                                                                      expand=True)
+        form.help("The other repo's folder on this computer.")
+        _name, controls = form.field("Its Nest name")
+        tk.Entry(controls, textvariable=self.peer_name, width=24, font=FONT, **ENTRY_LOOK).pack(side="left",
+                                                                                              padx=(0, 8))
+        primary_button(controls, "Link both ways", self.on_link,
                        tooltip="Write the link here and in the other repo. Both must switch communication on.")
-        unlink_row = tk.Frame(panel, bg=COLORS["card"])
-        unlink_row.pack(fill="x", padx=12, pady=(2, 4))
-        tk.Label(unlink_row, text="Linked", width=14, anchor="w", bg=COLORS["card"], fg=COLORS["fg"],
-                 font=FONT).pack(side="left")
-        self._peer_combo = ttk.Combobox(unlink_row, textvariable=self.peer_pick, state="readonly", width=22)
-        self._peer_combo.pack(side="left", padx=(0, 6))
-        secondary_button(unlink_row, "Unlink", self.on_unlink, tooltip="Remove the link on this side.")
-        self._peers_label = tk.Label(panel, text="", bg=COLORS["card"], fg=COLORS["muted"], font=FONT,
-                                     anchor="w", justify="left")
-        self._peers_label.pack(fill="x", padx=12, pady=(0, 12))
-        # folder paths are long: wrap to the card, or their ends are cut off
-        self._peers_label.bind("<Configure>", lambda e: e.widget.configure(wraplength=max(200, e.width - 8)))
+        settings_ui.wrap_when_narrow(controls)
+        form.heading("Linked repos")
+        _name, controls = form.field("Linked")
+        self._peer_combo = ttk.Combobox(controls, textvariable=self.peer_pick, state="readonly", width=24)
+        self._peer_combo.pack(side="left", padx=(0, 8))
+        secondary_button(controls, "Unlink", self.on_unlink, tooltip="Remove the link on this side.")
+        # folder paths are long: the label wraps to the card, or their ends are cut off
+        self._peers_label = settings_ui.text(links, "")
+        self._peers_label.pack(fill="x", pady=(8, 0))
+
         self.settings_card = panel
         if self.controls_card is None:
             self.refresh(force=True)
@@ -813,14 +822,10 @@ class PagerPanel:
         _later(panel, REFRESH_MS, lambda: self._tick(panel, "settings"))
         return panel
 
-    def _combo_row(self, parent: tk.Misc, label: str, var: tk.StringVar, values: list[str], tip: str) -> None:
-        row = tk.Frame(parent, bg=COLORS["card"])
-        row.pack(fill="x", padx=12, pady=2)
-        tk.Label(row, text=label, width=14, anchor="w", bg=COLORS["card"], fg=COLORS["fg"], font=FONT).pack(
-            side="left")
-        combo = ttk.Combobox(row, textvariable=var, values=values, state="readonly", width=10)
-        combo.pack(side="left")
-        attach_hover_tooltip(combo, tip)
+    def _combo_row(self, form, label: str, var: tk.StringVar, values: list[str], help_text: str) -> None:
+        _name, controls = form.field(label)
+        ttk.Combobox(controls, textvariable=var, values=values, state="readonly", width=18).pack(side="left")
+        form.help(help_text)
 
     def _load_settings(self, snap: dict, fields: bool = True) -> None:
         """Show the linked Nests; with `fields`, also put the saved settings into the editable fields."""

@@ -28,6 +28,15 @@ Load [`docs/planning-rosetta-stone.md`](../../planning-rosetta-stone.md) (`plann
 - [ ] T008 From the control-panel process, press Execute and confirm the named in-scope chat receives the phrase and one pass of that loop starts
 - [ ] T009 Confirm already generating (composer status or the loop state file) and refused (draft or loop not installed) do not submit
 
+## Phase 4 — Chat list and delivery through the pager (2026-12-10)
+
+- [x] T010 Chat list of the open Claude Code chats by tab title (replaces the typed Tab field)
+- [x] T011 `claude_chat_delivery.py` sends the phrase as an operator page; honest sent / waiting / refused results
+- [x] T012 `tests/test_controls_chat.py`, including a live listener that wakes
+- [x] T014 Fallbacks: other pager agents, new chat in VS Code / Cursor / Zed, copy (`ide_targets.py`, `tests/test_controls_ide_targets.py`)
+- [ ] T015 Live check of the three New chat entries against the real editors
+- [ ] T013 Live check with a real chat: pick it, press Execute, confirm it starts the loop (covers T008)
+
 ## After each implementation task — Integration wiring audit (required)
 
 - [x] Traced caller → handler → core (no layer break)

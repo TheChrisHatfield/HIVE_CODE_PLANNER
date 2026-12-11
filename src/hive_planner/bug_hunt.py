@@ -3919,6 +3919,31 @@ def _ensure_hunt_gitignore(root: Path) -> bool:
     return True
 
 
+def installed_run_settings(root: Path) -> dict[str, int]:
+    """The fix ceiling and pause an installed hunt was set to, as ``install_bug_hunt`` arguments.
+
+    Empty when no hunt is installed. A refresh passes these back so it does not reset them to the defaults.
+    """
+    from hive_planner.bug_hunt_continue import pause_from_script
+
+    target = resolve_bug_hunt_root(root)
+    settings: dict[str, int] = {}
+    try:
+        packet = (target / PACKET_REL).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        packet = ""
+    ceiling = re.search(r"Stop after (\d+) committed fixes", packet)
+    if ceiling and MIN_ITERATIONS <= int(ceiling.group(1)) <= MAX_ITERATIONS:
+        settings["iterations"] = int(ceiling.group(1))
+    pause = pause_from_script(target)
+    if pause is not None:
+        try:
+            settings["pause_seconds"] = validate_pause_seconds(pause)
+        except BugHuntError:
+            pass
+    return settings
+
+
 def install_bug_hunt(
     root: Path,
     iterations: int = DEFAULT_ITERATIONS,

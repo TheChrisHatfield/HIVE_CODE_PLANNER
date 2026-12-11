@@ -71,16 +71,14 @@ def test_card_without_project_reports_defaults(tmp_path: Path) -> None:
     assert "stt_provider: off (typed only)" in text
 
 
-def test_card_sits_between_agent_mcp_and_pro_tip() -> None:
+def test_voice_page_follows_agent_access() -> None:
     from hive_planner.launcher.app import HivePlannerApp
 
     source = inspect.getsource(HivePlannerApp._build_settings_tab)
-    mcp = source.index('"Agent MCP (control Hive Planner)"')
-    voice = source.index('"HIVE Voice Bot"')
-    tip = source.index('"Pro tip"')
-    assert mcp < voice < tip
-    assert "Speech GPU (gpu_index):" in source
-    assert "Moshi GPU (gpu_index):" not in source
+    assert source.index("self._build_agent_settings(") < source.index("self._build_voice_settings(")
+    voice = inspect.getsource(HivePlannerApp._build_voice_settings)
+    assert 'form.field("Speech GPU")' in voice
+    assert "Moshi GPU" not in voice
 
 
 class _FakeLabel:
@@ -290,9 +288,6 @@ def test_input_device_dropdown_wired_inside_voice_bot_card() -> None:
     # T042c: the dropdown in the Voice Bot card must call _on_voice_input_device_selected.
     from hive_planner.launcher.app import HivePlannerApp
 
-    source = inspect.getsource(HivePlannerApp._build_settings_tab)
-    start = source.index('card_title(voice_card, "HIVE Voice Bot")')
-    end = source.index('"Pro tip"')
-    assert start < end
-    card_section = source[start:end]
-    assert "_on_voice_input_device_selected" in card_section
+    source = inspect.getsource(HivePlannerApp._build_voice_settings)
+    assert '"HIVE Voice Bot"' in source
+    assert "_on_voice_input_device_selected" in source

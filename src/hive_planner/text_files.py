@@ -33,6 +33,7 @@ Spec: docs/specs/module-consolidation/spec.md (R1, R5, R6).
 
 from __future__ import annotations
 
+import codecs
 import json
 from pathlib import Path
 
@@ -100,6 +101,20 @@ def read_text_lf(path: Path) -> str:
 def read_text_strict(path: Path) -> str:
     """Read a file with ``decode_text_strict``. Newlines are returned as saved."""
     return decode_text_strict(path.read_bytes())
+
+
+def write_text_like(path: Path, text: str, previous: bytes) -> None:
+    """Write ``text`` the way the file was saved before (``previous``): CRLF or LF, and a UTF-8 BOM.
+    A UTF-16 file is saved as UTF-8, which every reader here and every agent can open.
+
+    ``Path.write_text`` uses the platform's newlines and drops a BOM, so changing one line of an LF file
+    on Windows rewrote every line of it.
+    """
+    body = lf_newlines(text)
+    if "\r\n" in decode_text(previous):
+        body = body.replace("\n", "\r\n")
+    mark = codecs.BOM_UTF8 if previous.startswith(codecs.BOM_UTF8) else b""
+    path.write_bytes(mark + body.encode("utf-8"))
 
 
 def read_json_object(path: Path) -> dict | None:

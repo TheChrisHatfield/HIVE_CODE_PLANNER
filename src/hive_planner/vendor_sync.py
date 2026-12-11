@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+from datetime import datetime
 import stat
 import subprocess
 from dataclasses import dataclass, field
@@ -778,14 +779,135 @@ def _overlay_files(root: Path) -> list[Path]:
             return
         for path in entries:
             if path.is_dir():
-                if not _is_reparse_dir(path):
+                # Python's cache is built on this machine; it is not part of the overlay.
+                if path.name != "__pycache__" and not _is_reparse_dir(path):
                     scan(path)
                 continue
-            if path.is_file():
+            if path.is_file() and path.suffix != ".pyc":
                 found.append(path)
 
     scan(root)
     return sorted(found)
+
+
+UPDATE_BACKUP_REL = ".hive/update-backups"
+
+
+def same_content(left: bytes, right: bytes) -> bool:
+    """Equal apart from line endings. Git rewrites those on Windows, and that is not a change.
+
+    A binary file (one holding a null byte) has to match exactly.
+    """
+    if left == right:
+        return True
+    if b"\x00" in left or b"\x00" in right:
+        return False
+    return left.replace(b"\r\n", b"\n") == right.replace(b"\r\n", b"\n")
+
+
+def keep_replaced_file(
+    target: Path, dest: Path, refresh_stats: dict | None, *, old: bytes | None = None
+) -> Path | None:
+    """Before Update replaces a file, keep the project's copy under ``.hive/update-backups/<run>/``.
+
+    Update owns these files, but an edit the user made to one must not be gone for good.
+    Only Update passes ``refresh_stats``; a failed copy raises, so the file is not replaced.
+    ``old`` is the earlier content, for a file that has already been rewritten.
+    Returns the copy this call made, or None when it made none.
+    """
+    if refresh_stats is None or (old is None and not dest.is_file()):
+        return None
+    rel = dest.relative_to(target)
+    run = refresh_stats.get("backup_dir")
+    if not run:
+        run = f"{UPDATE_BACKUP_REL}/{datetime.now():%Y%m%d-%H%M%S-%f}"
+        refresh_stats["backup_dir"] = run
+        (target / UPDATE_BACKUP_REL).mkdir(parents=True, exist_ok=True)
+        (target / UPDATE_BACKUP_REL / ".gitignore").write_text("*\n", encoding="utf-8")
+    copy = target / run / rel
+    if copy.exists():  # already kept in this run: the first copy is the user's
+        return None
+    copy.parent.mkdir(parents=True, exist_ok=True)
+    if old is None:
+        shutil.copy2(dest, copy)
+    else:
+        copy.write_bytes(old)
+    return copy
+
+
+def discard_copy(target: Path, copy: Path, refresh_stats: dict) -> None:
+    """Drop a copy that turned out not to be needed, and any folder left empty."""
+    backups = target / UPDATE_BACKUP_REL
+    copy.chmod(0o666)  # copy2 carries a read-only flag over
+    copy.unlink()
+    folder = copy.parent
+    while folder != backups and not any(folder.iterdir()):
+        folder.rmdir()
+        folder = folder.parent
+    if not (target / refresh_stats["backup_dir"]).exists():
+        del refresh_stats["backup_dir"]
+        if [item.name for item in backups.iterdir()] == [".gitignore"]:
+            (backups / ".gitignore").unlink()
+            backups.rmdir()
+
+
+OVERLAY_FILES_RECORD = ".hive-overlay-files"
+
+
+def _note_removed(stats: dict | None, rel: str) -> None:
+    """So Update can say a file was removed instead of calling it updated."""
+    if stats is not None:
+        stats.setdefault("removed", []).append(rel)
+
+
+def _remove_retired_files(
+    overlay_root: Path,
+    dest_root: Path,
+    target: Path,
+    current: list[str],
+    *,
+    refresh_changed: bool,
+    refresh_stats: dict | None,
+    written: list[str] | None,
+) -> None:
+    """Drop files Hive put there earlier and no longer ships, then record what it ships now.
+
+    Only a name in the record can be removed, so a file the user added is never touched.
+    Update removes (after keeping a copy); other deploys only add to the record.
+    """
+    record = dest_root / OVERLAY_FILES_RECORD
+    try:
+        earlier = set(record.read_text(encoding="utf-8").splitlines())
+    except (OSError, UnicodeError):
+        earlier = set()
+    keep = set(current)
+    for name in sorted(earlier - keep):
+        parts = Path(name).parts
+        if not parts or ".." in parts or Path(name).anchor or (overlay_root / name).exists():
+            continue
+        dest = dest_root / name
+        if not dest.is_file():
+            continue
+        if not refresh_changed:
+            keep.add(name)  # still there, so a later Update can retire it
+            continue
+        keep_replaced_file(target, dest, refresh_stats)
+        dest.unlink()
+        folder = dest.parent
+        while folder != dest_root and not any(folder.iterdir()):
+            folder.rmdir()
+            folder = folder.parent
+        _note_removed(refresh_stats, dest.relative_to(target).as_posix())
+        if written is not None:
+            written.append(dest.relative_to(target).as_posix())
+    text = "".join(f"{name}\n" for name in sorted(keep))
+    try:
+        unchanged = record.read_text(encoding="utf-8") == text
+    except (OSError, UnicodeError):
+        unchanged = False
+    if not unchanged:
+        dest_root.mkdir(parents=True, exist_ok=True)
+        record.write_text(text, encoding="utf-8")
 
 
 def _sync_overlay_tree(
@@ -798,7 +920,17 @@ def _sync_overlay_tree(
     refresh_stats: dict | None,
     written: list[str] | None,
 ) -> None:
-    for src in _overlay_files(overlay_root):
+    sources = _overlay_files(overlay_root)
+    _remove_retired_files(
+        overlay_root,
+        dest_root,
+        target,
+        [src.relative_to(overlay_root).as_posix() for src in sources],
+        refresh_changed=refresh_changed,
+        refresh_stats=refresh_stats,
+        written=written,
+    )
+    for src in sources:
         if not src.is_file():
             continue
         rel = src.relative_to(overlay_root)
@@ -807,11 +939,12 @@ def _sync_overlay_tree(
             if not refresh_changed:
                 continue
             try:
-                if src.read_bytes() == dest.read_bytes():
+                if same_content(src.read_bytes(), dest.read_bytes()):
                     _note_refresh_unchanged(refresh_stats)
                     continue
             except OSError:
                 pass
+        keep_replaced_file(target, dest, refresh_stats)
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dest)
         if written is not None:

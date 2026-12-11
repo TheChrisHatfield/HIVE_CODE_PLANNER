@@ -15,26 +15,22 @@ Load [`docs/planning-rosetta-stone.md`](../../planning-rosetta-stone.md) (`plann
 
 ## What
 
-Execute on a Controls block fires a Python delivery function. It submits that loop's start phrase into one chat of the active linked project, and the loop starts one pass.
-
-A typed `bug hunt` in chat only proves the chat and the loop scripts are connected. Execute does not copy that manual entry, and it does not call Run's install functions.
+Execute on a Controls block sends that loop's start phrase to the entry picked in the block's Chat list. It does not call Run's install functions. Redesigned 2026-12-10: the first design (typed Cursor chat title, request file for an in-Cursor submitter) never had a receiver.
 
 ## UI
 
-- Each block header gains a tab-name field and an Execute button beside Run
-- Folding still leaves Loop, Command, the tab name, Run, and Execute visible
+- Each block has a Chat list under Loop and Command, and an Execute button beside Run
+- Folding still leaves Loop, Command, the Chat list, Run, and Execute visible
 - Run is unchanged
 
-## Resolve and submit
+## Delivery, best first
 
-Read `composerHeaders` in Cursor's `state.vscdb`. Title is `value.name`. Id is `composerId`. Recency is `lastUpdatedAt`. Only the active project's `workspaceId`. Skip archived and subagent rows. Latest title match wins.
-
-Hive writes `.hive/controls-execute/request.json`. The in-workbench submitter calls `submitChatMaybeAbortCurrent` and writes `result.json`. Hive waits 10 seconds. Not the desktop bridge server, not paste, not the accessibility tree. Hive does not call the workbench function itself.
+1. An open Claude Code chat, listed by tab title: operator page through hive-pager; its Stop hook wakes it (`launcher/claude_chat_delivery.py`)
+2. Another agent on the project's pager: the same page, read when it checks
+3. A new chat in VS Code, Cursor, or Zed, or copy to clipboard (`launcher/ide_targets.py`; research in [ide-support.md](../../specs/controls-execute/ide-support.md))
 
 Phrases: Bug hunt `bug hunt`, CodeSpec `code spec`, Agnostic loop `agnostic loop`.
 
-Already generating: composer `status` is `generating`, or the loop's state file on the active repo is running (`continue.json` active, or CodeSpec/agnostic `state.json` status `running`). Refused: the winner is a draft, or the loop is not installed.
+Already generating: the loop's state file says it is running; the user may send anyway. Refused: the loop is not installed, or the user declines the pager hooks.
 
-## Adapter
-
-One interface. Cursor is the only adapter in this pass. A Claude adapter is later work.
+`launcher/cursor_chat_delivery.py` is the retired first adapter. Only its loop-state helpers are still used.

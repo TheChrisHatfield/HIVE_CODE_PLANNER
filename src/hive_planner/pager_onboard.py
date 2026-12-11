@@ -15,6 +15,7 @@ replaces the file, and the edit runs under a lock so two chats joining at once c
 from __future__ import annotations
 
 import json
+import mmap
 import os
 import re
 import sys
@@ -250,9 +251,64 @@ def _seals_held(config: dict, slots: list[str]) -> set[str]:
     return {seal for slot in slots for seal in pager.silos_of(config, slot)}
 
 
+# the title on a chat's tab: the one the person typed wins over the one Claude Code made
+_TITLE_RECORDS = (("custom-title", "customTitle"), ("ai-title", "aiTitle"))
+
+
+# log -> (size already searched, titles found). A log only grows, so the next look reads what was added; a
+# whole log can be 100 MB, which made every refresh of the chat list stutter.
+_titles_seen: dict[Path, tuple[int, dict[str, str]]] = {}
+_TITLE_OVERLAP = 65536  # look a little behind, for a line that was half written last time
+
+
+def chat_title(session: str, projects_dir: Path) -> str:
+    """The title on this chat's tab, from its Claude Code log; '' when it has none yet. Logs are large and the
+    title is written again and again, so the file is searched from its end rather than parsed."""
+    for log in projects_dir.glob(f"*/{session}.jsonl") if projects_dir.is_dir() else []:
+        try:
+            size = log.stat().st_size
+            searched, titles = _titles_seen.get(log, (0, {}))
+            if size != searched:
+                if size < searched:  # rewritten: start over
+                    searched, titles = 0, {}
+                titles = dict(titles)
+                with log.open("rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                    for kind, key in _TITLE_RECORDS:
+                        found = _last_title(data, kind, key, max(0, searched - _TITLE_OVERLAP))
+                        if found:
+                            titles[kind] = found
+                _titles_seen[log] = (size, titles)
+        except (OSError, ValueError):  # ValueError: an empty file cannot be mapped
+            continue
+        for kind, _ in _TITLE_RECORDS:
+            if titles.get(kind):
+                return titles[kind]
+    return ""
+
+
+def _last_title(data: mmap.mmap, kind: str, key: str, low: int) -> str:
+    """The newest `kind` title at or after byte `low`."""
+    mark = f'"type":"{kind}"'.encode()
+    at = data.rfind(mark, low)
+    while at >= 0:
+        start = data.rfind(b"\n", 0, at) + 1
+        end = data.find(b"\n", at)
+        try:
+            record = json.loads(data[start:end if end >= 0 else len(data)])
+        except ValueError:
+            record = None  # a line still being written
+        if isinstance(record, dict) and record.get("type") == kind and isinstance(record.get(key), str):
+            title = " ".join(record[key].encode("utf-8", "replace").decode("utf-8").split())
+            if title:
+                return title[:80]
+        at = data.rfind(mark, low, start) if start > low else -1
+    return ""
+
+
 def open_chats(root: Path, sessions_dir: Path | None = None) -> list[dict]:
     """The chats running in this project now, from Claude Code's live-session registry, with the slot each one
-    holds (None: not on the pager). The launcher's Join pager button picks from these. A chat in a subfolder
+    holds (None: not on the pager). The launcher's Join pager button and the Controls Chat list pick from
+    these. `title` is what the chat's tab says; `busy` is true while it is answering. A chat in a subfolder
     that has its own pager belongs there, not here."""
     base = sessions_dir or pager._claude_sessions_dir()
     here = root.resolve()
@@ -270,14 +326,17 @@ def open_chats(root: Path, sessions_dir: Path | None = None) -> list[dict]:
         if folder != here and here not in folder.parents:
             continue
         # only a pager between the chat and this project takes the chat; one above the project does not
-        if here in pager.discover_root(folder).parents:
+        owner = pager.discover_root(folder)  # the folder itself when no pager is found
+        if here in owner.parents and (owner / pager.CONFIG_NAME).is_file():
             continue
         if not SESSION_RE.match(session) or not pager._pid_alive(pid):
             continue
         name = data.get("name")
         found[session] = {"session": session, "name": name.strip()[:40] if isinstance(name, str) else "",
+                          "title": chat_title(session, base.parent / "projects"),
+                          "busy": data.get("status") == "busy",
                           "id": pager.agent_id(session), "slot": bound_slot_for(config, session)}
-    return sorted(found.values(), key=lambda c: (c["name"].lower(), c["id"]))
+    return sorted(found.values(), key=lambda c: ((c["title"] or c["name"]).lower(), c["id"]))
 
 
 def join(root: Path, name: str | None, session: str, *, force: bool = False, auto: bool = False,

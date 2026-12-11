@@ -1485,6 +1485,12 @@ def run_agents_memory_propose(project_root: Path, candidates_path: Path, *, appl
     try:
         result = run_agents_memory(paths, candidate_file, apply=apply, auto_route=True)
     except AgentsMemoryError as exc:
+        if exc.proposal_path and exc.rejected and all(
+            "duplicates an existing" in str(item.get("reason", "")) for item in exc.rejected
+        ):
+            # everything in the file is saved already, as when Apply is pressed twice: nothing failed
+            return {"ok": True, "applied": False, "noop": True, "proposal_path": exc.proposal_path,
+                    "accepted": [], "rejected": []}
         msg = str(exc)
         payload: dict = {"ok": False, "error": msg}
         lowered = msg.lower()
@@ -1644,6 +1650,15 @@ def run_deploy_agent_handoff(
         )
     except BootstrapError as exc:
         return {"ok": False, "error": str(exc)}
+    except OSError as exc:
+        failed = {
+            "ok": False,
+            "error": f"Could not write {exc.filename or 'a project file'} ({exc.strerror or exc}). "
+            "Close any program using it, or clear its read-only setting, then try again.",
+        }
+        if refresh_stats.get("backup_dir"):
+            failed["backup_dir"] = refresh_stats["backup_dir"]
+        return failed
     target_paths = RepoPaths(root=target)
     repair = _repair_active_feature_if_spec_ready(target_paths)
     rosetta_repair = repair_agents_rosetta_section(target_paths)
@@ -1665,6 +1680,9 @@ def run_deploy_agent_handoff(
         payload["refresh_changed"] = True
         payload["files_kept"] = list(refresh_stats.get("kept") or [])
         payload["files_unchanged"] = int(refresh_stats.get("unchanged") or 0)
+        payload["files_removed"] = sorted(set(refresh_stats.get("removed") or []))
+        if refresh_stats.get("backup_dir"):
+            payload["backup_dir"] = refresh_stats["backup_dir"]
     if not handoff.complete:
         payload["error"] = f"Unified handoff incomplete — missing: {', '.join(handoff.missing)}"
         payload["handoff"] = {

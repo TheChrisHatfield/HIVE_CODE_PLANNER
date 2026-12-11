@@ -139,7 +139,7 @@ def test_app_wires_home_controls_and_settings():
     assert "PagerPanel(self._pager_root, self._on_open_messages)" in inspect.getsource(
         appmod.HivePlannerApp._pager_panel_for)
     assert "build_controls(body)" in inspect.getsource(appmod.HivePlannerApp._build_controls_tab)
-    assert "build_settings(body)" in inspect.getsource(appmod.HivePlannerApp._build_settings_tab)
+    assert "build_settings(pager_page)" in inspect.getsource(appmod.HivePlannerApp._build_settings_tab)
 
 
 # --- the panel (Tk) ----------------------------------------------------------------------------------------

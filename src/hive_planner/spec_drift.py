@@ -16,7 +16,7 @@ from hive_planner.chunker import _closes_fence, _open_fence
 from hive_planner.config import RepoPaths, validate_feature_id
 from hive_planner.memory_routing import _TAG_BEHAVIORAL as TAG_BEHAVIORAL
 from hive_planner.memory_routing import _TAG_OPERATIONAL as TAG_OPERATIONAL
-from hive_planner.text_files import read_text_strict as _read_text
+from hive_planner.text_files import read_text_strict as _read_text, write_text_like
 
 
 def _read_saved_text(path: Path) -> str:
@@ -509,7 +509,7 @@ def repair_agents_active_feature(
     if len(listed) > 1 or (not listed and not _section_is_placeholder(match.group(2))):
         updated = text[: match.start(2)] + _with_listed_lane(match.group(2), target) + text[match.end(2) :]
         try:
-            agents_path.write_text(updated, encoding="utf-8", newline="\n")
+            write_text_like(agents_path, updated, agents_path.read_bytes())
         except OSError as exc:
             return AgentsRepairResult(False, feature=target, detail=str(exc))
         return AgentsRepairResult(True, feature=target, detail=f"added Active feature lane {target}")
@@ -518,7 +518,7 @@ def repair_agents_active_feature(
         return AgentsRepairResult(False, feature=target, detail="already correct")
     updated = text[: match.start(2)] + f"\n{new_body}\n" + text[match.end(2) :]
     try:
-        agents_path.write_text(updated, encoding="utf-8", newline="\n")
+        write_text_like(agents_path, updated, agents_path.read_bytes())
     except OSError as exc:
         return AgentsRepairResult(False, feature=target, detail=str(exc))
     return AgentsRepairResult(True, feature=target, detail=f"set Active feature to {target}")
@@ -600,7 +600,7 @@ def set_active_feature(paths: RepoPaths, feature: str) -> AgentsRepairResult:
 
     updated = text[: match.start(2)] + "".join(lines) + text[match.end(2) :]
     try:
-        agents_path.write_text(updated, encoding="utf-8", newline="\n")
+        write_text_like(agents_path, updated, agents_path.read_bytes())
     except OSError as exc:
         return AgentsRepairResult(False, feature=feature, detail=str(exc))
     return AgentsRepairResult(True, feature=feature, detail=f"set Active feature to {feature}")
@@ -626,7 +626,7 @@ def add_agents_active_feature(paths: RepoPaths, feature: str) -> AgentsRepairRes
         return AgentsRepairResult(False, feature=feature, detail="Active feature section not found")
     updated = text[: match.start(2)] + _with_listed_lane(match.group(2), feature) + text[match.end(2) :]
     try:
-        agents_path.write_text(updated, encoding="utf-8", newline="\n")
+        write_text_like(agents_path, updated, agents_path.read_bytes())
     except OSError as exc:
         return AgentsRepairResult(False, feature=feature, detail=str(exc))
     return AgentsRepairResult(True, feature=feature, detail=f"added Active feature lane {feature}")
@@ -648,7 +648,7 @@ def repair_agents_rosetta_section(paths: RepoPaths) -> AgentsRepairResult:
     if updated == text:
         return AgentsRepairResult(False, detail="no Rosetta section change")
     try:
-        agents_path.write_text(updated, encoding="utf-8", newline="\n")
+        write_text_like(agents_path, updated, agents_path.read_bytes())
     except OSError as exc:
         return AgentsRepairResult(False, detail=str(exc))
     return AgentsRepairResult(True, detail="added Planning Rosetta Stone section to AGENTS.md")

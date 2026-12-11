@@ -7,7 +7,9 @@ import shutil
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable
 
+from hive_planner import __version__
 from hive_planner.config import RepoPaths, is_repo_root
 from hive_planner.text_files import is_plain_utf8 as _hooks_json_is_plain_utf8
 from hive_planner.text_files import read_text as _read_hooks_json_text
@@ -93,18 +95,20 @@ def _rules_dir(source_root: Path) -> Path:
     return Path(__file__).resolve().parent / "bootstrap_templates" / ".cursor" / "rules"
 
 
-_BASE_BOOTSTRAP_RULES = ("architecture.mdc", "task-execution.mdc", "validation.mdc")
+# The packaged rules folder is the list: a rule added there reaches projects without
+# touching this code. Only a rule that needs Spec Kit or the unified handoff is named here.
 _SPEC_KIT_BOOTSTRAP_RULES = ("integration-wiring-audit.mdc",)
 _UNIFIED_HANDOFF_BOOTSTRAP_RULES = ("cl-spec-integration.mdc",)
 
 
 def _bootstrap_rule_names(*, spec_kit: bool, continual_learning: bool) -> tuple[str, ...]:
-    names = list(_BASE_BOOTSTRAP_RULES)
-    if spec_kit:
-        names.extend(_SPEC_KIT_BOOTSTRAP_RULES)
-    if spec_kit and continual_learning:
-        names.extend(_UNIFIED_HANDOFF_BOOTSTRAP_RULES)
-    return tuple(names)
+    skip: set[str] = set()
+    if not spec_kit:
+        skip.update(_SPEC_KIT_BOOTSTRAP_RULES)
+    if not (spec_kit and continual_learning):
+        skip.update(_UNIFIED_HANDOFF_BOOTSTRAP_RULES)
+    packaged = Path(__file__).resolve().parent / "bootstrap_templates" / ".cursor" / "rules"
+    return tuple(sorted(path.name for path in packaged.glob("*.mdc") if path.name not in skip))
 
 
 def _rule_template_path(source_paths: RepoPaths, rule_name: str) -> Path:
@@ -126,7 +130,22 @@ def _copy_bootstrap_rules(
     refresh_changed: bool = False,
     refresh_stats: dict | None = None,
 ) -> None:
-    for rule_name in _bootstrap_rule_names(spec_kit=spec_kit, continual_learning=continual_learning):
+    from hive_planner.vendor_sync import _remove_retired_files
+
+    names = _bootstrap_rule_names(spec_kit=spec_kit, continual_learning=continual_learning)
+    if not names:  # a damaged install; removing "retired" rules now would remove them all
+        warnings.append("No rule templates found in this Hive Planner install — rules not copied")
+        return
+    _remove_retired_files(
+        Path(__file__).resolve().parent / "bootstrap_templates" / ".cursor" / "rules",
+        target / ".cursor" / "rules",
+        target,
+        list(names),
+        refresh_changed=refresh_changed,
+        refresh_stats=refresh_stats,
+        written=written,
+    )
+    for rule_name in names:
         source = _rule_template_path(source_paths, rule_name)
         _copy_file(
             source,
@@ -237,19 +256,35 @@ def _install_bug_hunt_artifacts(
     force: bool,
     written: list[str],
     warnings: list[str],
+    refresh_stats: dict | None = None,
 ) -> None:
     """Install the chat-triggered bug-hunt command + always-on rule (core Hive feature)."""
-    from hive_planner.bug_hunt import BugHuntError, install_bug_hunt
+    from hive_planner import bug_hunt
+    from hive_planner.bug_hunt import BugHuntError, install_bug_hunt, installed_run_settings
 
-    try:
+    def install() -> list[str]:
         # Generated trigger files must refresh even when init/deploy force=False,
         # or upgraded Hive Planner leaves a stale "one bug then wait" rule.
-        result = install_bug_hunt(target, force=True)
+        # The fix ceiling and pause the user chose are carried over.
+        return install_bug_hunt(target, force=True, **installed_run_settings(target)).files_written
+
+    owned = (
+        bug_hunt.COMMAND_REL,
+        bug_hunt.RULE_REL,
+        bug_hunt.PACKET_REL,
+        bug_hunt.SCRIPTS_REL,
+        bug_hunt.CONTINUE_HOOK_REL,
+        bug_hunt.HOOKS_JSON_REL,
+    )
+    try:
+        if refresh_stats is None:  # init and Deploy: report what the installer wrote
+            for rel in install():
+                if rel not in written:
+                    written.append(rel)
+        else:
+            _reinstall_keeping_copies(target, owned, install, written=written, refresh_stats=refresh_stats)
     except BugHuntError as exc:
         raise BootstrapError(f"Bug-hunt install failed: {exc}") from exc
-    for rel in result.files_written:
-        if rel not in written:
-            written.append(rel)
 
 
 def _install_implementation_loop_artifacts(
@@ -294,6 +329,119 @@ def _install_agnostic_loop_artifacts(
             written.append(rel)
 
 
+def _installed_features(target: Path) -> list[tuple[str, tuple[Path, ...], Callable[[], object]]]:
+    """Optional features this project has, as (name, files they own, reinstall).
+
+    Update reruns each installer so a newer Hive reaches the project. It never adds a
+    feature the project does not have. A new feature that copies files into projects
+    belongs in this list.
+    """
+    from hive_planner import agnostic_loop as agnostic
+    from hive_planner import ground_truth_mine as truth
+    from hive_planner import implementation_loop as coding
+
+    found: list[tuple[str, tuple[Path, ...], Callable[[], object]]] = []
+    state = target / coding.LOOP_DIR / "state.json"
+    # The progress file stays behind when someone removes the loop; the command or rule
+    # is what makes an agent run it, so one of those has to be there too.
+    in_use = (target / coding.COMMAND_PATH).is_file() or (target / coding.RULE_PATH).is_file()
+    if state.is_file() and in_use:
+
+        def reinstall_coding_loop() -> None:
+            pack = json.loads(state.read_text(encoding="utf-8-sig")).get("pack", "")
+            # The commands are the user's. The installer fills blank ones, which would
+            # undo a command they cleared on purpose, so their file is put back.
+            commands = target / coding.LOOP_DIR / "commands.json"
+            mine = commands.read_bytes() if commands.is_file() else None
+            try:
+                coding.install_implementation_loop(target, pack)
+            finally:
+                if mine is not None and commands.read_bytes() != mine:
+                    commands.write_bytes(mine)
+
+        owned = (coding.LOOP_DIR, coding.COMMAND_PATH, coding.RULE_PATH)
+        found.append(("Implementation loop", owned, reinstall_coding_loop))
+    if (target / agnostic.COMMAND_PATH).is_file():
+        owned = (
+            agnostic.LOOP_DIR,
+            agnostic.KIT_SCRIPT,
+            agnostic.KIT_REMAP,
+            agnostic.KIT_CONTRACT,
+            agnostic.KIT_SKILL,
+            agnostic.KIT_README,
+            agnostic.SCRIPTS_FALLBACK,
+            agnostic.COMMAND_PATH,
+            agnostic.RULE_PATH,
+        )
+        found.append(("Agnostic loop", owned, lambda: agnostic.install_agnostic_loop(target)))
+    if (target / truth.COMMAND_REL).is_file():
+        owned = (truth.COMMAND_REL, truth.RULE_REL, truth.PACKET_REL, truth.SCRIPTS_REL)
+        found.append(("Ground truth", owned, lambda: truth.install_ground_truth_mine(target)))
+    return found
+
+
+def _read_files(target: Path, places: tuple[Path, ...]) -> dict[Path, bytes]:
+    files: dict[Path, bytes] = {}
+    for place in places:
+        path = target / place
+        inside = path.rglob("*") if path.is_dir() else (path,)
+        for item in inside:
+            if item.is_file() and item.suffix != ".pyc":
+                files[item] = item.read_bytes()
+    return files
+
+
+def _reinstall_keeping_copies(
+    target: Path,
+    places: tuple[Path, ...],
+    reinstall: Callable[[], object],
+    *,
+    written: list[str],
+    refresh_stats: dict | None,
+) -> None:
+    """Run an installer that rewrites files itself, and report only what really changed.
+
+    The copies are made before it runs, so a failure at any point (a full disk, a
+    locked file) leaves them behind. Copies of files that did not change are dropped.
+    """
+    from hive_planner.vendor_sync import _note_removed, discard_copy, keep_replaced_file, same_content
+
+    before = _read_files(target, places)
+    copies = {path: keep_replaced_file(target, path, refresh_stats) for path in sorted(before)}
+    try:
+        reinstall()
+    finally:  # compared even after a failure: it may have rewritten some files first
+        after = _read_files(target, places)
+        for path in sorted(set(before) | set(after)):
+            old, new = before.get(path), after.get(path)
+            if old is not None and new is not None and same_content(old, new):
+                if old != new:
+                    path.write_bytes(old)  # only the line endings moved
+                if copies.get(path) is not None:
+                    discard_copy(target, copies[path], refresh_stats)
+                _note_refresh_unchanged(refresh_stats)
+                continue
+            rel = path.relative_to(target).as_posix()
+            if new is None:
+                _note_removed(refresh_stats, rel)
+            if rel not in written:
+                written.append(rel)
+
+
+def _refresh_installed_features(
+    target: Path,
+    *,
+    written: list[str],
+    warnings: list[str],
+    refresh_stats: dict | None,
+) -> None:
+    for name, places, reinstall in _installed_features(target):
+        try:
+            _reinstall_keeping_copies(target, places, reinstall, written=written, refresh_stats=refresh_stats)
+        except Exception as exc:  # one broken feature must not stop the rest of Update
+            warnings.append(f"{name} was not updated: {exc}")
+
+
 def _note_refresh_unchanged(stats: dict | None) -> None:
     if stats is not None:
         stats["unchanged"] = int(stats.get("unchanged", 0)) + 1
@@ -318,8 +466,10 @@ def _text_matches(path: Path, content: str) -> bool:
 
 
 def _bytes_match(source: Path, dest: Path) -> bool:
+    from hive_planner.vendor_sync import same_content
+
     try:
-        return dest.is_file() and source.read_bytes() == dest.read_bytes()
+        return dest.is_file() and same_content(source.read_bytes(), dest.read_bytes())
     except OSError:
         return False
 
@@ -348,6 +498,10 @@ def _write_text(
             return
         if not refresh_changed:
             return
+    if refresh_changed:
+        from hive_planner.vendor_sync import keep_replaced_file
+
+        keep_replaced_file(target, path, refresh_stats)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
     written.append(rel)
@@ -381,6 +535,10 @@ def _copy_file(
             return
         if not refresh_changed:
             return
+    if refresh_changed:
+        from hive_planner.vendor_sync import keep_replaced_file
+
+        keep_replaced_file(target, dest, refresh_stats)
     dest.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(source, dest)
     written.append(rel)
@@ -1162,17 +1320,11 @@ def _write_bootstrap_tree(
     from hive_planner.agent_handoff import AGENT_HANDOFF_OFF, AGENT_HANDOFF_UNIFIED
     from hive_planner.project_profile import write_project_profile
 
-    try:
-        import importlib.metadata
-
-        hive_version = importlib.metadata.version("hive-planner")
-    except Exception:
-        hive_version = None
     meta_path = write_project_profile(
         target,
         profile=profile,
         project_name=project_name,
-        hive_planner_version=hive_version,
+        hive_planner_version=__version__,
         agent_handoff_mode=AGENT_HANDOFF_UNIFIED if (spec_kit and continual_learning) else AGENT_HANDOFF_OFF,
         cl_runtime=resolved_cl_runtime if (spec_kit and continual_learning) else None,
     )
@@ -1225,7 +1377,6 @@ def deploy_agent_handoff_scaffold(
     """Deploy unified Spec Kit + Continual Learning artifacts into an existing Hive project."""
     from hive_planner.agent_handoff import AGENT_HANDOFF_UNIFIED, apply_agent_handoff_mode
     from hive_planner.cl_runtime import CL_RUNTIME_IDE, normalize_cl_runtime, requires_ide_plugin, resolve_cl_runtime
-    from hive_planner.project_profile import read_project_profile
 
     target = target.resolve()
     resolved_cl_runtime = normalize_cl_runtime(cl_runtime or resolve_cl_runtime(target) or CL_RUNTIME_IDE)
@@ -1299,12 +1450,8 @@ def deploy_agent_handoff_scaffold(
         profile_before = profile_path.read_bytes() if profile_path.is_file() else None
     except OSError:
         profile_before = None
-    existing = read_project_profile(target)
-    apply_agent_handoff_mode(
-        target,
-        AGENT_HANDOFF_UNIFIED,
-        hive_planner_version=existing.hive_planner_version if existing else None,
-    )
+    # Records which Hive Planner last wrote this project's files.
+    apply_agent_handoff_mode(target, AGENT_HANDOFF_UNIFIED, hive_planner_version=__version__)
     from hive_planner.project_profile import set_project_cl_source
 
     if requires_ide_plugin(resolved_cl_runtime):
@@ -1327,6 +1474,10 @@ def deploy_agent_handoff_scaffold(
         _note_refresh_unchanged(refresh_stats)
     else:
         written.append(".hive/project.json")
+        if refresh_changed and profile_before is not None:
+            from hive_planner.vendor_sync import keep_replaced_file
+
+            keep_replaced_file(target, profile_path, refresh_stats, old=profile_before)
     deploy_unified_vendor_artifacts(
         source_paths.root,
         target,
@@ -1348,5 +1499,13 @@ def deploy_agent_handoff_scaffold(
             refresh_changed=refresh_changed,
             refresh_stats=None,
         )
-    _install_bug_hunt_artifacts(target, force=force, written=written, warnings=warnings)
+    _install_bug_hunt_artifacts(
+        target,
+        force=force,
+        written=written,
+        warnings=warnings,
+        refresh_stats=refresh_stats if refresh_changed else None,
+    )
+    if refresh_changed:
+        _refresh_installed_features(target, written=written, warnings=warnings, refresh_stats=refresh_stats)
     return sorted(set(written)), warnings

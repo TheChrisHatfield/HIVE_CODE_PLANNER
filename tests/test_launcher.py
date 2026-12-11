@@ -1872,11 +1872,11 @@ def test_controls_execute_tab_sits_on_loop_header() -> None:
     actions_at = mount.index("actions = tk.Frame")
     assert mount.index("tab_row = tk.Frame") < actions_at
     assert mount.index("loop_row = tk.Frame") < mount.index("tab_row = tk.Frame")
-    assert mount.index('text="Tab"') < actions_at
-    assert mount.index('text="Command"') < mount.index('text="Tab"')
-    tab_pack = mount[mount.index("tab_entry = tk.Entry") : actions_at]
+    assert mount.index('text="Chat"') < actions_at
+    assert mount.index('text="Command"') < mount.index('text="Chat"')
+    tab_pack = mount[mount.index("tab_box = ttk.Combobox") : actions_at]
     assert "expand=True" in tab_pack
-    assert 'relief="solid"' in tab_pack
+    assert 'state="readonly"' in tab_pack
     assert mount.index('"Execute"') > actions_at
     handler = text.split("def _on_controls_execute", 1)[1].split("\n    def ", 1)[0]
     assert "execute_controls" in handler

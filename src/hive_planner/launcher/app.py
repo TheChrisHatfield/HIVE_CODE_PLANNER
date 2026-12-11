@@ -140,6 +140,8 @@ from hive_planner.launcher.theme import (
 )
 from hive_planner.runtime_paths import APP_DISPLAY_NAME
 from hive_planner.launcher import console_win, shell_layout, touch_focus, window_still
+from hive_planner.launcher import responsive
+from hive_planner.launcher import settings_layout as settings_ui
 from hive_planner.launcher.agent_prompt_templates import (
     default_agent_prompt_templates,
     get_agent_prompt_template_by_title,
@@ -197,6 +199,7 @@ def _linked_display_name(path: str) -> str:
 class HivePlannerApp:
     RECENT_LIST_MIN_ROWS = 2
     RECENT_LIST_MAX_ROWS = 4
+    PROJECTS_SPLIT_MIN_TOP = 120
     PROJECTS_SPLIT_MIN_BOTTOM = 200
     PROJECTS_SPLIT_MAX_BOTTOM = 320
     # Interlaced drag paint (lavd-resize-scheduler R5): Home sections split
@@ -931,9 +934,13 @@ class HivePlannerApp:
     def _on_app_close(self) -> None:
         from hive_planner.launcher.agent_control import stop_agent_control
 
-        stop_agent_control(getattr(self, "_agent_control", None))
+        # neither of these may keep the window from closing or the speech models loaded
+        for step in (lambda: stop_agent_control(getattr(self, "_agent_control", None)), self._save_window_state):
+            try:
+                step()
+            except Exception:  # noqa: BLE001 - the app is closing
+                pass
         self._agent_control = None
-        self._save_window_state()
         voice = getattr(self, "voice_controller", None)
         if voice is not None:
             try:
@@ -2067,9 +2074,10 @@ class HivePlannerApp:
         row = tk.Frame(stats, bg=COLORS["card"])
         row.pack(fill="x", padx=12, pady=(0, 12))
         self._status_value_labels = {}
+        cells = []
         for title, value in self._status_items():
             cell = tile(row)
-            cell.pack(side="left", fill="x", expand=True, padx=4)
+            cells.append(cell)
             value_label = tk.Label(
                 cell,
                 text=value,
@@ -2080,6 +2088,7 @@ class HivePlannerApp:
             value_label.pack()
             self._status_value_labels[title] = value_label
             tk.Label(cell, text=title, font=FONT_SUBTITLE, bg=COLORS["secondary"], fg=COLORS["muted"]).pack()
+        responsive.tiles(row, cells)
 
         self._build_home_action_groups(body)
 
@@ -2104,6 +2113,7 @@ class HivePlannerApp:
         self.ci_list.pack(fill="x", padx=12, pady=(0, 12))
         bind_mousewheel(self.ci_list)
         self._populate_ci_list(self._last_ci_report)
+        responsive.wrap_fixed_labels(body)
         self._bind_page_wheel(body, canvas)
         self._restore_home_log_history()
         self._pending_home_log.clear()
@@ -2488,6 +2498,7 @@ class HivePlannerApp:
                 self._on_reset_home_groups,
                 tooltip="Restore the default Home group titles and button order.",
             )
+        responsive.Flow(toolbar)
         self._home_groups_host = tk.Frame(wrap, bg=COLORS["bg"])
         self._home_groups_host.pack(fill="x")
         self._render_home_action_groups()
@@ -2563,6 +2574,7 @@ class HivePlannerApp:
                         lambda aid=str(action_id): self._on_move_home_action(aid, 1),
                         "Move this button right.",
                     )
+            responsive.Flow(row, gap=4)
 
     @staticmethod
     def _home_chrome_button(parent: tk.Misc, text: str, command, tooltip: str) -> tk.Button:
@@ -2790,14 +2802,14 @@ class HivePlannerApp:
 
         self._pager_card = self._pager_panel_for().build_controls(body)  # pager_system R110
         self._sync_controls_for_active()
+        responsive.wrap_fixed_labels(body)
         self._bind_page_wheel(body, canvas)
 
     def _pager_root(self) -> Path | None:
-        """The active project folder for the pager cards, or None when none is linked."""
-        if not self.config.active_project:
-            return None
-        root = Path(self.config.active_project)
-        return root if root.is_dir() else None
+        """The active project folder for the pager cards, or None when none is linked. A linked workspace
+        file means its folder, the same one Run and Execute use."""
+        root = self._codespec_project_root()
+        return root if root is not None and root.is_dir() else None
 
     def _pager_panel_for(self):
         from hive_planner.launcher.pager_panel import PagerPanel
@@ -2840,6 +2852,7 @@ class HivePlannerApp:
             "loop": tk.StringVar(value="CodeSpec"),
             "command": tk.StringVar(value="Status"),
             "tab_name": tk.StringVar(value=""),
+            "tab_session": tk.StringVar(value=""),
             "execute_outcome": tk.StringVar(value=""),
             "bug_iterations": tk.StringVar(value=str(DEFAULT_ITERATIONS)),
             "bug_pause": tk.StringVar(value=str(DEFAULT_PAUSE_SECONDS)),
@@ -2912,7 +2925,8 @@ class HivePlannerApp:
             lambda current=inst: self._on_toggle_controls_collapse(current),
             tooltip="Fold or unfold the settings. Loop, Command, the tab name, Run, and Execute stay visible.",
         )
-        tk.Label(loop_row, text="Loop", width=10, anchor="w", bg=COLORS["card"], fg=COLORS["fg"], font=FONT).pack(side="left")
+        loop_label = tk.Label(loop_row, text="Loop", width=10, anchor="w", bg=COLORS["card"], fg=COLORS["fg"], font=FONT)
+        loop_label.pack(side="left")
         loop_box = ttk.Combobox(
             loop_row,
             textvariable=inst["loop"],
@@ -2935,7 +2949,8 @@ class HivePlannerApp:
             "<FocusOut>",
             lambda _event, current=inst: self._on_controls_instance_loop_changed(current),
         )
-        tk.Label(loop_row, text="Command", width=10, anchor="w", bg=COLORS["card"], fg=COLORS["fg"], font=FONT).pack(side="left")
+        command_label = tk.Label(loop_row, text="Command", width=10, anchor="w", bg=COLORS["card"], fg=COLORS["fg"], font=FONT)
+        command_label.pack(side="left")
         command_box = ttk.Combobox(
             loop_row,
             textvariable=inst["command"],
@@ -2953,12 +2968,17 @@ class HivePlannerApp:
             "<<ComboboxSelected>>",
             lambda _event, current=inst: self._refresh_controls_choice_tips(current),
         )
+        responsive.Flow(
+            loop_row,
+            together=[(inst["collapse_btn"], loop_label, loop_box), (command_label, command_box)],
+            stretch=[command_box],
+        )
         tab_row = tk.Frame(header, bg=COLORS["card"])
         tab_row.pack(fill="x", pady=(4, 0))
         inst["tab_row"] = tab_row
         tab_label = tk.Label(
             tab_row,
-            text="Tab",
+            text="Chat",
             width=6,
             anchor="w",
             bg=COLORS["card"],
@@ -2966,29 +2986,29 @@ class HivePlannerApp:
             font=FONT,
         )
         tab_label.pack(side="left")
-        attach_hover_tooltip(
-            tab_label,
-            "Exact IDE chat title for this project. Blank is not found. Spaces around the name are ignored.",
-        )
+        tip = ("Where Execute sends. Chats open in this project are listed by tab title. For another editor, "
+               "pick one of the New chat entries, or copy the command.")
+        attach_hover_tooltip(tab_label, tip)
         if "tab_name" not in inst:
             inst["tab_name"] = tk.StringVar(value="")
-        tab_entry = tk.Entry(
+        if "tab_session" not in inst:
+            inst["tab_session"] = tk.StringVar(value="")
+        tab_box = ttk.Combobox(
             tab_row,
             textvariable=inst["tab_name"],
+            state="readonly",
             width=22,
-            bg=COLORS["card"],
-            fg=COLORS["fg"],
-            insertbackground=COLORS["fg"],
-            relief="solid",
-            bd=1,
-            font=FONT,
+            postcommand=lambda current=inst: self._refresh_controls_chats(current),
         )
-        tab_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
-        inst["tab_entry"] = tab_entry
-        attach_hover_tooltip(
-            tab_entry,
-            "Exact IDE chat title for this project. Blank is not found. Spaces around the name are ignored.",
+        tab_box.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        tab_box.bind(
+            "<<ComboboxSelected>>",
+            lambda _event, current=inst: self._on_controls_chat_picked(current),
         )
+        inst["tab_box"] = tab_box
+        attach_combobox_tooltip(tab_box, tip)
+        responsive.Flow(tab_row, together=[(tab_label, tab_box)], stretch=[tab_box])
+        self._refresh_controls_chats(inst)
         actions = tk.Frame(frame, bg=COLORS["card"])
         actions.pack(fill="x", padx=8, pady=(4, 0))
         inst["remove_btn"] = secondary_button(
@@ -3007,17 +3027,22 @@ class HivePlannerApp:
             actions,
             "Execute",
             lambda current=inst: self._on_controls_execute(current),
-            tooltip="Send this loop's start phrase into the named chat. The command above does not change the phrase.",
+            tooltip="Send this loop's start phrase to the chat picked above. The command above does not change the phrase.",
         )
         if "execute_outcome" not in inst:
             inst["execute_outcome"] = tk.StringVar(value="")
-        tk.Label(
+        outcome_label = tk.Label(
             actions,
             textvariable=inst["execute_outcome"],
             bg=COLORS["card"],
             fg=COLORS["fg"],
             font=FONT,
-        ).pack(side="left", padx=(8, 0))
+            anchor="w",
+            justify="left",
+        )
+        outcome_label.pack(side="left", padx=(8, 0))
+        responsive.wrap_to_width(outcome_label)
+        responsive.Flow(actions, stretch=[outcome_label], stretch_min=130)  # no narrower than the text wraps to
         if "last" not in inst:
             inst["last"] = tk.StringVar(value="")
         last_label = tk.Label(
@@ -3031,6 +3056,8 @@ class HivePlannerApp:
         )
         last_label.pack(anchor="w", fill="x", padx=12, pady=(4, 0))
         inst["last_label"] = last_label
+        last_label.configure(anchor="w")
+        responsive.wrap_to_width(last_label)
         inst["steps"] = tk.StringVar(value="")
         steps_label = tk.Label(
             frame,
@@ -3042,6 +3069,7 @@ class HivePlannerApp:
             font=FONT,
         )
         inst["steps_label"] = steps_label
+        responsive.wrap_to_width(steps_label)
 
         settings = tk.Frame(frame, bg=COLORS["card"])
         settings.pack(fill="x", padx=4, pady=(0, 8))
@@ -3416,9 +3444,90 @@ class HivePlannerApp:
             return f"Type \"{phrase}\" in the chat yourself."
         return f"\"{phrase}\" is copied: paste it into the chat and press Enter."
 
+    @staticmethod
+    def controls_chat_choices(chats: list[dict]) -> dict[str, str]:
+        """Chat list label -> session id. The label is the tab title; repeated titles add the agent id."""
+        titles = [c.get("title") or c.get("name") or c["id"] for c in chats]
+        choices: dict[str, str] = {}
+        for chat, title in zip(chats, titles):
+            label = title if titles.count(title) == 1 else f"{title} ({chat['id']})"
+            HivePlannerApp.add_chat_choice(choices, label, chat["session"])
+        return choices
+
+    @staticmethod
+    def add_chat_choice(choices: dict[str, str], label: str, target: str) -> None:
+        """Add an entry without replacing another: a chat's title is free text and can match any label."""
+        unique, number = label, 1
+        while unique in choices:
+            number += 1
+            unique = f"{label} [{number}]"
+        choices[unique] = target
+
+    def _refresh_controls_chats(self, inst: dict) -> None:
+        """Fill the Chat list: the chats open in the active project right now, other agents on its pager,
+        then the fallbacks for editors whose chats cannot be written into."""
+        from hive_planner import pager, pager_onboard
+        from hive_planner.launcher import ide_targets
+        from hive_planner.launcher.claude_chat_delivery import other_agents
+
+        box = inst.get("tab_box")
+        if box is None:
+            return
+        repo = self._codespec_project_root()
+        try:
+            chats = pager_onboard.open_chats(repo) if repo is not None else []
+        except (pager.PagerError, OSError) as exc:
+            chats = []
+            self._write_block_last(f"Cannot list chats: {exc}", inst)
+        choices = self.controls_chat_choices(chats)
+        if repo is not None:
+            try:
+                extra = other_agents(repo)
+            except (pager.PagerError, OSError):
+                extra = {}  # the chat listing above has already said what is wrong with the pager
+            for label, target in {**extra, **ide_targets.choices()}.items():
+                self.add_chat_choice(choices, label, target)
+        inst["tab_choices"] = choices
+        try:
+            box.configure(values=list(choices))
+            picked = inst["tab_session"].get()
+            label = next((text for text, session in choices.items() if session == picked), None)
+            if label is not None:
+                inst["tab_name"].set(label)  # the tab may have been renamed since it was picked
+            elif picked:
+                # the picked chat is gone: show nothing, so a new chat with the same title does not look picked
+                inst["tab_name"].set("")
+        except tk.TclError:
+            pass
+
+    def _on_controls_chat_picked(self, inst: dict) -> None:
+        inst["tab_session"].set(inst.get("tab_choices", {}).get(inst["tab_name"].get(), ""))
+
+    def _offer_execute_hooks(self, inst: dict, repo: Path) -> bool:
+        """A chat can only be woken when the project has the pager hooks. Offer to add them."""
+        from hive_planner import pager, pager_onboard
+
+        if pager_onboard.hooks_installed(repo):
+            return True
+        if not messagebox.askyesno(
+            "Let HIVE wake chats?",
+            "To send a command into a chat, this project needs the pager's chat hooks "
+            "(added to .claude/settings.local.json).\n\nInstall them now? "
+            "Chats that are already open must be closed and opened again once.",
+            parent=self.root,
+        ):
+            self._show_execute_outcome(inst, "refused", "The pager hooks are not installed, so nothing was sent.")
+            return False
+        try:
+            pager_onboard.install_hooks(repo)
+        except (pager.PagerError, OSError) as exc:
+            self._show_execute_outcome(inst, "failed", str(exc))
+            return False
+        return True
+
     def _on_controls_execute(self, inst: dict) -> None:
         from hive_planner.launcher.chat_target import EXECUTE_PHRASES, execute_controls
-        from hive_planner.launcher.cursor_chat_delivery import CursorChatTarget
+        from hive_planner.launcher.claude_chat_delivery import ClaudeChatTarget
         from hive_planner.launcher.service import linked_install_directory
 
         if inst.get("_executing"):
@@ -3435,32 +3544,53 @@ class HivePlannerApp:
         except (tk.TclError, KeyError, AttributeError, TypeError):
             loop = ""
         try:
-            tab = inst.get("tab_name")
-            name = str(tab.get()) if tab is not None else ""
+            picked = inst.get("tab_session")
+            session = str(picked.get()) if picked is not None else ""
         except (tk.TclError, AttributeError, TypeError):
-            name = ""
+            session = ""
         if error or repo is None:
             self._show_execute_outcome(inst, "failed", str(error or ""))
             return
-        adapter = CursorChatTarget()
-        inst["_executing"] = True
-        self._show_execute_outcome(inst, "sending")
+        # only a Claude Code chat needs the hooks; the other entries hold a colon
+        if session and ":" not in session and not self._offer_execute_hooks(inst, repo):
+            return
+        origin = self._active_link_key()
 
-        def work() -> dict:
-            # Waits up to 10 s for the IDE, so it runs off the window's thread.
-            try:
-                return {"outcome": execute_controls(loop, name, repo, adapter)}
-            finally:
-                inst["_executing"] = False
+        def send(anyway: bool) -> None:
+            adapter = ClaudeChatTarget(anyway=anyway)
+            inst["_executing"] = True
+            self._show_execute_outcome(inst, "sending")
 
-        def done(result: dict) -> None:
-            outcome = str(result.get("outcome") or "failed")
-            detail = adapter.reason or str(result.get("error") or "")
-            if outcome == "failed" and loop in EXECUTE_PHRASES:
-                detail = f"{detail} {self._copy_execute_phrase(EXECUTE_PHRASES[loop])}".strip()
-            self._show_execute_outcome(inst, outcome, detail)
+            def work() -> dict:
+                # Reads chat logs and waits for pager file locks, so it runs off the window's thread.
+                try:
+                    return {"outcome": execute_controls(loop, session, repo, adapter)}
+                finally:
+                    inst["_executing"] = False
 
-        self._run_bg(work, done)
+            def done(result: dict) -> None:
+                if origin != self._active_link_key():
+                    return  # the block now shows another project
+                outcome = str(result.get("outcome") or "failed")
+                detail = adapter.reason or str(result.get("error") or "")
+                fallback = adapter.clipboard or EXECUTE_PHRASES.get(loop, "")
+                if outcome in ("copied", "failed") and fallback:
+                    said = self._copy_execute_phrase(fallback)  # says so if copying failed
+                    detail = said if outcome == "copied" else f"{detail} {said}".strip()
+                elif outcome == "opened":
+                    self._copy_execute_phrase(adapter.clipboard)  # in case the new chat did not appear
+                self._show_execute_outcome(inst, outcome, detail)
+                if adapter.loop_running and messagebox.askyesno(
+                    "Send anyway?",
+                    f"{adapter.reason}\n\nIf no chat is working on it any more, you can send it again. "
+                    "Send it to the picked chat anyway?",
+                    parent=self.root,
+                ):
+                    send(True)
+
+            self._run_bg(work, done)
+
+        send(False)
 
     def _on_controls_instance_run(self, inst: dict) -> None:
         self._alias_primary_controls_instance(inst)
@@ -3545,6 +3675,13 @@ class HivePlannerApp:
                     shown.set("")
                 except tk.TclError:
                     pass
+            if inst.get("tab_box") is not None:  # the picked chat belongs to the project just left
+                try:
+                    inst["tab_name"].set("")
+                    inst["tab_session"].set("")
+                except (tk.TclError, KeyError):
+                    pass
+                self._refresh_controls_chats(inst)
 
     def _sync_controls_command_choices(self, inst: dict | None = None) -> None:
         if inst is None:
@@ -3745,8 +3882,9 @@ class HivePlannerApp:
         self._projects_split_placing = False
         top_pane = tk.Frame(split, bg=COLORS["bg"])
         bottom_pane = tk.Frame(split, bg=COLORS["bg"])
-        split.add(top_pane, minsize=120, stretch="always")
+        split.add(top_pane, minsize=self.PROJECTS_SPLIT_MIN_TOP, stretch="always")
         split.add(bottom_pane, minsize=self.PROJECTS_SPLIT_MIN_BOTTOM, stretch="always")
+        self._projects_panes = (top_pane, bottom_pane)
         split.bind("<Configure>", self._place_projects_split_once)
         top_body, projects_top_canvas = self._scrollable_tab(top_pane)
         self._projects_top_canvas = projects_top_canvas
@@ -3759,13 +3897,10 @@ class HivePlannerApp:
 
         top_row = tk.Frame(top_body, bg=COLORS["bg"])
         top_row.pack(fill="x")
-        top_row.columnconfigure(0, weight=1)
-        top_row.columnconfigure(1, weight=1)
 
         hub_host = tk.Frame(top_row, bg=COLORS["bg"])
-        hub_host.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
         form_host = tk.Frame(top_row, bg=COLORS["bg"])
-        form_host.grid(row=0, column=1, sticky="nsew")
+        responsive.side_by_side(top_row, hub_host, form_host)
 
         hub = card(hub_host)
         hub.pack(fill="both", expand=True)
@@ -3808,6 +3943,7 @@ class HivePlannerApp:
             self._on_link_workspace,
             tooltip="Connect a folder you already use in your IDE to Hive Planner.",
         )
+        responsive.Flow(hub_actions)
 
         form = card(form_host)
         card_title(form, "New project")
@@ -3976,139 +4112,117 @@ class HivePlannerApp:
             self._on_delete_profile,
             tooltip="Remove Hive planning files from the selected folder (use with care).",
         )
+        responsive.Flow(btn_row2)
+        responsive.wrap_fixed_labels(recent_card)
 
     def _build_settings_tab(self, parent: tk.Frame) -> None:
-        body, canvas = self._scrollable_tab(parent)
-        form = card(body)
-        card_title(form, "Configuration")
+        """Settings: a category list on the left, one page of related settings on the right."""
         self.cfg_hive = tk.StringVar(value=str(self.config.normalized_hive_root()))
         self.cfg_python = tk.StringVar(value=self.config.python_executable)
         self.cfg_cursor = tk.StringVar(value=self.config.cursor_executable)
         self.cfg_profile = tk.StringVar(value=self.config.default_profile)
         self.cfg_agent_handoff = tk.StringVar(value=self.config.default_agent_handoff)
+        nav = tk.Frame(parent, bg=COLORS["bg"])  # as wide as its longest category
+        nav.pack(side="left", fill="y", padx=(settings_ui.px(parent, 8), settings_ui.px(parent, 8)))
+        content = tk.Frame(parent, bg=COLORS["bg"])
+        content.pack(side="left", fill="both", expand=True)
+        body, canvas = self._scrollable_tab(content)
+        pages = settings_ui.SettingsPages(nav, body, canvas, on_show=self._on_settings_page)
+        self._settings_pages = pages
+
+        self._build_general_settings(
+            pages.add("general", "General", "General", "Where Hive Planner and your tools are on this computer.")
+        )
+        self._build_project_settings(
+            pages.add("projects", "Projects", "Projects", "What new projects start with, and how Home is laid out.")
+        )
+        self._build_display_settings(
+            pages.add("display", "Display", "Display and touch", "Changes on this page apply at once.")
+        )
+        pager_page = pages.add(
+            "pager", "Pager", "Pager", "How agent chats in the active project join and message each other."
+        )
+        self._pager_panel_for().build_settings(pager_page)  # pager_system R110: the active project's pager options
+        self._build_agent_settings(
+            pages.add("agents", "Agent access", "Agent access", "Let AI agents operate Hive Planner.")
+        )
+        self._build_voice_settings(
+            pages.add("voice", "Voice", "Voice", "Speech settings for the active project.")
+        )
+        self._bind_page_wheel(body, canvas)
+        pages.follow_focus()
+        # A rebuilt dashboard (touch sizes changed) comes back to the page that was open.
+        pages.show(getattr(self, "_settings_section", "general"))
+
+    def _on_settings_page(self, key: str) -> None:
+        self._settings_section = key
+        if key == "pager":  # hidden cards are not refreshed, so catch up as it appears
+            panel = getattr(self, "_pager_panel", None)
+            if panel is not None:
+                panel.refresh()
+
+    def _setting_path(
+        self, form, label: str, variable: tk.StringVar, button: str, command, help_text: str, button_tip: str
+    ) -> None:
+        """A path or command: a wide text box with its picker button beside it."""
+        _name, controls = form.field(label)
+        picker = secondary_button(controls, button, command, tooltip=button_tip)
+        picker.pack_configure(side="right", padx=(8, 0))
+        tk.Entry(
+            controls, textvariable=variable, font=FONT, bg=COLORS["card"], fg=COLORS["fg"], **ENTRY_LOOK
+        ).pack(side="left", fill="x", expand=True)
+        form.help(help_text)
+
+    def _build_general_settings(self, page: tk.Frame) -> None:
         portable = self.setup.portable_mode
+        tools = settings_ui.section(
+            page, "Paths and tools", "Hive finds most of these itself. Change one if something is not found."
+        )
         if portable:
-            portable_card = card(body)
-            card_title(portable_card, "Portable runtime")
             bundle_status = self.setup.unified_handoff_detail or "unknown"
-            tk.Label(
-                portable_card,
-                text=f"App folder:\n{self.setup.hive_root}\n\n"
-                f"Unified handoff bundle: {bundle_status}",
-                justify="left",
-                wraplength=760,
-                bg=COLORS["card"],
-                fg=COLORS["muted"],
-                font=FONT,
-            ).pack(anchor="w", padx=12, pady=(0, 12))
-        else:
-            self._field(
+            settings_ui.text(
+                tools,
+                f"App folder: {self.setup.hive_root}\nUnified handoff bundle: {bundle_status}",
+                muted=False,
+            ).pack(fill="x", pady=(0, 8))
+        form = settings_ui.Form(tools)
+        if not portable:
+            self._setting_path(
                 form,
-                "Hive planner root",
+                "Hive folder",
                 self.cfg_hive,
-                browse=True,
-                tooltip="Folder where Hive Planner is installed (contains pyproject.toml).",
-                browse_tooltip="Browse to the Hive Planner install folder.",
+                "Browse…",
+                lambda: self._browse_into(self.cfg_hive),
+                "The folder Hive Planner is installed in.",
+                "Browse to the Hive Planner install folder.",
             )
-            self._field(
+            self._setting_path(
                 form,
                 "Python command",
                 self.cfg_python,
-                scan_python=True,
-                tooltip="Command that runs Python for Hive (for example py -3.11).",
-                scan_tooltip="Search this computer for Python 3.11 or newer.",
+                "Scan…",
+                lambda: self._on_scan_python(self.cfg_python),
+                "The command that runs Python 3.11 or newer, for example py -3.11.",
+                "Search this computer for Python 3.11 or newer.",
             )
-        self._field(
+        self._setting_path(
             form,
-            "IDE executable",
+            "IDE program",
             self.cfg_cursor,
-            browse_exe=True,
-            tooltip="Path to your IDE's program file. Leave blank and Hive will try to find it automatically.",
-            browse_tooltip="Browse to your IDE's program file if automatic detection fails.",
+            "Browse…",
+            lambda: self._browse_exe_into(self.cfg_cursor),
+            "Your code editor. Leave blank and Hive finds it automatically.",
+            "Browse to your IDE's program file if automatic detection fails.",
         )
-        profile_row = tk.Frame(form, bg=COLORS["card"])
-        profile_row.pack(fill="x", padx=12, pady=4)
-        profile_label = tk.Label(
-            profile_row,
-            text="Default profile",
-            width=14,
-            anchor="w",
-            bg=COLORS["card"],
-            fg=COLORS["fg"],
-            font=FONT,
-        )
-        profile_label.pack(side="left")
-        attach_hover_tooltip(
-            profile_label,
-            "Full = richer planning templates for new projects. Minimal = lighter, faster setup.",
-        )
-        profile_combo = ttk.Combobox(
-            profile_row,
-            textvariable=self.cfg_profile,
-            values=["full", "minimal"],
-            state="readonly",
-            width=8,
-        )
-        profile_combo.pack(side="left", fill="x", expand=True)
-        attach_combobox_tooltip(
-            profile_combo,
-            "Default template size when you create a new linked project.",
-        )
-        handoff_row = tk.Frame(form, bg=COLORS["card"])
-        handoff_row.pack(fill="x", padx=12, pady=4)
-        handoff_label = tk.Label(
-            handoff_row,
-            text="Default handoff",
-            width=14,
-            anchor="w",
-            bg=COLORS["card"],
-            fg=COLORS["fg"],
-            font=FONT,
-        )
-        handoff_label.pack(side="left")
-        attach_hover_tooltip(
-            handoff_label,
-            "Unified = install AI planning and memory tools with new projects. Off = skip that step.",
-        )
-        handoff_combo = ttk.Combobox(
-            handoff_row,
-            textvariable=self.cfg_agent_handoff,
-            values=["unified", "off"],
-            state="readonly",
-            width=8,
-        )
-        handoff_combo.pack(side="left", fill="x", expand=True)
-        attach_combobox_tooltip(
-            handoff_combo,
-            "Default agent tool setup for new projects and when bootstrapping a workspace.",
-        )
-        arrange_row = tk.Frame(form, bg=COLORS["card"])
-        arrange_row.pack(fill="x", padx=12, pady=(8, 0))
-        self.cfg_home_arrange = tk.BooleanVar(value=bool(self.config.home_arrange_enabled))
-        arrange_cb = tk.Checkbutton(
-            arrange_row,
-            text="Arrange Home groups (move buttons, edit titles)",
-            variable=self.cfg_home_arrange,
-            bg=COLORS["card"],
-            fg=COLORS["fg"],
-            activebackground=COLORS["card"],
-            font=FONT,
-        )
-        arrange_cb.pack(anchor="w")
-        attach_hover_tooltip(
-            arrange_cb,
-            "When on, Home shows arrows to move groups and buttons, and group titles can be edited.",
-        )
-        btn_row = tk.Frame(form, bg=COLORS["card"])
-        btn_row.pack(fill="x", padx=12, pady=(8, 12))
+        buttons = settings_ui.actions(tools)
         primary_button(
-            btn_row,
-            "Save settings",
+            buttons,
+            "Save changes",
             self._on_save_settings,
-            tooltip="Save these paths and defaults for next time you open Hive Planner.",
+            tooltip="Save these paths for next time you open Hive Planner.",
         )
         secondary_button(
-            btn_row,
+            buttons,
             "Verify install" if portable else "Install / update Hive",
             self._on_install,
             tooltip=(
@@ -4117,64 +4231,101 @@ class HivePlannerApp:
                 else "Install or update Hive Planner from the folder above."
             ),
         )
+
+        care = settings_ui.section(page, "Troubleshooting")
+        form = settings_ui.Form(care)
+        _name, controls = form.field("Setup wizard")
         secondary_button(
-            btn_row,
+            controls,
             "Reset onboarding",
             self._on_reset_onboarding,
             tooltip="Show the welcome setup wizard again. Your links and saved settings are kept.",
         )
+        form.help("Runs the welcome setup again. Your links and saved settings are kept.")
         if console_win.console_available():
+            _name, controls = form.field("Console")
             self.console_btn = secondary_button(
-                btn_row,
+                controls,
                 "Show console",
                 self._on_toggle_console,
-                tooltip="Show or hide an extra window with technical log messages (for troubleshooting).",
+                tooltip="Show or hide an extra window with technical log messages.",
             )
             if console_win.is_console_visible():
                 self.console_btn.config(text="Hide console")
+            form.help("A separate window with technical log messages.")
 
-        self._pager_panel_for().build_settings(body)  # pager_system R110: the active project's pager options
+    def _build_project_settings(self, page: tk.Frame) -> None:
+        defaults = settings_ui.section(page, "New projects", "Used when you create or set up a project.")
+        form = settings_ui.Form(defaults)
+        _name, controls = form.field("Template size")
+        profile_combo = ttk.Combobox(
+            controls, textvariable=self.cfg_profile, values=["full", "minimal"], state="readonly", width=18
+        )
+        profile_combo.pack(side="left")
+        attach_combobox_tooltip(profile_combo, "Default template size when you create a new linked project.")
+        form.help("full: richer planning templates.  minimal: lighter, faster setup.")
+        _name, controls = form.field("AI agent tools")
+        handoff_combo = ttk.Combobox(
+            controls, textvariable=self.cfg_agent_handoff, values=["unified", "off"], state="readonly", width=18
+        )
+        handoff_combo.pack(side="left")
+        attach_combobox_tooltip(
+            handoff_combo, "Default agent tool setup for new projects and when bootstrapping a workspace."
+        )
+        form.help("unified: add the AI planning and memory tools to each new project.  off: skip them.")
 
-        display = card(body)
-        card_title(display, "Display")
+        form.heading("Home screen")
+        self.cfg_home_arrange = tk.BooleanVar(value=bool(self.config.home_arrange_enabled))
+        _name, controls = form.field("Layout")
+        settings_ui.option(controls, tk.Checkbutton, "Arrange Home groups", variable=self.cfg_home_arrange)
+        form.help("Shows arrows on Home to move groups and buttons, and lets you rename the groups.")
+        buttons = settings_ui.actions(defaults)
+        primary_button(
+            buttons,
+            "Save changes",
+            self._on_save_settings,
+            tooltip="Save these defaults for next time you open Hive Planner.",
+        )
+
+    def _build_display_settings(self, page: tk.Frame) -> None:
+        display = settings_ui.section(page, "Touch screen")
+        form = settings_ui.Form(display)
         # Touch input (R17). Automatic follows the touch screen; On works whatever Windows reports, so a
         # touch screen reached through Miracast still gets the touch sizes; Off keeps the mouse sizes.
         self.cfg_touch_choice = tk.StringVar(value=touch_choice_of(self.config))
-        touch_title = tk.Label(display, text="Touch input", bg=COLORS["card"], fg=COLORS["fg"], font=FONT)
-        touch_title.pack(anchor="w", padx=12)
+        touch_title, controls = form.field("Touch input")
+        touch_title.grid_configure(sticky="nw")
         detected = "yes" if touch_screen_present() else "no"
         for value, label in (
             ("auto", f"Automatic (this PC reports a touch screen: {detected})"),
-            ("on", "On (always: larger buttons and tabs, drag to scroll)"),
-            ("off", "Off (mouse sizes)"),
+            ("on", "On: larger buttons and tabs, drag to scroll"),
+            ("off", "Off: mouse sizes"),
         ):
-            tk.Radiobutton(
-                display,
-                text=label,
+            settings_ui.option(
+                controls,
+                tk.Radiobutton,
+                label,
                 value=value,
                 variable=self.cfg_touch_choice,
                 command=self._on_touch_choice,
-                bg=COLORS["card"],
-                fg=COLORS["fg"],
-                activebackground=COLORS["card"],
-                font=FONT,
-            ).pack(anchor="w", padx=12)
+            )
+        form.help("Choose On for a touch screen reached through Miracast or a remote display.")
+        attach_hover_tooltip(touch_title, "For a touch screen. Applies at once and is saved. No restart needed.")
+
         # Keep mouse focus (R18): a tap does not make this window active or move the mouse pointer.
         self.cfg_touch_keep_focus = tk.BooleanVar(value=bool(self.config.touch_keep_focus))
-        keep_text = "Keep the mouse where it is when I tap the touch screen"
+        _name, controls = form.field("Mouse pointer")
+        keep_text = "Stay put when I tap the touch screen"
         if not touch_focus.supported():
             keep_text += " (Windows only)"
-        keep_check = tk.Checkbutton(
-            display,
-            text=keep_text,
+        keep_check = settings_ui.option(
+            controls,
+            tk.Checkbutton,
+            keep_text,
             variable=self.cfg_touch_keep_focus,
             command=self._on_keep_focus_toggle,
-            bg=COLORS["card"],
-            fg=COLORS["fg"],
-            activebackground=COLORS["card"],
-            font=FONT,
         )
-        keep_check.pack(anchor="w", padx=12, pady=(4, 0))
+        form.help("A tap does not take the mouse away from the window you are working in.")
         attach_hover_tooltip(
             keep_check,
             "Tap the touch screen without making Hive the active window. The mouse pointer goes back to where "
@@ -4182,93 +4333,79 @@ class HivePlannerApp:
             "A tap in a text box makes Hive active for typing; a tap elsewhere in Hive gives the mouse focus "
             "back to the window you were using. Applies at once and is saved.",
         )
-        tk.Label(display, text="Use On for a touch screen through Miracast or a remote display.", bg=COLORS["card"], fg=COLORS["muted"], font=FONT).pack(anchor="w", padx=12, pady=(0, 12))
-        attach_hover_tooltip(
-            touch_title,
-            "For a touch screen. Applies at once and is saved. No restart needed.",
-        )
 
-        mcp = card(body)
-        card_title(mcp, "Agent MCP (control Hive Planner)")
-        tk.Label(
-            mcp,
-            text=(
-                "Any MCP agent can call this Hive Planner "
-                "(health check, loops, map sync). Enable writes a hive-planner server into "
-                "the active project's IDE MCP settings. Status lists every server in that file "
-                "(on/off and command or URL; env values are never shown). Copy launch command "
-                "for any other agent. Reload MCP in that agent after you add it."
-            ),
-            wraplength=760,
-            justify="left",
-            bg=COLORS["card"],
-            fg=COLORS["muted"],
-            font=FONT,
-        ).pack(anchor="w", padx=12, pady=(0, 8))
-        self.mcp_status_label = tk.Label(
-            mcp,
-            text="",
-            wraplength=760,
-            justify="left",
-            bg=COLORS["card"],
-            fg=COLORS["fg"],
-            font=FONT,
+    def _build_agent_settings(self, page: tk.Frame) -> None:
+        mcp = settings_ui.section(
+            page,
+            "Agent MCP (control Hive Planner)",
+            "An AI agent that speaks MCP can run health checks, loops and map sync for you.",
         )
-        self.mcp_status_label.pack(anchor="w", padx=12, pady=(0, 8))
-        mcp_row = tk.Frame(mcp, bg=COLORS["card"])
-        mcp_row.pack(fill="x", padx=12, pady=(0, 12))
+        status = tk.Frame(mcp, bg=COLORS["secondary"])
+        status.pack(fill="x")
+        self.mcp_status_label = settings_ui.text(status, muted=False, bg=COLORS["secondary"])
+        self.mcp_status_label.pack(fill="x", padx=12, pady=10)
+        settings_ui.text(
+            mcp,
+            "Enable adds Hive Planner to the active project's IDE MCP settings. For any other agent, use "
+            "Copy launch command. Reload MCP in that agent afterwards.",
+        ).pack(fill="x", pady=(8, 0))
+        buttons = settings_ui.actions(mcp)
         primary_button(
-            mcp_row,
+            buttons,
             "Enable",
             self._on_enable_hive_mcp,
             tooltip="Let an MCP agent call this Hive Planner. Enable writes hive-planner into the active project's IDE MCP settings.",
         )
         secondary_button(
-            mcp_row,
+            buttons,
             "Disable",
             self._on_disable_hive_mcp,
             tooltip="Stop the agent MCP entry in the active project's IDE MCP settings.",
         )
         secondary_button(
-            mcp_row,
+            buttons,
             "Copy launch command",
             self._on_copy_hive_mcp_command,
             tooltip="Copy the stdio command any MCP agent uses to start Hive Planner.",
         )
         self._sync_mcp_status_for_active()
 
-        # T042 slice 5 settings: read-only view of the Voice Bot config (no writes here).
-        voice_card = card(body)
-        card_title(voice_card, "HIVE Voice Bot")
-        self.voice_card_label = tk.Label(
-            voice_card,
-            text=self._voice_bot_card_text(),
-            wraplength=760,
-            justify="left",
+    def _setting_value(
+        self, form, label: str, variable: tk.StringVar, save, help_text: str, *, width: int = 0, secret: bool = False
+    ) -> None:
+        """A typed value with its own Save button (Enter saves too)."""
+        _name, controls = form.field(label)
+        if not width:  # a wide box: the button is placed first so it is never squeezed out
+            secondary_button(controls, "Save", save).pack_configure(side="right", padx=(8, 0))
+        entry = tk.Entry(
+            controls,
+            textvariable=variable,
+            width=width or 20,
+            show="*" if secret else "",
+            font=FONT,
             bg=COLORS["card"],
             fg=COLORS["fg"],
-            font=FONT,
+            **ENTRY_LOOK,
         )
-        self.voice_card_label.pack(anchor="w", padx=12, pady=(0, 12))
+        entry.pack(side="left", fill="x", expand=not width)
+        entry.bind("<Return>", lambda _e: save())
+        if width:
+            secondary_button(controls, "Save", save).pack_configure(padx=(8, 0))
+        form.help(help_text)
 
+    def _build_voice_settings(self, page: tk.Frame) -> None:
+        voice_card = settings_ui.section(page, "HIVE Voice Bot", "A change here is saved as soon as you pick it.")
+        form = settings_ui.Form(voice_card)
         # T042c: microphone dropdown. Blank = null. Starts from the saved config input_device.
         current_mic = self.voice_controller.status()["input_device"] or ""
-        mic_row = tk.Frame(voice_card, bg=COLORS["card"])
-        mic_row.pack(anchor="w", padx=12, pady=(0, 12))
-        tk.Label(
-            mic_row,
-            text="Microphone (input_device):",
-            bg=COLORS["card"],
-            fg=COLORS["fg"],
-            font=FONT,
-        ).pack(side="left", padx=(0, 8))
+        _name, controls = form.field("Microphone")
         self.voice_input_device_var = tk.StringVar(value=current_mic)
         self._voice_input_device_names = list_input_devices()
         self.voice_input_device_box = ttk.Combobox(
-            mic_row,
+            controls,
             textvariable=self.voice_input_device_var,
             values=self._voice_input_device_choices(current_mic),
-            width=32,
+            width=46,
         )
         self.voice_input_device_box.pack(side="left")
 
@@ -4277,106 +4414,93 @@ class HivePlannerApp:
 
         self.voice_input_device_box.bind("<<ComboboxSelected>>", _save_voice_input_device)
         self.voice_input_device_box.bind("<Return>", _save_voice_input_device)
+        form.help("Leave blank to turn the microphone off.")
 
         # GPU dropdown for the local Moshi server. Detected via nvidia-smi; "default" = CUDA device 0.
-        gpu_row = tk.Frame(voice_card, bg=COLORS["card"])
-        gpu_row.pack(anchor="w", padx=12, pady=(0, 12))
-        tk.Label(
-            gpu_row,
-            text="Speech GPU (gpu_index):",
-            bg=COLORS["card"],
-            fg=COLORS["fg"],
-            font=FONT,
-        ).pack(side="left", padx=(0, 8))
+        _name, controls = form.field("Speech GPU")
         self._voice_gpus = list_gpus()
         self.voice_gpu_var = tk.StringVar(value=self._voice_gpu_label(self.voice_controller.status()["gpu_index"]))
         self.voice_gpu_box = ttk.Combobox(
-            gpu_row,
+            controls,
             textvariable=self.voice_gpu_var,
             values=self._voice_gpu_choices(),
-            width=48,
+            width=46,
             state="readonly",
         )
         self.voice_gpu_box.pack(side="left")
         self.voice_gpu_box.bind("<<ComboboxSelected>>", lambda _e: self._on_voice_gpu_selected(self.voice_gpu_var.get()))
+        form.help("The graphics card that runs speech.")
 
         # Editable MCP allow-list (JSON object) and Moshi-RAG env (JSON object). Both go through the
         # controller's validated save. The RAG env starts blank: its values are secrets and are never shown.
+        advanced = settings_ui.section(page, "Advanced", "Press Save, or Enter, after editing a box.")
+        form = settings_ui.Form(advanced)
         s_voice = self.voice_controller.status()
-        mcp_row = tk.Frame(voice_card, bg=COLORS["card"])
-        mcp_row.pack(anchor="w", padx=12, pady=(0, 6))
-        tk.Label(
-            mcp_row, text="MCP allow-list (mcp_allowlist, JSON):", bg=COLORS["card"], fg=COLORS["fg"], font=FONT,
-        ).pack(side="left", padx=(0, 8))
         self.voice_mcp_var = tk.StringVar(value=json.dumps(s_voice["mcp_allowlist"]) if s_voice["mcp_allowlist"] else "")
-        mcp_entry = tk.Entry(mcp_row, textvariable=self.voice_mcp_var, width=44)
-        mcp_entry.pack(side="left", padx=(0, 8))
-        mcp_entry.bind("<Return>", lambda _e: self._save_voice_setting("mcp_allowlist", self.voice_mcp_var.get()))
-        tk.Button(
-            mcp_row, text="Save", command=lambda: self._save_voice_setting("mcp_allowlist", self.voice_mcp_var.get()),
-        ).pack(side="left")
-
-        timeout_row = tk.Frame(voice_card, bg=COLORS["card"])
-        timeout_row.pack(anchor="w", padx=12, pady=(0, 6))
-        tk.Label(
-            timeout_row,
-            text="MCP timeout seconds (mcp_timeout_s):",
-            bg=COLORS["card"],
-            fg=COLORS["fg"],
-            font=FONT,
-        ).pack(side="left", padx=(0, 8))
+        self._setting_value(
+            form,
+            "Allowed tools",
+            self.voice_mcp_var,
+            lambda: self._save_voice_setting("mcp_allowlist", self.voice_mcp_var.get()),
+            "The MCP servers and tools voice may use, as JSON (mcp_allowlist).",
+        )
         self.voice_mcp_timeout_var = tk.StringVar(value=str(s_voice["mcp_timeout_s"]))
-        timeout_entry = tk.Entry(timeout_row, textvariable=self.voice_mcp_timeout_var, width=8)
-        timeout_entry.pack(side="left", padx=(0, 8))
-        timeout_entry.bind("<Return>", lambda _e: self._save_mcp_timeout())
-        tk.Button(timeout_row, text="Save", command=self._save_mcp_timeout).pack(side="left")
-
-        rag_row = tk.Frame(voice_card, bg=COLORS["card"])
-        rag_row.pack(anchor="w", padx=12, pady=(0, 12))
-        tk.Label(
-            rag_row, text="Moshi-RAG env (moshi_rag_env, JSON; blank clears):", bg=COLORS["card"], fg=COLORS["fg"], font=FONT,
-        ).pack(side="left", padx=(0, 8))
+        self._setting_value(
+            form,
+            "Tool timeout",
+            self.voice_mcp_timeout_var,
+            self._save_mcp_timeout,
+            "Seconds to wait for a tool before giving up (mcp_timeout_s).",
+            width=8,
+        )
         self.voice_rag_var = tk.StringVar(value="")
-        rag_entry = tk.Entry(rag_row, textvariable=self.voice_rag_var, width=44, show="*")
-        rag_entry.pack(side="left", padx=(0, 8))
-        rag_entry.bind("<Return>", lambda _e: self._save_voice_setting("moshi_rag_env", self.voice_rag_var.get()))
-        tk.Button(
-            rag_row, text="Save", command=lambda: self._save_voice_setting("moshi_rag_env", self.voice_rag_var.get()),
-        ).pack(side="left")
-
+        self._setting_value(
+            form,
+            "RAG environment",
+            self.voice_rag_var,
+            lambda: self._save_voice_setting("moshi_rag_env", self.voice_rag_var.get()),
+            "JSON (moshi_rag_env). Saved values stay hidden. Saving an empty box clears them.",
+            secret=True,
+        )
         # R40: retrieval sources (JSON list). Targets and API keys are written to config.json only, never shown.
-        ret_row = tk.Frame(voice_card, bg=COLORS["card"])
-        ret_row.pack(anchor="w", padx=12, pady=(0, 12))
-        tk.Label(
-            ret_row, text="Retrieval sources (retrieval_sources, JSON list; blank clears):", bg=COLORS["card"], fg=COLORS["fg"], font=FONT,
-        ).pack(side="left", padx=(0, 8))
         self.voice_retrieval_var = tk.StringVar(value="")
-        ret_entry = tk.Entry(ret_row, textvariable=self.voice_retrieval_var, width=44, show="*")
-        ret_entry.pack(side="left", padx=(0, 8))
-        ret_entry.bind("<Return>", lambda _e: self._save_voice_setting("retrieval_sources", self.voice_retrieval_var.get()))
-        tk.Button(
-            ret_row, text="Save", command=lambda: self._save_voice_setting("retrieval_sources", self.voice_retrieval_var.get()),
-        ).pack(side="left")
+        self._setting_value(
+            form,
+            "Retrieval sources",
+            self.voice_retrieval_var,
+            lambda: self._save_voice_setting("retrieval_sources", self.voice_retrieval_var.get()),
+            "JSON list (retrieval_sources). Saved values stay hidden. Saving an empty box clears them.",
+            secret=True,
+        )
 
-        tip = card(body)
-        card_title(tip, "Pro tip")
-        tk.Label(
-            tip,
-            text="Run health check before every handoff. Green ci-check means Delta, spec, and impact maps align.",
-            wraplength=760,
-            justify="left",
-            bg=COLORS["card"],
-            fg=COLORS["muted"],
-            font=FONT,
-        ).pack(anchor="w", padx=12, pady=(0, 12))
-        self._bind_page_wheel(body, canvas)
+        # T042 slice 5: read-only view of the Voice Bot config, folded away until asked for.
+        details = settings_ui.section(page, "Current configuration", "What the voice bot is using now.")
+        row = tk.Frame(details, bg=COLORS["card"])
+        row.pack(fill="x")
+        self._voice_details_button = secondary_button(row, "Show details", self._on_toggle_voice_details)
+        self.voice_card_label = settings_ui.text(details, self._voice_bot_card_text(), muted=False)
+        if self.voice_card_label.cget("text").startswith("Config error"):
+            self._show_voice_details(True)  # a broken config must not stay folded away
+
+    def _show_voice_details(self, show: bool) -> None:
+        if show:
+            self.voice_card_label.pack(fill="x", pady=(8, 0))
+        else:
+            self.voice_card_label.pack_forget()
+        self._voice_details_button.configure(text="Hide details" if show else "Show details")
+
+    def _on_toggle_voice_details(self) -> None:
+        self._show_voice_details(not self.voice_card_label.winfo_manager())
 
     def _sync_voice_bot_card_for_active(self) -> None:
         """Re-read the read-only Voice Bot card (active project / Settings revisit)."""
         if not hasattr(self, "voice_card_label"):
             return
         try:
-            self.voice_card_label.config(text=self._voice_bot_card_text())
+            summary = self._voice_bot_card_text()
+            self.voice_card_label.config(text=summary)
+            if summary.startswith("Config error") and getattr(self, "_voice_details_button", None) is not None:
+                self._show_voice_details(True)
         except tk.TclError:
             return
         self._refresh_voice_input_device_widgets()
@@ -4785,8 +4909,28 @@ class HivePlannerApp:
             total = int(split.winfo_height())
         except tk.TclError:
             return
-        sash_y = self.projects_split_sash_y(total)
+        # Zoomed text makes the list pane need more than its usual height. It may take all but the top pane's minimum.
+        panes = getattr(self, "_projects_panes", None)
+        try:
+            sash = int(str(split.cget("sashwidth"))) if panes else 0
+            room = total - self.PROJECTS_SPLIT_MIN_TOP
+            needed = min(int(panes[1].winfo_reqheight()) + sash, room) if panes else 0
+        except tk.TclError:
+            return
+        sash_y = self.projects_split_sash_y(
+            total,
+            min_bottom=max(self.PROJECTS_SPLIT_MIN_BOTTOM, needed),
+            max_bottom=max(self.PROJECTS_SPLIT_MAX_BOTTOM, needed),
+        )
         if sash_y <= 0:
+            return
+        if panes:
+            # Without fixed heights the divider jumps back when the content above grows.
+            try:
+                split.paneconfigure(panes[0], height=sash_y)
+                split.paneconfigure(panes[1], height=max(1, total - sash_y - sash))
+            except tk.TclError:
+                pass
             return
         try:
             current = split.sash_coord(0)
@@ -8248,6 +8392,8 @@ class HivePlannerApp:
         if not result.get("ok"):
             if result.get("error"):
                 self._queue_home_log(self._result_detail(result))
+            if result.get("backup_dir"):
+                self._queue_home_log(f"Your earlier copies of replaced files are in {result['backup_dir']}")
             count = len(result.get("files_written", []))
             if count:
                 action = "update" if result.get("refresh_changed") else "deploy"
@@ -8287,8 +8433,12 @@ class HivePlannerApp:
                 self._queue_home_log(
                     f"Updated {len(updated)} file(s) that differed from this Hive Planner."
                 )
+                removed = set(result.get("files_removed") or [])
                 for rel in updated:
-                    self._queue_home_log(f"  updated: {rel}")
+                    what = "removed (no longer part of Hive)" if rel in removed else "updated"
+                    self._queue_home_log(f"  {what}: {rel}")
+                if result.get("backup_dir"):
+                    self._queue_home_log(f"Your earlier copies of replaced files are in {result['backup_dir']}")
             elif kept and not repaired:
                 self._queue_home_log(
                     "No Hive-owned files differed. Customized seeds were left in place."
@@ -8431,6 +8581,7 @@ class HivePlannerApp:
             self._on_reset_onboarding,
             tooltip="Walk through first-time setup again. Your linked projects stay as they are.",
         )
+        responsive.Flow(guide_actions)
 
     def _toggle_agent_prompt_templates(self) -> None:
         self._agent_prompt_expanded = not self._agent_prompt_expanded
@@ -8563,6 +8714,8 @@ class HivePlannerApp:
             self._on_copy_all_agent_prompts,
             tooltip="Copy every template as markdown for docs or sharing.",
         )
+        responsive.Flow(prompt_actions)
+        responsive.Flow(picker_row, stretch=[self._agent_prompt_combo])
 
         if initial_template:
             self._show_agent_prompt_template(initial_template)
@@ -8785,6 +8938,8 @@ class HivePlannerApp:
             self._on_export_rosetta_cartridge,
             tooltip="Save the full Rosetta cartridge (contract, session prompt, README) to a folder for upload.",
         )
+        responsive.Flow(eject_actions)
+        responsive.Flow(name_row, stretch=[name_entry])
 
     def _on_rosetta_eject_name_changed(self, _event=None) -> None:
         self._save_rosetta_eject_project_name()
@@ -9726,6 +9881,10 @@ def run_app() -> None:
 
     enable_windows_dpi_awareness()
     clear_stale_tk_library_env()
+    # A launcher started from inside an agent chat inherits that chat's pager slot, and the pager would then
+    # refuse everything the person sends as the operator.
+    for name in ("HIVE_PAGER_SLOT", "HIVE_PAGER_SESSION"):
+        os.environ.pop(name, None)
     root = tk.Tk()
     HivePlannerApp(root)
     root.mainloop()

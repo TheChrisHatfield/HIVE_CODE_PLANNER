@@ -27,6 +27,8 @@ Same upstream architecture: `stop` hook → `continual-learning` skill → `agen
 
 When a memory check is due, the stop hook returns `{}` and starts `hooks/hive_notify.py`. That opens a desktop popup over whatever IDE is in front. It does not submit a chat prompt, so the model is not handed a new subject. `py -3.11 -m hive_planner notify --body "..."` raises the same popup from any script.
 
+When `agents-propose --apply` or `agents-apply` saves facts to `AGENTS.md`, a second popup lists them, shortened, so you can see what was remembered. Set `HIVE_MEMORY_POPUP=0` to turn that one off.
+
 Hive additions: wiring audit gate, behavioral routing, autonomous memory routing via Hive CLI, spec-drift parity with CLI.
 
 ## Runtime (IDE plugin host)

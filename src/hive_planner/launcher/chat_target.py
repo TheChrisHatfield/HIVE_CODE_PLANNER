@@ -1,7 +1,7 @@
 """Chat-target adapter: resolve a display name and deliver one phrase.
 
-The Controls Execute button calls this module. It does not read Cursor's
-database and it does not submit a chat itself.
+The Controls Execute button calls this module. The adapter it is given does
+the delivery.
 """
 
 from __future__ import annotations
@@ -9,10 +9,13 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Protocol
 
-OUTCOMES = ("sent", "not_found", "refused", "already_generating", "failed")
+OUTCOMES = ("sent", "queued", "opened", "copied", "not_found", "refused", "already_generating", "failed")
 
 OUTCOME_TEXT = {
     "sent": "sent",
+    "queued": "waiting in that chat",
+    "opened": "opened a new chat",
+    "copied": "copied",
     "not_found": "not found",
     "refused": "refused",
     "already_generating": "already generating",

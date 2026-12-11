@@ -15,9 +15,9 @@ What is this?
   This desktop app runs that workflow on your PC. No browser.
 
 First time?
-  Settings → Reset onboarding to run the setup wizard, or:
-  Settings → Scan for Python → Install / update Hive
-  Settings → Agent MCP → Enable — any MCP agent can call this Hive Planner
+  Settings → General → Reset onboarding to run the setup wizard, or:
+  Settings → General → Scan for Python → Install / update Hive
+  Settings → Agent access → Enable — any MCP agent can call this Hive Planner
 
 Daily use:
   Projects → Add link… (or Create project), then Set as active

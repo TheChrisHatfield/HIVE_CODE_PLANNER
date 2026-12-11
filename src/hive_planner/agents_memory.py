@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import functools
+import os
 import re
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,11 +16,13 @@ from hive_planner.memory_routing import (
     _TAG_OPERATIONAL as TAG_OPERATIONAL,
     _normalize_bullet_text as _normalize_bullet,
 )
-from hive_planner.text_files import read_text_lf as _read_text
+from hive_planner.text_files import read_text_lf as _read_text, write_text_like
 
 EDITABLE_SECTION = "Durable Workspace Facts"
 MAX_BULLET_CHARS = 240
 APPLY_VERSION = "v2"
+MEMORY_LOCK_FILE = ".hive/agents-memory.lock"
+MEMORY_LOCK_WAIT_S = 30.0
 
 
 REQUIRED_SECTIONS = (
@@ -352,7 +357,8 @@ def lint_agents_md(paths: RepoPaths, agents_path: Path | None = None) -> AgentsL
 
 
 def _parse_section_header(stripped: str) -> str | None:
-    lowered = stripped.lower()
+    # Routed files written earlier carry a note on the tag line: ``# behavioral  <!-- ... -->``.
+    lowered = re.sub(r"<!--.*?-->", "", stripped).strip().lower()
     if lowered == "# operational":
         return "# operational"
     if lowered == "# behavioral":
@@ -388,6 +394,25 @@ def _active_section_tag(text: str) -> str | None:
     return tag
 
 
+def _unwrapped_lines(text: str) -> list[str]:
+    """Lines of ``text``, with a bullet that wraps onto indented lines joined back into one.
+
+    Reading only the first line would save half a fact, and drop a tag written at its end.
+    """
+    out: list[str] = []
+    in_bullet = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        starts_bullet = stripped.startswith(("- ", "* ", "\u2022 "))
+        continues = line[:1] in (" ", "\t") and stripped and not stripped.startswith(("#", "```", "<!--"))
+        if in_bullet and continues and not starts_bullet:
+            out[-1] = f"{out[-1].rstrip()} {stripped}"
+            continue
+        in_bullet = starts_bullet
+        out.append(line)
+    return out
+
+
 def _parse_candidates_lines(
     text: str,
     *,
@@ -397,7 +422,7 @@ def _parse_candidates_lines(
     candidates: list[str] = []
     current_tag: str | None = initial_tag
     in_fence = False
-    for line in text.splitlines():
+    for line in _unwrapped_lines(text):
         stripped = line.strip()
         if respect_fences and stripped.startswith("```"):
             in_fence = not in_fence
@@ -653,36 +678,66 @@ def _section_render_order(sections: dict[str, str], *, insert_key: str | None = 
     return order
 
 
-def _preamble_lines(text: str) -> list[str]:
-    preamble: list[str] = []
-    for line in text.splitlines():
+def _section_spans(lines: list[str]) -> tuple[list[tuple[str, int, int]], int | None]:
+    """(title, heading line, end line) for each ``## `` section, and where an unclosed code fence opens."""
+    heads: list[tuple[str, int]] = []
+    fence_marker = ""
+    fence_at: int | None = None
+    for idx, line in enumerate(lines):
+        if fence_marker:
+            if _closes_fence(line, fence_marker):
+                fence_marker = ""
+                fence_at = None
+            continue
+        opened = _open_fence(line)
+        if opened:
+            fence_marker = opened
+            fence_at = idx
+            continue
         if line.startswith("## "):
-            break
-        preamble.append(line)
-    return preamble
+            heads.append((line[3:].strip(), idx))
+    ends = [start for _, start in heads[1:]] + [len(lines)]
+    return [(title, start, end) for (title, start), end in zip(heads, ends)], fence_at
+
+
+def _preamble_lines(text: str) -> list[str]:
+    """Everything above the first section. A ``## `` line inside a code block is not a section."""
+    lines = text.splitlines()
+    spans, _ = _section_spans(lines)
+    return lines[: spans[0][1]] if spans else lines
 
 
 def _apply_accepted_bullets(agents_text: str, accepted: list[str]) -> str:
-    preamble = _preamble_lines(agents_text)
-    sections = parse_sections(agents_text)
-    matched_key = _match_section(sections, EDITABLE_SECTION)
-    key = matched_key or EDITABLE_SECTION
-    order = _section_render_order(sections, insert_key=None if matched_key else key)
-    current = sections.get(key, "").strip()
-    new_bullets = "\n".join(f"- {c}" for c in accepted)
-    sections[key] = f"{current}\n{new_bullets}".strip() if current else new_bullets
+    """Insert the new bullets into the memory section. Every existing line stays as it was."""
+    lines = agents_text.splitlines()
+    spans, fence_at = _section_spans(lines)
+    titles = dict.fromkeys(title for title, _, _ in spans)
+    key = _match_section(titles, EDITABLE_SECTION)
+    bullets = [f"- {c}" for c in accepted]
 
-    out = list(preamble)
-    if out and out[-1].strip():
-        out.append("")
-    for heading in order:
-        body = sections[heading]
-        out.append(f"## {heading}")
-        out.append("")
-        if body:
-            out.append(body)
-        out.append("")
-    return "\n".join(out).rstrip() + "\n"
+    if key:
+        start, end = next((start, end) for title, start, end in spans if title == key)
+        if fence_at is not None and start < fence_at < end:
+            end = fence_at  # a bullet inside a code block is not a saved fact
+        at = end
+        while at > start + 1 and not lines[at - 1].strip():
+            at -= 1
+        block = bullets if at > start + 1 else ["", *bullets]
+        if at < len(lines) and lines[at].strip():
+            block = [*block, ""]
+    else:
+        active = _match_section(titles, "Active feature")
+        at = next((end for title, _, end in spans if title == active), len(lines))
+        if fence_at is not None and fence_at < at:
+            # Stay out of the unclosed code block: go above the section that holds it.
+            at = max((start for _, start, _ in spans if start < fence_at), default=fence_at)
+        block = [f"## {EDITABLE_SECTION}", "", *bullets]
+        if at > 0 and lines[at - 1].strip():
+            block = ["", *block]
+        if at < len(lines):
+            block = [*block, ""]
+    lines[at:at] = block
+    return "\n".join(lines).rstrip() + "\n"
 
 
 def _write_proposal(
@@ -701,6 +756,10 @@ def _write_proposal(
     proposals_dir = paths.root / "docs" / "proposals"
     proposals_dir.mkdir(parents=True, exist_ok=True)
     out_path = proposals_dir / f"agents-memory-{timestamp}.md"
+    number = 1
+    while out_path.exists():  # the report is the audit trail: a second run in the same second gets its own
+        number += 1
+        out_path = proposals_dir / f"agents-memory-{timestamp}-{number}.md"
 
     lines = [
         "# AGENTS.md Memory Proposal",
@@ -768,6 +827,41 @@ def _write_proposal(
     return out_path
 
 
+def _one_at_a_time(func):
+    """One memory run per project at a time.
+
+    A save reads AGENTS.md and writes it back with the new bullets. Two chats saving at once would
+    both read the old file, and the second write would silently drop the first one's facts.
+    """
+
+    @functools.wraps(func)
+    def locked(paths: RepoPaths, *args, **kwargs):
+        with _memory_lock(paths):
+            return func(paths, *args, **kwargs)
+
+    return locked
+
+
+@contextmanager
+def _memory_lock(paths: RepoPaths):
+    from hive_planner.pager import LockBusy, _acquire, _unlock
+
+    lock = paths.root / MEMORY_LOCK_FILE
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT)
+    try:
+        try:
+            _acquire(fd, "project memory", MEMORY_LOCK_WAIT_S)
+        except LockBusy as exc:
+            raise AgentsMemoryError(str(exc)) from exc
+        try:
+            yield
+        finally:
+            _unlock(fd)
+    finally:
+        os.close(fd)
+
+
 def propose_agents_memory(
     paths: RepoPaths,
     candidates_path: Path,
@@ -786,6 +880,7 @@ def propose_agents_memory(
     return result.proposal_path
 
 
+@_one_at_a_time
 def run_agents_memory(
     paths: RepoPaths,
     candidates_path: Path,
@@ -866,7 +961,7 @@ def run_agents_memory(
         if pending:
             before_bytes = target.read_bytes()
             updated = _apply_accepted_bullets(agents_text, pending)
-            target.write_text(updated, encoding="utf-8")
+            write_text_like(target, updated, before_bytes)
             lint = lint_agents_md(paths, agents_path=target)
             if not lint.ok:
                 target.write_bytes(before_bytes)
@@ -929,6 +1024,7 @@ def _resolve_reuse_proposal_path(paths: RepoPaths, proposal_path: Path | str | N
     return candidate if candidate.is_file() else None
 
 
+@_one_at_a_time
 def apply_agents_memory_accepted(
     paths: RepoPaths,
     *,
@@ -995,7 +1091,7 @@ def apply_agents_memory_accepted(
 
     before_bytes = target.read_bytes()
     updated = _apply_accepted_bullets(agents_text, pending)
-    target.write_text(updated, encoding="utf-8")
+    write_text_like(target, updated, before_bytes)
     lint = lint_agents_md(paths, agents_path=target)
     if not lint.ok:
         target.write_bytes(before_bytes)
@@ -1100,7 +1196,7 @@ def _normalize_candidates_body(
     current_tag = initial_tag
     in_fence = False
 
-    for line in text.splitlines():
+    for line in _unwrapped_lines(text):
         stripped = line.strip()
         if respect_fences and stripped.startswith("```"):
             in_fence = not in_fence

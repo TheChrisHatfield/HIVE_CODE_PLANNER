@@ -610,10 +610,11 @@ def test_the_projects_sash_and_the_display_card_follow_the_setting() -> None:
 
     projects = inspect.getsource(appmod.HivePlannerApp._build_projects_tab)
     settings_tab = inspect.getsource(appmod.HivePlannerApp._build_settings_tab)
+    display_page = inspect.getsource(appmod.HivePlannerApp._build_display_settings)
 
     assert "split.configure(sashwidth=shell_metrics().sash)" in projects
-    assert 'card_title(display, "Display")' in settings_tab
-    assert "command=self._on_touch_choice" in settings_tab
+    assert "self._build_display_settings(" in settings_tab
+    assert "command=self._on_touch_choice" in display_page
 
 
 def test_typing_hooks_begin_only_for_a_text_box_in_the_main_window(settings) -> None:

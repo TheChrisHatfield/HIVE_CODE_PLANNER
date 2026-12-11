@@ -13,6 +13,12 @@ import pytest  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
+def _no_memory_popup(monkeypatch):
+    """Tests that save memory never open a real popup. A test of the popup clears this."""
+    monkeypatch.setenv("HIVE_MEMORY_POPUP", "0")
+
+
+@pytest.fixture(autouse=True)
 def _no_real_moshi_spawn(monkeypatch):
     """Tests never start a real `moshi.server` (GPU model). Tests that need a child process
     replace `SERVER` with their own `MoshiServerProcess` using a stub command."""
