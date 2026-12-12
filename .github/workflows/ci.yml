@@ -7,7 +7,8 @@ on:
 
 jobs:
   handoff-check:
-    runs-on: ubuntu-latest
+    # The project targets Windows (Tk launcher, Windows paths, ctypes.WinDLL), so its tests run there.
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
 
