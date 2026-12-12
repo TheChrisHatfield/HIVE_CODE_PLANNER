@@ -73,3 +73,12 @@ extensions/hive-voice-bot/test/edh/fixture/.hive/voice-bot/evidence/
 .hive/pager/
 # Local hook wiring for hive-pager (not shared; Claude Code only auto-ignores files it saves)
 .claude/settings.local.json
+
+# Chat history and anything generated from it: local development only, never published
+CHAT_HISTORY/
+docs/HIVE_PLANNING_DEV.md
+context-library/sources/imported/
+context-library/indexes/
+context-library/normalized/markdown/*.md
+context-library/normalized/metadata/*.json
+cartridge/source-context.md

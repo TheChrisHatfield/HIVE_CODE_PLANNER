@@ -10,8 +10,6 @@ When planning or coding, search for **Planning Rosetta Stone** or hook `planning
 2. [`docs/thread-outline-with-metatags.md`](docs/thread-outline-with-metatags.md) — meta-tag anchor map
 3. [`AGENTS.md`](AGENTS.md) — durable repo operating guidance
 
-Raw planning source archive: [`docs/HIVE_PLANNING_DEV.md`](docs/HIVE_PLANNING_DEV.md)
-
 ## Read order
 
 Before implementation decisions:
@@ -78,7 +76,7 @@ If a concept is unclear:
 2. check `docs/thread-outline-with-metatags.md`
 3. check Delta docs (when present)
 4. check current spec and plan (when present)
-5. only then consult `docs/HIVE_PLANNING_DEV.md` or tertiary source context
+5. only then consult tertiary source context
 
 ## Memory rule
 

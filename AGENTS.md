@@ -80,7 +80,7 @@ A lane is ready when its feature is listed here and its own spec, plan, and task
 
 ## Planning source archive
 
-Full thread export (reference only): `docs/HIVE_PLANNING_DEV.md`
+Full thread export (reference only, kept locally and not published): `docs/HIVE_PLANNING_DEV.md`
 
 ## Durable Workspace Facts
 

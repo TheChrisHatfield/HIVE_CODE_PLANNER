@@ -155,7 +155,6 @@ Current version: **1.4.0**. What changed in each version: [`CHANGELOG.md`](CHANG
 | `AGENTS.md` | Durable agent operating guidance |
 | `docs/planning-rosetta-stone.md` | Planning Rosetta Stone — hook legend |
 | `docs/thread-outline-with-metatags.md` | Meta-tag anchor map |
-| `docs/HIVE_PLANNING_DEV.md` | Full planning thread archive |
 | `docs/` | Architecture, decisions, and reference notes |
 | `plans/` | Planning artifacts, specs, and task breakdowns |
 | `src/` | Source code and scripts |

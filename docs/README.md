@@ -8,7 +8,6 @@ Planning and architecture reference for Hive Code Planner.
 |------|---------------|------|
 | [planning-rosetta-stone.md](./planning-rosetta-stone.md) | `planning.rosetta`, **Planning Rosetta Stone** | Top-level legend and hook index |
 | [thread-outline-with-metatags.md](./thread-outline-with-metatags.md) | meta tags / `HOOK_ID` | Condensed anchor map |
-| [HIVE_PLANNING_DEV.md](./HIVE_PLANNING_DEV.md) | — | Full Perplexity planning thread archive |
 
 Repo loader: [`../START_HERE.md`](../START_HERE.md)
 
