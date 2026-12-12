@@ -19,9 +19,12 @@ import time
 import types
 from pathlib import Path
 
+import pytest
+pytest.importorskip("numpy", reason="optional test dependency: numpy")
+pytest.importorskip("psutil", reason="optional test dependency: psutil")
+
 import numpy as np
 import psutil
-import pytest
 
 from hive_planner.voice_moshi_stt_worker import (
     SttWorkerClient,

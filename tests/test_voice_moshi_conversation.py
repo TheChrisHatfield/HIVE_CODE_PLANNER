@@ -12,8 +12,11 @@ import socket
 import threading
 import time
 
-import numpy as np
 import pytest
+pytest.importorskip("numpy", reason="optional test dependency: numpy")
+pytest.importorskip("websockets", reason="optional test dependency: websockets")
+
+import numpy as np
 from websockets.sync.server import serve
 
 from hive_planner.voice_moshi import (

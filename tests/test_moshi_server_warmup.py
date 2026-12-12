@@ -5,6 +5,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+pytest.importorskip("torch", reason="optional test dependency: torch")
+
 import torch
 
 SRC = (

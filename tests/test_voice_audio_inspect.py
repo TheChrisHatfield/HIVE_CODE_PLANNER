@@ -6,8 +6,10 @@ import json
 import time
 from pathlib import Path
 
-import numpy as np
 import pytest
+pytest.importorskip("numpy", reason="optional test dependency: numpy")
+
+import numpy as np
 
 from hive_planner.mcp_server import call_tool, list_tool_names
 from hive_planner.voice_audio_inspect import (

@@ -149,3 +149,22 @@ def _collect_dead_tk_before_a_new_one():
         yield
     finally:
         tkinter.Tk.__init__ = original
+
+
+# Optional speech/training packages that CI does not install (large). A test that dies
+# importing one of them is skipped, not failed. Any other error still fails as usual.
+_OPTIONAL_MODULES = {"sphn", "torch", "sentencepiece", "pipecat", "moshi"}
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    outcome = yield
+    report = outcome.get_result()
+    if not report.failed or call.excinfo is None:
+        return
+    if not call.excinfo.errisinstance(ModuleNotFoundError):
+        return
+    missing = (getattr(call.excinfo.value, "name", None) or "").split(".")[0]
+    if missing in _OPTIONAL_MODULES:
+        report.outcome = "skipped"
+        report.longrepr = (str(item.path), item.reportinfo()[1] or 0, f"optional dependency not installed: {missing}")

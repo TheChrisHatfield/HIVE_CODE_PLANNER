@@ -15,6 +15,8 @@ import time
 from pathlib import Path
 
 import pytest
+pytest.importorskip("websockets", reason="optional test dependency: websockets")
+
 from websockets.sync.server import serve
 
 import hive_planner.voice_bot as vb

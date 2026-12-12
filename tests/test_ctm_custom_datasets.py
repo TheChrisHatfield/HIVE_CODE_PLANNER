@@ -3,6 +3,9 @@ from __future__ import annotations
 import importlib.util
 from pathlib import Path
 
+import pytest
+pytest.importorskip("numpy", reason="optional test dependency: numpy")
+
 import numpy as np
 
 SRC = (

@@ -16,7 +16,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install package
-        run: pip install -e ".[dev]"
+        run: pip install -e ".[dev,test]"
 
       - name: Sync impact maps
         run: python -m hive_planner impact-sync-maps

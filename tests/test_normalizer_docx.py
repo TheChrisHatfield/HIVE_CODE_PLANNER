@@ -1,5 +1,8 @@
 from pathlib import Path
 
+import pytest
+pytest.importorskip("docx", reason="optional test dependency: python-docx")
+
 from docx import Document
 
 from hive_planner.normalizers.docx import normalize_docx

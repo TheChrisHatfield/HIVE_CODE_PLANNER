@@ -1,5 +1,8 @@
 from pathlib import Path
 
+import pytest
+pytest.importorskip("pptx", reason="optional test dependency: python-pptx")
+
 from pptx import Presentation
 from pptx.util import Inches
 
